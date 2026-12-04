@@ -111,7 +111,7 @@ func (s *Store) claimCapacityOnce(ctx context.Context, request CapacityClaimRequ
 	}
 	defer finish(false)
 
-	if err := checkExecutionAdmission(ctx, tx, request.TaskID, request.AttemptID); err != nil {
+	if err := checkExecutionEvidence(ctx, tx, request.TaskID, request.AttemptID); err != nil {
 		return CapacityClaim{}, false, err
 	}
 	existing, err := scanCapacityClaim(tx.QueryRowContext(ctx, `
@@ -128,6 +128,12 @@ func (s *Store) claimCapacityOnce(ctx context.Context, request CapacityClaimRequ
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return CapacityClaim{}, false, fmt.Errorf("read capacity claim: %w", err)
+	}
+	// An existing claim is returned unchanged (it acquires nothing new; every
+	// clone/start repeats the full admission). A new claim is a fresh effect
+	// and is refused while the attempt is UNKNOWN.
+	if err := checkAttemptNotUnknown(ctx, tx, request.TaskID, request.AttemptID); err != nil {
+		return CapacityClaim{}, false, err
 	}
 	var released int
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM release_progress WHERE task_id = ? AND attempt_id = ?)`, request.TaskID, request.AttemptID).Scan(&released); err != nil {

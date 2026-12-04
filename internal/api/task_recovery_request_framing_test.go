@@ -35,11 +35,15 @@ func framingRoute(t *testing.T, route string) (*Server, string, string, any, fun
 	t.Helper()
 	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createTaskAndAttempt(t, server)
+	if route == "release" {
+		// Capacity is claimed before the attempt becomes UNKNOWN: the store
+		// refuses a new claim for an UNKNOWN attempt.
+		createReleaseFixtureAtStep(t, database, taskID, attemptID, store.ReleaseStepCordon)
+	}
 	markAttemptUnknown(t, dbPath, taskID, attemptID)
 	url := "/v1/tasks/" + taskID + "/attempts/" + attemptID + "/reconcile"
 	var body any = echoedReconcileBody(taskID, attemptID, "EXECUTION_FAILED")
 	if route == "release" {
-		createReleaseFixtureAtStep(t, database, taskID, attemptID, store.ReleaseStepCordon)
 		url = "/v1/tasks/" + taskID + "/attempts/" + attemptID + "/release/reconcile"
 		body = releaseBodyFor(t, database, taskID, attemptID, "framing-nonce", func(b map[string]any) { b["resolution"] = store.ReleaseResolutionObserved })
 	}

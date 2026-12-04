@@ -27,7 +27,11 @@ func Open(path string) (*Store, error) {
 }
 
 func OpenWithCapacityConfig(path string, config CapacityConfig) (*Store, error) {
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout%3d5000&_pragma=foreign_keys%3d1")
+	// _txlock=immediate makes every read-write BeginTx a BEGIN IMMEDIATE: a
+	// transaction that reads before it writes takes the writer lock first and
+	// waits (busy_timeout) for an independent writer instead of failing with
+	// SQLITE_BUSY on lock upgrade. Read-only transactions stay deferred.
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout%3d5000&_pragma=foreign_keys%3d1&_txlock=immediate")
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite database: %w", err)
 	}
@@ -107,6 +111,16 @@ func (s *Store) migrate(ctx context.Context) error {
 					} else if err != nil {
 						return fmt.Errorf("check %s table for migration %d: %w", table, migration.Version, err)
 					}
+				}
+			}
+			if migration.Version == 24 {
+				// Legacy fixture chains may lack a guarded table; there is
+				// nothing to protect then.
+				var exists int
+				if err := tx.QueryRowContext(ctx, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", migration24Table(statement)).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+					continue
+				} else if err != nil {
+					return fmt.Errorf("check table for migration %d: %w", migration.Version, err)
 				}
 			}
 			if _, err := tx.ExecContext(ctx, statement); err != nil {
@@ -245,4 +259,4 @@ var schemaMigrations = []schemaMigration{{Version: 1, Statements: []string{
 	"ALTER TABLE session_epochs ADD COLUMN thread_effort TEXT",
 	"ALTER TABLE session_epochs ADD COLUMN thread_start_intent_at TEXT",
 	"CREATE TRIGGER session_epochs_thread_immutable BEFORE UPDATE ON session_epochs WHEN COALESCE(OLD.provider_thread_id, '') != '' AND (NEW.provider_thread_id IS NOT OLD.provider_thread_id OR NEW.thread_model_provider IS NOT OLD.thread_model_provider OR NEW.thread_model IS NOT OLD.thread_model OR NEW.thread_effort IS NOT OLD.thread_effort) BEGIN SELECT RAISE(ABORT, 'a bound Session epoch thread and its model pin are immutable'); END",
-}}, {Version: 17, Statements: migration17Statements()}, {Version: 18, Statements: migration18Statements}, {Version: 19, Statements: migration19Statements}, {Version: 20, Statements: migration20Statements}, {Version: 22, Statements: migration22Statements}, {Version: 23, Statements: migration23Statements}}
+}}, {Version: 17, Statements: migration17Statements()}, {Version: 18, Statements: migration18Statements}, {Version: 19, Statements: migration19Statements}, {Version: 20, Statements: migration20Statements}, {Version: 22, Statements: migration22Statements}, {Version: 23, Statements: migration23Statements}, {Version: 24, Statements: migration24Statements}}

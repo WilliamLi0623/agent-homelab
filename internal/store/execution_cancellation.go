@@ -113,6 +113,15 @@ func (s *Store) GetCancellation(ctx context.Context, id string) (ExecutionMainte
 // checkExecutionAdmission is called inside the transaction that acquires an
 // external effect. Legacy test fixtures without task rows remain explicit seams.
 func checkExecutionAdmission(ctx context.Context, q protocolQuery, task, attempt string) error {
+	if err := checkExecutionEvidence(ctx, q, task, attempt); err != nil {
+		return err
+	}
+	return checkAttemptNotUnknown(ctx, q, task, attempt)
+}
+
+// checkExecutionEvidence is the fence shared by fresh admission and by the
+// settlement of an operation that was already issued.
+func checkExecutionEvidence(ctx context.Context, q protocolQuery, task, attempt string) error {
 	var denied int
 	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tasks WHERE id=? AND state IN ('SUCCEEDED','FAILED','BLOCKED','CANCELLED')) OR EXISTS(SELECT 1 FROM execution_maintenance WHERE task_id=? AND attempt_id=?) OR EXISTS(SELECT 1 FROM execution_inputs WHERE task_id=? AND attempt_id=? AND cancel_requested=1) OR EXISTS(SELECT 1 FROM task_attempts a JOIN task_attempts later ON later.task_id=a.task_id AND later.attempt_number>a.attempt_number WHERE a.id=? AND a.task_id=?)`, task, task, attempt, task, attempt, attempt, task).Scan(&denied)
 	if err != nil {
@@ -120,6 +129,20 @@ func checkExecutionAdmission(ctx context.Context, q protocolQuery, task, attempt
 	}
 	if denied != 0 {
 		return ErrCancellationRequested
+	}
+	return nil
+}
+
+// An UNKNOWN attempt has an operation of unknown outcome. It acquires no new
+// external effect until it is explicitly reconciled; settlement of
+// already-issued operations uses checkExecutionEvidence instead.
+func checkAttemptNotUnknown(ctx context.Context, q protocolQuery, task, attempt string) error {
+	var unknown int
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM task_attempts WHERE id=? AND task_id=? AND state='UNKNOWN')`, attempt, task).Scan(&unknown); err != nil {
+		return err
+	}
+	if unknown != 0 {
+		return ErrAttemptRequiresReconciliation
 	}
 	return nil
 }

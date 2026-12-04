@@ -89,11 +89,14 @@ func (s *Store) BeginSessionBootstrapStage(ctx context.Context, bindingID, gener
 	if !errors.Is(err, ErrSessionBootstrapNotFound) {
 		return SessionBootstrapCheckpoint{}, false, err
 	}
+	// Quarantine of the binding, its Session or its epoch refuses a fresh
+	// stage; the same predicate is repeated inside the INSERT itself.
+	if err := s.checkBootstrapQuarantine(ctx, bindingID); err != nil {
+		return SessionBootstrapCheckpoint{}, false, err
+	}
 	predecessor, hasPredecessor := sessionBootstrapPredecessor(stage)
 	query := `INSERT INTO session_bootstrap_checkpoints (runtime_binding_id, generation, stage, status, evidence_sha256)
-		SELECT ?, ?, ?, 'INTENT', '' WHERE EXISTS (
-			SELECT 1 FROM session_runtime_bindings WHERE id = ? AND generation = ? AND state != 'DELETED'
-		)`
+		SELECT ?, ?, ?, 'INTENT', '' WHERE ` + bootstrapUnquarantinedBindingSQL
 	args := []any{bindingID, generation, stage, bindingID, generation}
 	if hasPredecessor {
 		query += ` AND EXISTS (SELECT 1 FROM session_bootstrap_checkpoints WHERE runtime_binding_id = ? AND generation = ? AND stage = ? AND status = 'COMPLETE')`
@@ -124,6 +127,9 @@ func (s *Store) BeginSessionBootstrapStage(ctx context.Context, bindingID, gener
 		return checkpoint, true, err
 	}
 	if err := s.validateCurrentBootstrapBinding(ctx, bindingID, generation); err != nil {
+		return SessionBootstrapCheckpoint{}, false, err
+	}
+	if err := s.checkBootstrapQuarantine(ctx, bindingID); err != nil {
 		return SessionBootstrapCheckpoint{}, false, err
 	}
 	checkpoint, err := s.GetSessionBootstrapStage(ctx, bindingID, generation, stage)
@@ -201,9 +207,18 @@ func (s *Store) updateSessionBootstrapStage(ctx context.Context, bindingID, gene
 	}
 	predecessor, hasPredecessor := sessionBootstrapPredecessor(stage)
 	requirePredecessor := next == SessionBootstrapComplete && hasPredecessor
+	// Completion advances the binding's bootstrap and is refused under
+	// quarantine. Recording UNKNOWN only preserves an unresolved outcome.
+	bindingPredicate := `EXISTS (SELECT 1 FROM session_runtime_bindings WHERE id = ? AND generation = ? AND state != 'DELETED')`
+	if next == SessionBootstrapComplete {
+		if err := s.checkBootstrapQuarantine(ctx, bindingID); err != nil {
+			return err
+		}
+		bindingPredicate = bootstrapUnquarantinedBindingSQL
+	}
 	result, err := s.db.ExecContext(ctx, `UPDATE session_bootstrap_checkpoints SET status = ?, evidence_sha256 = ?
 		WHERE runtime_binding_id = ? AND generation = ? AND stage = ? AND status = ?
-		AND EXISTS (SELECT 1 FROM session_runtime_bindings WHERE id = ? AND generation = ? AND state != 'DELETED')
+		AND `+bindingPredicate+`
 		AND (? = 0 OR EXISTS (SELECT 1 FROM session_bootstrap_checkpoints AS predecessor WHERE predecessor.runtime_binding_id = ? AND predecessor.generation = ? AND predecessor.stage = ? AND predecessor.status = 'COMPLETE'))`, next, digest, bindingID, generation, stage, expected, bindingID, generation, requirePredecessor, bindingID, generation, predecessor)
 	if err != nil {
 		return fmt.Errorf("update Session bootstrap checkpoint: %w", err)
@@ -218,6 +233,11 @@ func (s *Store) updateSessionBootstrapStage(ctx context.Context, bindingID, gene
 	if err := s.validateCurrentBootstrapBinding(ctx, bindingID, generation); err != nil {
 		return err
 	}
+	if next == SessionBootstrapComplete {
+		if err := s.checkBootstrapQuarantine(ctx, bindingID); err != nil {
+			return err
+		}
+	}
 	var exists int
 	err = s.db.QueryRowContext(ctx, `SELECT 1 FROM session_bootstrap_checkpoints WHERE runtime_binding_id = ? AND generation = ? AND stage = ?`, bindingID, generation, stage).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -227,6 +247,33 @@ func (s *Store) updateSessionBootstrapStage(ctx context.Context, bindingID, gene
 		return fmt.Errorf("check Session bootstrap checkpoint after conflict: %w", err)
 	}
 	return ErrSessionBootstrapConflict
+}
+
+// bootstrapUnquarantinedBindingSQL takes (bindingID, generation): the current,
+// undeleted binding and its owning Session and epoch carry no quarantine.
+const bootstrapUnquarantinedBindingSQL = `EXISTS (
+			SELECT 1 FROM session_runtime_bindings b
+			JOIN sessions s ON s.id = b.session_id
+			JOIN session_epochs e ON e.id = b.epoch_id AND e.session_id = b.session_id
+			WHERE b.id = ? AND b.generation = ? AND b.state != 'DELETED'
+			  AND b.foreign_write = 0 AND s.foreign_write = 0 AND e.foreign_write = 0)`
+
+// checkBootstrapQuarantine reports ErrIssuanceQuarantined when the binding,
+// its Session or its epoch is quarantined.
+func (s *Store) checkBootstrapQuarantine(ctx context.Context, bindingID string) error {
+	var quarantined int
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM session_runtime_bindings b
+		LEFT JOIN sessions s ON s.id = b.session_id
+		LEFT JOIN session_epochs e ON e.id = b.epoch_id AND e.session_id = b.session_id
+		WHERE b.id = ? AND (b.foreign_write != 0 OR COALESCE(s.foreign_write, 1) != 0 OR COALESCE(e.foreign_write, 1) != 0))`, bindingID).Scan(&quarantined)
+	if err != nil {
+		return fmt.Errorf("read Session bootstrap quarantine: %w", err)
+	}
+	if quarantined != 0 {
+		return ErrIssuanceQuarantined
+	}
+	return nil
 }
 
 func (s *Store) validateCurrentBootstrapBinding(ctx context.Context, bindingID, generation string) error {

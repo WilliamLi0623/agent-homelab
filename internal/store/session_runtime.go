@@ -88,7 +88,8 @@ func (s *Store) ReserveSessionRuntimeBinding(ctx context.Context, binding Sessio
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'allocate', 1, 0
 		WHERE NOT EXISTS (SELECT 1 FROM session_runtime_replacements WHERE state = 'INTENT' AND target_vmid = ?)
 		AND NOT EXISTS (SELECT 1 FROM session_vmid_net_holds WHERE vmid = ?)
-		ON CONFLICT(vmid) WHERE vmid IS NOT NULL AND state != 'DELETED' DO NOTHING`, binding.ID, binding.SessionID, binding.EpochID, nullableString(binding.RuntimeID), binding.VMID, binding.Generation, binding.State, formatSessionTime(binding.CreatedAt), formatSessionTime(binding.UpdatedAt), binding.VMID, binding.VMID)
+		AND NOT EXISTS (SELECT 1 FROM session_runtime_bindings WHERE vmid = ? AND state != 'DELETED')
+		ON CONFLICT(vmid) WHERE vmid IS NOT NULL AND state != 'DELETED' DO NOTHING`, binding.ID, binding.SessionID, binding.EpochID, nullableString(binding.RuntimeID), binding.VMID, binding.Generation, binding.State, formatSessionTime(binding.CreatedAt), formatSessionTime(binding.UpdatedAt), binding.VMID, binding.VMID, binding.VMID)
 	if err != nil {
 		if isHeldSessionVMIDConflict(err) {
 			return SessionRuntimeBinding{}, fmt.Errorf("VMID %d: %w", binding.VMID, ErrSessionRuntimeVMIDReserved)
@@ -648,11 +649,18 @@ func (s *Store) CompleteSessionRuntimeReplacement(ctx context.Context, id, sourc
 	}
 	var sessionRevision int64
 	var currentWorkspace sql.NullString
-	if err := conn.QueryRowContext(ctx, `SELECT revision, workspace_volume_id FROM sessions WHERE id = ?`, sessionID).Scan(&sessionRevision, &currentWorkspace); err != nil {
+	var sessionForeignWrite, epochForeignWrite int
+	if err := conn.QueryRowContext(ctx, `SELECT s.revision, s.workspace_volume_id, s.foreign_write, e.foreign_write FROM sessions s
+		JOIN session_epochs e ON e.session_id = s.id AND e.id = ? WHERE s.id = ?`, epochID, sessionID).Scan(&sessionRevision, &currentWorkspace, &sessionForeignWrite, &epochForeignWrite); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("%w: Session %s is missing", ErrSessionRuntimeBindingConflict, sessionID)
+			return fmt.Errorf("%w: Session %s or epoch %s is missing", ErrSessionRuntimeBindingConflict, sessionID, epochID)
 		}
 		return fmt.Errorf("read Session workspace before replacement finalization: %w", err)
+	}
+	// Quarantine of the owning Session or epoch fences the cutover exactly
+	// like quarantine of the binding or the replacement row.
+	if sessionForeignWrite != 0 || epochForeignWrite != 0 {
+		return ErrIssuanceQuarantined
 	}
 	if !currentWorkspace.Valid || currentWorkspace.String != sourceWorkspace {
 		return fmt.Errorf("%w: Session workspace changed during replacement", ErrSessionRuntimeBindingConflict)
@@ -672,7 +680,8 @@ func (s *Store) CompleteSessionRuntimeReplacement(ctx context.Context, id, sourc
 	} else if updated != 1 {
 		return s.runtimeBindingConflictOrNotFound(ctx, conn, id)
 	}
-	result, err = conn.ExecContext(ctx, `UPDATE sessions SET revision = revision + 1, workspace_volume_id = ? WHERE id = ? AND revision = ? AND workspace_volume_id = ?`, targetWorkspace, sessionID, sessionRevision, sourceWorkspace)
+	result, err = conn.ExecContext(ctx, `UPDATE sessions SET revision = revision + 1, workspace_volume_id = ? WHERE id = ? AND revision = ? AND workspace_volume_id = ? AND foreign_write = 0
+		AND EXISTS (SELECT 1 FROM session_epochs e WHERE e.id = ? AND e.session_id = sessions.id AND e.foreign_write = 0)`, targetWorkspace, sessionID, sessionRevision, sourceWorkspace, epochID)
 	if err != nil {
 		return fmt.Errorf("move Session workspace record: %w", err)
 	}
@@ -692,8 +701,9 @@ func (s *Store) CompleteSessionRuntimeReplacement(ctx context.Context, id, sourc
 // REPLACING with the same pending intent, so the step may be issued again.
 func (s *Store) ClearSessionRuntimeReplacementUnknown(ctx context.Context, id, sourceGeneration string) error {
 	result, err := s.db.ExecContext(ctx, `UPDATE session_runtime_bindings SET revision = revision + 1, state = 'REPLACING'
-		WHERE id = ? AND state = 'UNKNOWN' AND pending_operation = 'replace' AND generation = ?
-		AND EXISTS (SELECT 1 FROM session_runtime_replacements WHERE runtime_binding_id = ? AND source_generation = ? AND state = 'INTENT' AND phase = 'move_requested')`, id, sourceGeneration, id, sourceGeneration)
+		WHERE id = ? AND state = 'UNKNOWN' AND pending_operation = 'replace' AND generation = ? AND foreign_write = 0
+		AND EXISTS (SELECT 1 FROM sessions s JOIN session_epochs e ON e.session_id = s.id WHERE s.id = session_runtime_bindings.session_id AND e.id = session_runtime_bindings.epoch_id AND s.foreign_write = 0 AND e.foreign_write = 0)
+		AND EXISTS (SELECT 1 FROM session_runtime_replacements WHERE runtime_binding_id = ? AND source_generation = ? AND state = 'INTENT' AND phase = 'move_requested' AND foreign_write = 0)`, id, sourceGeneration, id, sourceGeneration)
 	if err != nil {
 		return fmt.Errorf("clear Session runtime replacement UNKNOWN: %w", err)
 	}

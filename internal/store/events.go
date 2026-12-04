@@ -97,19 +97,23 @@ func (s *Store) ListTaskEventsAfter(ctx context.Context, taskID, afterID string)
 	if _, err := s.GetTask(ctx, taskID); err != nil {
 		return nil, err
 	}
-	query := "SELECT id, task_id, event_type, payload_json, created_at FROM task_events WHERE task_id = ? ORDER BY created_at, id"
+	// Events are ordered and paged by durable append order (rowid), never by
+	// timestamp text: RFC3339Nano drops trailing zeroes and clocks can move
+	// back, so a timestamp cursor could skip a later append forever. Migration
+	// 24 keeps that order append-only (no delete, rowid move or replacement).
+	query := "SELECT id, task_id, event_type, payload_json, created_at FROM task_events WHERE task_id = ? ORDER BY rowid"
 	args := []any{taskID}
 	if afterID != "" {
-		var cursorCreatedAt string
-		err := s.db.QueryRowContext(ctx, "SELECT created_at FROM task_events WHERE task_id = ? AND id = ?", taskID, afterID).Scan(&cursorCreatedAt)
+		var cursor int64
+		err := s.db.QueryRowContext(ctx, "SELECT rowid FROM task_events WHERE task_id = ? AND id = ?", taskID, afterID).Scan(&cursor)
 		if err == sql.ErrNoRows {
 			return nil, ErrTaskEventCursorNotFound
 		}
 		if err != nil {
 			return nil, fmt.Errorf("load task event cursor: %w", err)
 		}
-		query = "SELECT id, task_id, event_type, payload_json, created_at FROM task_events WHERE task_id = ? AND (created_at > ? OR (created_at = ? AND id > ?)) ORDER BY created_at, id"
-		args = []any{taskID, cursorCreatedAt, cursorCreatedAt, afterID}
+		query = "SELECT id, task_id, event_type, payload_json, created_at FROM task_events WHERE task_id = ? AND rowid > ? ORDER BY rowid"
+		args = []any{taskID, cursor}
 	}
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
