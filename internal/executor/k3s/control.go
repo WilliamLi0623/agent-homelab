@@ -40,7 +40,26 @@ type WorkerCoordinator struct {
 	objects  *controllercustody.Store
 	signer   *workercontrol.Signer
 	keyID    string
+	// intakePaused withholds the initial worker turn of an attempt that has
+	// not started; see PauseIntake.
+	intakePaused bool
 }
+
+// ErrIntakePaused reports that the Controller's intake is paused, so the
+// initial turn of a not-yet-started attempt was withheld. Nothing was sent
+// or recorded; observation resumes the attempt once intake is reopened.
+var ErrIntakePaused = errors.New("Controller intake is paused: initial worker turn withheld")
+
+// PauseIntake withholds the initial turn of every attempt whose worker has
+// not started (revision 0): Observe then returns ErrIntakePaused before any
+// target pin, worker request or turn intent. Attempts already started keep
+// being observed, sealed, collected and cancelled. The Controller calls this
+// from deployment configuration before the coordinator is shared with any
+// request handler or loop; it is never cleared at run time.
+func (c *WorkerCoordinator) PauseIntake() { c.intakePaused = true }
+
+// IntakePaused reports whether PauseIntake was applied.
+func (c *WorkerCoordinator) IntakePaused() bool { return c.intakePaused }
 
 func NewWorkerCoordinator(runtime *KubernetesRuntime, database *store.Store, resolver RepositoryResolver, objects *controllercustody.Store, signer *workercontrol.Signer, keyID string) (*WorkerCoordinator, error) {
 	if runtime == nil || database == nil || resolver == nil || objects == nil || signer == nil || !wp.ValidID(keyID) {
@@ -332,6 +351,9 @@ func (c *WorkerCoordinator) ensureStarted(ctx context.Context, task, attempt str
 	}
 	if in.JobID == "" {
 		return in, ErrWorkerControl
+	}
+	if c.intakePaused {
+		return in, ErrIntakePaused
 	}
 	labels, err := c.route(ctx, in)
 	if err != nil {

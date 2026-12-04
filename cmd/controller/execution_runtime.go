@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/controllercustody"
+	"github.com/WilliamLi0623/agent-homelab/internal/executor/k3s"
 	"github.com/WilliamLi0623/agent-homelab/internal/jsonstrict"
 	"github.com/WilliamLi0623/agent-homelab/internal/modelrouter"
 	"github.com/WilliamLi0623/agent-homelab/internal/repositorysource"
@@ -53,6 +54,9 @@ type preparedExecution struct {
 type controllerAssemblyOptions struct {
 	prepare          func(string, *environmentConfig) (*preparedExecution, error)
 	allowUnavailable bool // Only the explicit archival test seam permits this.
+	// observeCoordinator lets an in-process test inspect the assembled
+	// worker coordinator. The production assembly leaves it nil.
+	observeCoordinator func(*k3s.WorkerCoordinator)
 }
 
 func productionControllerAssembly() controllerAssemblyOptions {

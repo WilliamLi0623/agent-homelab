@@ -87,20 +87,20 @@ func (s *Server) EnableSessionRuntimeOperator(token string) error {
 		return errors.New("Session operator token must differ from Controller principal tokens")
 	}
 	s.sessionOperatorToken = token
-	s.route("POST /internal/v1/session-runtimes", authSessionOperator, "", s.operatorOnly(s.createSessionRuntime))
+	s.intakeRoute("POST /internal/v1/session-runtimes", authSessionOperator, "", s.createSessionRuntime)
 	s.route("GET /internal/v1/session-runtimes/{session}/{epoch}", authSessionOperator, "", s.operatorOnly(s.readSessionRuntime))
 	s.route("POST /internal/v1/session-runtimes/{session}/{epoch}/stop", authSessionOperator, "", s.operatorOnly(s.sessionRuntimeAction(func(ctx context.Context, sessionID, epochID string) error {
 		return s.sessionRuntime.Stop(ctx, sessionID, epochID)
 	})))
-	s.route("POST /internal/v1/session-runtimes/{session}/{epoch}/resume", authSessionOperator, "", s.operatorOnly(s.sessionRuntimeAction(func(ctx context.Context, sessionID, epochID string) error {
+	s.intakeRoute("POST /internal/v1/session-runtimes/{session}/{epoch}/resume", authSessionOperator, "", s.sessionRuntimeAction(func(ctx context.Context, sessionID, epochID string) error {
 		return s.sessionRuntime.Resume(ctx, sessionID, epochID)
-	})))
+	}))
 	s.route("POST /internal/v1/session-runtimes/{session}/{epoch}/delete", authSessionOperator, "", s.operatorOnly(s.deleteSessionRuntime))
 	s.route("POST /internal/v1/session-runtimes/{session}/{epoch}/reconcile", authSessionOperator, "", s.operatorOnly(s.sessionRuntimeAction(func(ctx context.Context, sessionID, epochID string) error {
 		_, err := s.sessionRuntime.Reconcile(ctx, sessionID, epochID)
 		return err
 	})))
-	s.route("POST /internal/v1/session-runtimes/{session}/{epoch}/replace", authSessionOperator, "", s.operatorOnly(s.replaceSessionRuntime))
+	s.intakeRoute("POST /internal/v1/session-runtimes/{session}/{epoch}/replace", authSessionOperator, "", s.replaceSessionRuntime)
 	return nil
 }
 

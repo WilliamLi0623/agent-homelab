@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/controllerauth"
@@ -82,6 +83,10 @@ type Server struct {
 	mux                    *routeMux
 	requestAuth            *controllerauth.Authenticator
 	authAudit              *requestAuthAudit
+	// intakePaused refuses every work-creating route (see intakeRoute). It
+	// is set from deployment configuration before serving and never cleared.
+	intakePaused atomic.Bool
+	intakeRoutes []string
 }
 
 type createTaskRequest struct {
@@ -112,8 +117,9 @@ type listTasksResponse struct {
 }
 
 type statusResponse struct {
-	Controller string `json:"controller"`
-	Tasks      int    `json:"tasks"`
+	Controller   string `json:"controller"`
+	Tasks        int    `json:"tasks"`
+	IntakePaused bool   `json:"intake_paused"`
 }
 
 type messageRequest struct {
@@ -248,21 +254,21 @@ func NewServerWithRoutingStateAndRoutesAndSessionRuntime(database *store.Store, 
 	server.route("GET /v1/health", authPublic, "", server.health)
 	server.route("GET /v1/ready", authPublic, "", server.ready)
 	server.route("GET /v1/status", authPrincipal, "read", server.status)
-	server.route("POST /v1/tasks", authPrincipal, "task-write", server.createTask)
+	server.intakeRoute("POST /v1/tasks", authPrincipal, "task-write", server.createTask)
 	server.route("GET /v1/tasks", authPrincipal, "read", server.listTasks)
 	server.route("GET /v1/tasks/{id}", authPrincipal, "read", server.getTask)
 	server.route("GET /v1/tasks/{id}/attempts", authPrincipal, "read", server.listAttempts)
-	server.route("POST /v1/tasks/{id}/messages", authPrincipal, "task-write", server.appendMessage)
-	server.route("POST /v1/tasks/{id}/turns", authPrincipal, "turn", server.continueTask)
+	server.intakeRoute("POST /v1/tasks/{id}/messages", authPrincipal, "task-write", server.appendMessage)
+	server.intakeRoute("POST /v1/tasks/{id}/turns", authPrincipal, "turn", server.continueTask)
 	server.route("GET /v1/tasks/{id}/messages", authPrincipal, "read", server.listMessages)
 	server.route("GET /v1/tasks/{id}/events", authPrincipal, "read", server.listEvents)
 	server.route("GET /v1/tasks/{id}/events/stream", authPrincipal, "read", server.streamEvents)
 	server.route("POST /v1/tasks/{id}/cancel", authPrincipal, "task-cancel", server.cancelTask)
 	server.route("POST /v1/tasks/{id}/cancellations", authPrincipal, "task-cancel", server.createCancellation)
-	server.route("POST /v1/tasks/{id}/attempts", authPrincipal, "attempt-write", server.startAttempt)
-	server.route("POST /v1/tasks/{id}/dispatch", authPrincipal, "dispatch", server.dispatchTask)
+	server.intakeRoute("POST /v1/tasks/{id}/attempts", authPrincipal, "attempt-write", server.startAttempt)
+	server.intakeRoute("POST /v1/tasks/{id}/dispatch", authPrincipal, "dispatch", server.dispatchTask)
 	server.route("POST /v1/tasks/{id}/attempts/{attemptID}/complete", authPrincipal, "complete", server.completeAttempt)
-	server.route("POST /v1/tasks/{id}/retry", authPrincipal, "attempt-write", server.retryTask)
+	server.intakeRoute("POST /v1/tasks/{id}/retry", authPrincipal, "attempt-write", server.retryTask)
 	server.route("POST /v1/tasks/{id}/attempts/{attemptID}/reconcile", authTaskRecovery, "", server.taskRecoveryOnly(server.reconcileAttempt))
 	server.route("POST /v1/tasks/{id}/attempts/{attemptID}/release/reconcile", authTaskRecovery, "", server.taskRecoveryOnly(server.reconcileRelease))
 	server.route("GET /v1/tasks/{id}/attempts/{attemptID}/recovery", authTaskRecovery, "", server.taskRecoveryOnly(server.observeRecovery))
@@ -994,7 +1000,7 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 }
 
 func (s *Server) health(writer http.ResponseWriter, _ *http.Request) {
-	writeJSON(writer, http.StatusOK, map[string]string{"status": "ok"})
+	writeJSON(writer, http.StatusOK, map[string]string{"status": "ok", "intake": s.intakeState()})
 }
 
 func (s *Server) ready(writer http.ResponseWriter, _ *http.Request) {
@@ -1011,7 +1017,7 @@ func (s *Server) status(writer http.ResponseWriter, request *http.Request) {
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "read controller status failed"})
 		return
 	}
-	writeJSON(writer, http.StatusOK, statusResponse{Controller: "ok", Tasks: len(tasks)})
+	writeJSON(writer, http.StatusOK, statusResponse{Controller: "ok", Tasks: len(tasks), IntakePaused: s.IntakePaused()})
 }
 
 func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
