@@ -203,7 +203,7 @@ board.
 
 | Gate | Condition | Who |
 | --- | --- | --- |
-| G1 Deploy commit | The changes merge to `main` in this order, each reviewed and with green CI: the store fix (#206, `28ceb73`), the orchestrator fix, the k3s fix, the gateway/API fix, the intake pause switch, the settlement tool with its legacy task closure, migration 25 (after its review), then this plan. `<new-commit>` is the reviewed `main` commit recorded at deploy time: signed, green CI on that exact commit, on GitHub with the Verified label, and containing every item of that list. If an item is missing, the redeploy waits; S1 exists only for the case the owner explicitly decides to deploy without the settlement tool. | orchestrator |
+| G1 Deploy commit | The changes merge to `main` in this order, each reviewed and with green CI: the audit fixes #206 (store, `28ceb73`) through #211, which include the orchestrator, k3s and gateway/API fixes, the capacity fix (#210) and the custody fix (#211); then the integrated release PR (intake pause switch, settlement tool with its legacy task closure, migration 25); then this plan. `<new-commit>` is the reviewed `main` commit recorded at deploy time: signed, green CI on that exact commit, on GitHub with the Verified label, and containing every item of that list. If an item is missing, the redeploy waits; S1 exists only for the case the owner explicitly decides to deploy without the settlement tool. | orchestrator |
 | G2 Migration 23 divergence | **OWNER decision**, recommended (B): migration 25 (implemented, in review; `GUARDMIG-NOTES.md`) drops and recreates `execution_maintenance_identity` with the rowid clause and creates `execution_maintenance_binding`, with the exact text of the current migration 23, reading and writing no row. 4.2 lists its read-backs. (A) deploying without it leaves both guards absent from the live schema. | owner |
 | G3 Worker naming (F6) | P6 passes. A guest that a claim or release row names with a `status/current` name different from its expected hostname blocks the redeploy: every release of it would stop at `VERIFY_STOPPED`. | operator, read-only |
 | G4 Worker image and template | **OWNER decision** on the order. The redeploy itself starts no worker. Before S9 (first execution): a worker image built from `<new-commit>` is activated by digest (`KUBERNETES_WORKER_IMAGE`) as its own live step, and the template `<template-id>` is read back (template flag, one root disk, the disk the image activation expects). The board's rule stands: the template is not rebuilt while it is unknown which template the Controller clones; this plan confirms it is `<template-id>` by configuration but does not rebuild it. | owner |
@@ -526,7 +526,12 @@ changed), while the old services are stopped. It uses no live credential.
    `connections.log` empty; `controller.log` shows the listen line, exactly
    one `controller intake PAUSED (...)` line and no `open controller store`
    error; every probe as expected; the new idempotency key appears in no
-   table of the copy.
+   table of the copy. The build reports neither the worker VMID range nor
+   the custody settings in its log or health; their check in the rehearsal
+   is that the start succeeds: an out-of-range configuration would end the
+   start with `invalid Proxmox configuration: proxmox dynamic VMID range must
+   be exactly the worker range 3000-3899`, and an invalid custody
+   configuration with `invalid private Controller execution configuration`.
 
 Pass: all of step 6. Fail: the window stops here (R0); the rehearsal
 directory is kept for analysis. The copy is never used for anything else.
@@ -624,6 +629,95 @@ No rotation is part of this plan (owner decision of 2026-11-30: credential
 rotation deferred to this redeploy); the table is what the owner needs if G8
 finds an off-guest holder.
 
+### 7.3 Capacity and custody preconditions (#210, #211)
+
+Facts from the code of the capacity fix (`f0d8910`) and the custody fix
+(`a974275`), and read-only reads of 2026-12-04.
+
+**P15, worker VMID range.** The range is not deployment configuration: the
+Controller passes the constants `controllerVMIDMin = 3000` and
+`controllerVMIDMax = 3899` (`cmd/controller/config.go`), `ValidateConfig`
+refuses any other range at startup (`invalid Proxmox configuration: proxmox
+dynamic VMID range must be exactly the worker range 3000-3899`), and the
+Proxmox runtime refuses every VMID outside 3000-3899 before any request. No
+environment key sets a range (P3's key sets hold `PROXMOX_TEMPLATE_VMID`,
+`PROXMOX_POOL` and `SESSION_RUNTIME_TEMPLATE_VMID`, none of them a range).
+Check before the window, on `<new-commit>`:
+`grep -n -E 'controllerVMID(Min|Max) += (3000|3899)' cmd/controller/config.go`
+prints two lines and
+`grep -n 'WorkerVMIDMin   = 3000\|WorkerVMIDMax   = 3899' internal/capacity/proxmox.go`
+prints two lines; and on the guest, the P3 key-name listings contain no key
+other than these three with `VMID` in its name. Anything else stops the
+window before L1: the new build would refuse to start.
+
+**P16, operator read-only Proxmox checks (OWNER, G6: uses the Controller's
+restricted token).** On the Proxmox host, in a root shell that sources the
+Controller's `proxmox.env` without echoing it, GET requests only, outputs in
+`<host-private-dir>`. `<free-vmid>` is a worker VMID that does not exist,
+`<foreign-vmid>` is an existing guest outside `PROXMOX_POOL` (the template
+`<template-id>`), `<worker-vmid>` an existing pool worker (none exists today;
+then step 4 is replaced by P6).
+
+```sh
+# 1. Inventory: what the restricted token sees versus root
+curl -sS -H "Authorization: $PROXMOX_TOKEN" "$PROXMOX_BASE_URL/api2/json/cluster/resources?type=vm" \
+  | jq -r '.data[].vmid' | sort -n > <host-private-dir>/token-vmids.txt
+pvesh get /cluster/resources --type vm --output-format json | jq -r '.[].vmid' | sort -n > <host-private-dir>/root-vmids.txt
+comm -13 <host-private-dir>/token-vmids.txt <host-private-dir>/root-vmids.txt | awk '$1>=3000 && $1<=3899'
+# 2. Per-guest reads: status code for a free, a foreign and an owned VMID
+for v in <free-vmid> <foreign-vmid> <worker-vmid>; do
+  curl -sS -o /dev/null -w "$v status/current -> %{http_code}\n" -H "Authorization: $PROXMOX_TOKEN" \
+    "$PROXMOX_BASE_URL/api2/json/nodes/$PROXMOX_NODE/lxc/$v/status/current"
+  curl -sS -o /dev/null -w "$v config -> %{http_code}\n" -H "Authorization: $PROXMOX_TOKEN" \
+    "$PROXMOX_BASE_URL/api2/json/nodes/$PROXMOX_NODE/lxc/$v/config"
+done
+# 3. Token permissions on a foreign guest and on the worker pool
+curl -sS -H "Authorization: $PROXMOX_TOKEN" "$PROXMOX_BASE_URL/api2/json/access/permissions?path=/vms/<foreign-vmid>" | jq .
+curl -sS -H "Authorization: $PROXMOX_TOKEN" "$PROXMOX_BASE_URL/api2/json/access/permissions?path=/pool/$PROXMOX_POOL" | jq .
+# 4. Naming: status/current name equals the config hostname for an owned worker
+curl -sS -H "Authorization: $PROXMOX_TOKEN" "$PROXMOX_BASE_URL/api2/json/nodes/$PROXMOX_NODE/lxc/<worker-vmid>/status/current" | jq '.data | {vmid,name,status}'
+curl -sS -H "Authorization: $PROXMOX_TOKEN" "$PROXMOX_BASE_URL/api2/json/nodes/$PROXMOX_NODE/lxc/<worker-vmid>/config" | jq '.data | {hostname}'
+```
+
+Expected: step 1 prints nothing (a worker-range VMID the token cannot see
+would look free to the preflight: stop); step 2's codes are recorded (a 403
+for the foreign VMID means "refused and not excluded", a 500 means
+"UNKNOWN, cancel-only"); step 3's permission maps are recorded and handed to
+S5 (token scope); step 4's `name` equals `hostname`. The reply of a clone
+onto an existing VMID can only be seen with a POST and is not part of this
+check. The token's values and the VMID lists stay private.
+
+**P17, custody store.** The custody root is the execution config's
+`custody_root` key (read the key, not the master key file). Read-only:
+number of entries under the root, total bytes, free bytes of its
+filesystem, and the `custody_limits` keys `QuotaBytes`, `RetainedQuotaBytes`,
+`MaxExpandedBytes`, `MaxObjects`, `Timeout`. On 2026-12-04: root 0700,
+**0 entries, 0 bytes**; about 25 GiB free; `QuotaBytes` 2 GiB,
+`MaxExpandedBytes` 256 MiB, `MaxObjects` 65536, `Timeout` 60 s,
+`RetainedQuotaBytes` absent (0: settled bytes share `QuotaBytes`).
+
+- Rollback: from the custody fix on, each key records `limits.json`, and an
+  invalid result gets `invalid.json`; per the approved custody review, the
+  older binary refuses keys that hold these files. If the store is still
+  empty when a rollback happens (it stays empty until S9 produces the first
+  result), rollback is unaffected; P17 is repeated before any R1/R2. If it is
+  not empty, a rollback must first record the list of keys and their files,
+  then keep the store untouched and not start the older binary on it: that
+  is already past point (f) of section 9, so it is an R2 assessment, and the
+  options are a forward fix or an owner-approved move of the store aside,
+  never deletion.
+- Quota: settled results are charged their actual bytes against
+  `QuotaBytes` plus `RetainedQuotaBytes`, so the store fills over its
+  lifetime; nothing is deleted automatically, and when the total is used up
+  new results are refused (fail closed). Archiving or extending is an owner
+  step under a separately approved procedure; the operator records the
+  store's usage at S0 so the owner can act before the limit.
+- Window rule: **do not lower the custody inspection limits
+  (`MaxExpandedBytes`, `MaxObjects`) while results are in flight during the
+  upgrade.** Unfinished keys from older versions have no `limits.json` and
+  are judged under the limits configured at their next recovery. Today no
+  key exists; the rule holds from S9 on for any later configuration change.
+
 ## 8. Live sequence
 
 Every step: write the intent line to `<record-dir>/intent.jsonl` (time,
@@ -643,7 +737,7 @@ owner confirms each step before it is submitted.
 | L6 | Stage the new build (no activation) | unpack into `<install-root>/<new-tree>/` (root:root, dirs 0755, binaries 0755, `manifest.json` 0644) | each file's sha256 equals the build record | leave the directory inert; undo L4-L1 |
 | L6b | Rehearsal (G10) | section 6 | section 6, step 6 | the window ends: R0 |
 | L7 | Point the Controller and gateway drop-ins at the new build and set `PAUSE` | copy both `zz-controller-revival.conf` files to `<record-dir>/before/`; write the drop-ins, which differ only in the tree component of `ExecStart` plus, in the Controller drop-in, the `PAUSE` line (and, with G8 option (a), `<controller-listen>` set to a loopback address); `systemctl daemon-reload` | `systemctl cat` shows the new path; `diff` against the saved copies shows only those changes; `systemctl show codex-controller-v3 -p Environment` contains `CODEX_CONTROLLER_INTAKE_PAUSED=1`; drop-in modes root:root 0644 | restore both files, `daemon-reload`, read back; undo L4-L1 |
-| L8 | Start the new Controller once (migrations run), paused | P14 again; `systemctl start codex-controller-v3`; record `<t8>` | active; `sha256sum /proc/<pid>/exe` = new hash; `journalctl -u codex-controller-v3 -b \| grep 'controller intake'` shows exactly one `controller intake PAUSED (...)` line; `controller listening`, no `open controller store` error; 4.2 read-backs; `GET /v1/health` 200 with `"intake":"paused"`; ready 200; after 60 s `snap DB post-start`: only the migrations; 4.4 (`post-start`): unchanged | stop the Controller; then R1 (section 9) if its conditions hold, else stop and assess (R2) |
+| L8 | Start the new Controller once (migrations run), paused | P14 again; `systemctl start codex-controller-v3`; record `<t8>` | active; `sha256sum /proc/<pid>/exe` = new hash; `journalctl -u codex-controller-v3 -b \| grep 'controller intake'` shows exactly one `controller intake PAUSED (...)` line; `controller listening`, no `open controller store`, `invalid Proxmox configuration` or `invalid private Controller execution configuration` error (the only startup evidence the build gives for the VMID range and custody settings, 7.3); 4.2 read-backs; `GET /v1/health` 200 with `"intake":"paused"`; ready 200; after 60 s `snap DB post-start`: only the migrations; 4.4 (`post-start`): unchanged | stop the Controller; then R1 (section 9) if its conditions hold, else stop and assess (R2) |
 | L9 | **OWNER (G6)**: authentication and intake read-back | from the guest, without echoing credentials, in this order: anonymous `GET /v1/tasks`; read-only principal `GET /v1/status`, `GET /v1/tasks` and `POST /v1/tasks` (empty body); only if L8 confirmed the new hash and `"intake":"paused"` (on a build without the switch this request would create a task): `live-verifier` `POST /v1/tasks` with a complete valid body and a fresh idempotency key | 401; `"intake_paused":true`; 200 with 33 tasks; 403; `503 {"error":"intake_paused"}`, and afterwards `GET /v1/tasks` and `SELECT count(*) FROM tasks` = 33 and the idempotency key in no table; `snap` unchanged | stop the Controller; R1 |
 | L10 | Start the new gateway | `systemctl start codex-mcp-gateway` | active; new hash; listens only on `<gateway-listen>`; `/proc/<pid>/environ` key names contain no `PROXMOX_*`, `KUBERNETES_TOKEN`, `CODEX_MODEL_SECRET_KEY`; the database path is not readable by the service user | stop the gateway; R1 |
 | L11 | **OWNER (G6)**: authenticated tool use through the gateway | from the guest, JSON-RPC `POST` to `<gateway-listen>` with the gateway bearer credential, in this order: `initialize` (`protocolVersion` `2025-06-18`, empty `capabilities`, a `clientInfo`), `notifications/initialized` (expect 202), `tools/list`, `tools/call` `list_tasks`, `tools/call` `get_task` on one legacy task, `tools/call` `submit_task` with a fresh idempotency key; then one `initialize` without a credential. No session header is used by this transport | tool list includes the read-only tools; `list_tasks` returns 33 tasks; `get_task` returns the task with its state unchanged; `submit_task` returns the tool error `intake_paused: Controller intake is paused; nothing was recorded` and the task count stays 33; the call without a credential is refused; Controller journal shows allowed reads by the gateway principal only; `snap` unchanged | stop the gateway; R1 |
