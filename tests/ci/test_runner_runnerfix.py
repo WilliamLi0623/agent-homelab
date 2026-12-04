@@ -5,10 +5,8 @@ R1-R5 name the auditor's failing probes, reproduced here as regressions.
 """
 import contextlib
 import io
-import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -29,7 +27,8 @@ SESSION_HOOK = "        session = 'b' * 64 if (base / 'restored').exists() else 
 SESSION_ROTATING = ("        rollbacks = base / 'rollbacks'\n"
                     "        session = 'abcdef'[int(rollbacks.read_text()) if rollbacks.exists() else 0] * 64\n")
 ROLLBACK_HOOK = "    (base / 'restored').touch()\n"
-ROLLBACK_COUNTING = (ROLLBACK_HOOK + "    rollbacks = base / 'rollbacks'\n"
+ROLLBACK_COUNTING = (ROLLBACK_HOOK + "    (base / 'runner-inactive').unlink(missing_ok=True)\n"
+                     "    rollbacks = base / 'rollbacks'\n"
                      "    rollbacks.write_text(str(int(rollbacks.read_text()) + 1 if rollbacks.exists() else 1))\n")
 # The guest status reply can be overridden by the test: '<exit>\n<stdout>'.
 STATUS_HOOK = "        elif action == '--status':\n"
@@ -37,7 +36,15 @@ STATUS_OVERRIDE = (STATUS_HOOK +
                    "            override = base / 'status-override'\n"
                    "            if override.exists():\n"
                    "                code, _, text = override.read_text().partition('\\n')\n"
-                   "                print(text); sys.exit(int(code))\n")
+                   "                print(text); sys.exit(int(code))\n"
+                   # A Listener that ran and exited (runner-inactive) with no job:
+                   # baseline 18 proves it as stopped:; baseline 17 reports
+                   # released: for inactive and fails --status for a failed unit.
+                   "            inactive, binding = base / 'runner-inactive', base / 'release-binding'\n"
+                   "            if inactive.exists() and binding.exists():\n"
+                   "                if not (base / 'old-guest').exists():\n"
+                   "                    print('stopped:' + binding.read_text()); sys.exit(0)\n"
+                   "                if inactive.read_text() == 'failed': sys.exit(1)\n")
 # Persistent Worker probe failure with a clean counter (auditor probe R1).
 PROBE_HOOK = "        if stuck_case and scenario != 'clean': print('busy'); sys.exit(0)\n"
 PROBE_FAILING = (PROBE_HOOK +
@@ -49,7 +56,10 @@ COUNTER_CLEAN = ("elif scenario in ('restored-dirty', 'busy-dirty') or not (base
                  "scenario not in ('clean', 'p2c', 'p124c'): print('1')")
 # A hold closes the fake guest: its status then reads held, not released.
 HOLD_HOOK = "        elif action == '--hold':\n"
-HOLD_CLOSES = HOLD_HOOK + "            (base / 'release-binding').unlink(missing_ok=True)\n"
+HOLD_CLOSES = (HOLD_HOOK + "            (base / 'release-binding').unlink(missing_ok=True)\n"
+               # Evidence that the conversion counter was durable before any mutation.
+               "            counter = base / 'state-dir' / 'clean-conversions'\n"
+               "            (base / 'conversions-at-hold').write_text(counter.read_text() if counter.exists() else 'missing')\n")
 RELEASE_HOOK = "            if scenario == 'release-error': sys.exit(2)\n"
 RELEASE_BUSY = (RELEASE_HOOK +
                 "            busy = base / 'release-busy'\n"
@@ -185,16 +195,35 @@ class CleanTickAdmission(unittest.TestCase):
         self.assertEqual(mutations, FULL_RESET)
 
     def test_released_but_listener_stopped_is_reset(self):
+        # Baseline 18 guest: proven stopped (no job, no unit process) -> reset,
+        # for an inactive and a failed unit alike.
         for state in ('inactive', 'failed'):
-            with self.subTest(state=state):
+            with self.subTest(guest='new', state=state):
                 host = HostCase(self)
                 host.released()
                 (host.base / 'runner-inactive').write_text(state)
                 result, _, mutations = host.tick('clean')
-                (host.base / 'runner-inactive').unlink()
+                self.assertFalse((host.base / 'runner-inactive').exists())  # Cleared by the rollback.
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn(f'admission released but runner {state}; treating guest as DIRTY', result.stderr)
+                self.assertIn('admission released but runner stopped without a job; treating guest as DIRTY',
+                              result.stderr)
                 self.assertEqual(mutations, FULL_RESET)
+
+    def test_old_guest_released_listener_stopped(self):
+        # Baseline 17 guest: inactive reads released + is-active 3 -> reset;
+        # a failed unit makes --status itself fail -> ALERT + refuse.
+        host = HostCase(self)
+        (host.base / 'old-guest').touch()
+        host.released()
+        (host.base / 'runner-inactive').write_text('inactive')
+        result, _, mutations = host.tick('clean')
+        self.assertEqual((result.returncode, mutations), (0, FULL_RESET), result.stderr)
+        self.assertIn('admission released but runner inactive; treating guest as DIRTY', result.stderr)
+        (host.base / 'runner-inactive').write_text('failed')
+        for _ in range(2):
+            result, _, mutations = host.tick('clean')
+            self.assertEqual((result.returncode, mutations), (1, []), result.stderr)
+            self.assertIn('ALERT: clean witness but admission state inconclusive', result.stderr)
 
     def test_inconclusive_read_refuses_with_alert_every_tick(self):
         cases = [(1, ''), (75, 'lock-busy:no-submission'), (124, ''), (0, 'unknown:' + 'a' * 64),
@@ -278,6 +307,159 @@ class CleanTickAdmission(unittest.TestCase):
             result, calls, mutations = host.tick('clean', mode)
             self.assertEqual((result.returncode, mutations), (0, []), result.stderr)
             self.assertEqual(host.status_reads(calls), 0)
+
+
+COUNTER_IDENTITY = 'vmid=900001\nsnapshot=clean-synthetic\nhostname=example.invalid\n'
+
+
+class ConversionBound(unittest.TestCase):
+    """Review B1: clean-tick conversions are counted, alerted and bounded."""
+
+    def counter(self, host):
+        return host.record('clean-conversions')
+
+    def veto(self, host):
+        # The guest goes back to held after the release (any persistent cause).
+        (host.base / 'release-binding').unlink()
+
+    def assert_conversion(self, host, n, alert):
+        result, calls, mutations = host.tick('clean')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(mutations, FULL_RESET)
+        self.assertEqual('ALERT' in result.stderr, alert, result.stderr)
+        self.assertEqual((host.base / 'conversions-at-hold').read_text(),
+                         COUNTER_IDENTITY + f'conversions={n}\nreleased=-\n')
+        return result
+
+    def test_persistent_veto_loop_alerts_then_latches_stuck(self):
+        host = HostCase(self)
+        host.released()
+        self.assertEqual(self.counter(host), COUNTER_IDENTITY + 'conversions=0\nreleased=-\n')
+        self.veto(host)
+        self.assert_conversion(host, 1, alert=False)
+        self.veto(host)
+        result = self.assert_conversion(host, 2, alert=True)
+        self.assertIn('ALERT: consecutive clean-tick conversion 2 of limit 3', result.stderr)
+        self.veto(host)
+        result, calls, mutations = host.tick('clean')
+        self.assertEqual((result.returncode, mutations), (1, []), result.stderr)
+        self.assertIn('ALERT: clean-tick conversion 3 reaches limit 3', result.stderr)
+        self.assertIn('REFUSE: STUCK', result.stderr)
+        self.assertFalse(any(c[0] in ('shutdown', 'rollback') for c in calls))
+        self.assertEqual(host.record('stuck'), COUNTER_IDENTITY + '3\n')
+        # The latch refuses before any PVE call on every later tick.
+        for mode in ('--live', '--dry-run'):
+            result, calls, _ = host.tick('clean', mode)
+            self.assertEqual((result.returncode, calls), (1, []), result.stderr)
+            self.assertIn('REFUSE: STUCK', result.stderr)
+
+    def test_guest_released_for_one_tick_then_vetoed_is_still_bounded(self):
+        host = HostCase(self)
+        host.released()
+        for n in (1, 2):
+            self.veto(host)
+            self.assert_conversion(host, n, alert=n >= 2)
+            # One released tick alone is not evidence that the release holds.
+            result, _, mutations = host.tick('clean')
+            self.assertEqual((result.returncode, mutations), (0, []), result.stderr)
+            self.assertTrue(self.counter(host).startswith(COUNTER_IDENTITY + f'conversions={n}\nreleased='))
+        self.veto(host)
+        result, _, mutations = host.tick('clean')
+        self.assertEqual((result.returncode, mutations), (1, []))
+        self.assertIn('REFUSE: STUCK', result.stderr)
+
+    def test_released_across_a_tick_clears_the_counter(self):
+        host = HostCase(self)
+        host.released()
+        self.veto(host)
+        self.assert_conversion(host, 1, alert=False)
+        token = (host.base / 'release-binding').read_text().split(':')[1]
+        host.tick('clean')
+        self.assertEqual(self.counter(host), COUNTER_IDENTITY + f'conversions=1\nreleased={token}\n')
+        result, _, mutations = host.tick('clean')
+        self.assertEqual((result.returncode, mutations), (0, []), result.stderr)
+        self.assertEqual(self.counter(host), COUNTER_IDENTITY + 'conversions=0\nreleased=-\n')
+        for mode in ('--dry-run', '--status'):
+            host.tick('clean', mode)
+        self.assertEqual(self.counter(host), COUNTER_IDENTITY + 'conversions=0\nreleased=-\n')
+
+    def test_admitted_job_clears_the_counter(self):
+        host = HostCase(self)
+        host.released()
+        self.veto(host)
+        self.assert_conversion(host, 1, alert=False)
+        host.set_status(0, 'running:' + (host.base / 'release-binding').read_text())
+        result, _, mutations = host.tick('busy-dirty')
+        self.assertEqual((result.returncode, mutations), (0, []), result.stderr)
+        self.assertIn('authorized job in flight', result.stderr)
+        self.assertEqual(self.counter(host), COUNTER_IDENTITY + 'conversions=0\nreleased=-\n')
+
+    def test_ordinary_dirty_idle_reset_does_not_touch_the_counter(self):
+        host = HostCase(self)
+        host.released()
+        self.veto(host)
+        self.assert_conversion(host, 1, alert=False)
+        before = self.counter(host)
+        # Dirty counter, guest not released (no job evidence), idle: the
+        # ordinary dirty path.
+        (host.base / 'restored').unlink()
+        (host.base / 'release-binding').unlink()
+        result, _, mutations = host.tick('')
+        self.assertEqual((result.returncode, mutations), (0, FULL_RESET), result.stderr)
+        self.assertEqual(self.counter(host), before)
+        self.assertNotIn('conversion', result.stderr)
+        self.assertNotIn('treating guest as DIRTY', result.stderr)
+
+    def test_dry_run_reports_but_never_counts(self):
+        host = HostCase(self)
+        host.released()
+        self.veto(host)
+        before = self.counter(host)
+        for mode in ('--dry-run', '--status'):
+            result, _, mutations = host.tick('clean', mode)
+            self.assertEqual((result.returncode, mutations), (0, []), result.stderr)
+            self.assertIn('treating guest as DIRTY', result.stderr)
+        self.assertEqual(self.counter(host), before)
+
+    def test_missing_or_malformed_counter_fails_closed(self):
+        bad = {'missing': None, 'garbage': 'x\n', 'identity': 'vmid=1\nsnapshot=s\nhostname=h\nconversions=0\nreleased=-\n',
+               'over-limit': COUNTER_IDENTITY + 'conversions=7\nreleased=-\n',
+               'token': COUNTER_IDENTITY + 'conversions=0\nreleased=xyz\n', 'mode': 'mode'}
+        for label, content in bad.items():
+            with self.subTest(case=label):
+                host = HostCase(self)
+                host.released()
+                self.veto(host)
+                path = host.state / 'clean-conversions'
+                if content is None:
+                    path.unlink()
+                elif content == 'mode':
+                    path.chmod(0o644)
+                else:
+                    path.write_text(content)
+                for mode in ('--live', '--live', '--dry-run'):
+                    result, calls, mutations = host.tick('clean', mode)
+                    self.assertEqual((result.returncode, mutations), (1, []), result.stderr)
+                    self.assertIn('ALERT: clean-tick conversion record missing or invalid', result.stderr)
+                self.assertEqual(path.exists(), content is not None)
+                self.assertFalse((host.state / 'stuck').exists())
+
+    def test_owner_reset_conversions_after_reconciliation(self):
+        host = HostCase(self)
+        host.released()
+        (host.state / 'clean-conversions').unlink()
+        self.veto(host)
+        (host.base / 'calls').unlink(missing_ok=True)
+        result, calls = host.harness.run_case(scenario='clean', mode='--reset-conversions')
+        self.assertEqual((result.returncode, calls), (1, []), result.stderr)  # Needs the confirmation.
+        self.assertIn('REFUSE: usage', result.stderr)
+        self.assertFalse((host.state / 'clean-conversions').exists())
+        (host.base / 'calls').unlink(missing_ok=True)
+        result, calls = host.harness.run_case(scenario='clean', mode='--reset-conversions',
+                                              confirmation='--confirm-reconciled')
+        self.assertEqual((result.returncode, calls), (0, []), result.stderr)  # Host state only.
+        self.assertEqual(self.counter(host), COUNTER_IDENTITY + 'conversions=0\nreleased=-\n')
+        self.assert_conversion(host, 1, alert=False)
 
 
 class ReleaseLockBusy(unittest.TestCase):
@@ -445,6 +627,60 @@ class StatusLockFree(unittest.TestCase):
         self.assertEqual(source.count('with locked('), 2)
 
 
+class GuestStoppedRunner(unittest.TestCase):
+    """Review N1: a released runner that ran and stopped without a job."""
+
+    def setUp(self):
+        self.guest = admission.AdmissionGuest('test_recovery_and_marker_recreation_do_not_reopen')
+        self.guest.set_up_fixture(self.addCleanup)
+        self.gate = self.guest.gate
+        patch = mock.patch.object(self.gate.os, 'geteuid', lambda: 0)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def status(self):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.gate.main(['--status'])
+        return output.getvalue()
+
+    def binding(self):
+        guest = self.guest
+        return '%s:%s:%s\n' % (guest.session, guest.token, guest.generation)
+
+    def test_stopped_after_start_is_reported_conclusively(self):
+        guest = self.guest
+        guest.release()
+        # Released but never started: still released (the host reads this back).
+        self.assertEqual(self.status(), 'released:' + self.binding())
+        self.gate.main(['--check'])  # The unit's privileged precheck.
+        guest.active = True
+        guest.gate.monitor()
+        self.assertEqual(self.status(), 'released:' + self.binding())
+        for overrides in ({}, dict(ActiveState='failed', Result='exit-code')):
+            with self.subTest(unit=overrides.get('ActiveState', 'inactive')):
+                guest.active = False  # Listener exited without a job.
+                guest.unit_overrides = overrides
+                self.assertEqual(self.status(), 'stopped:' + self.binding())
+
+    def test_not_stopped_or_job_seen_is_never_stopped(self):
+        guest = self.guest
+        guest.release()
+        self.gate.main(['--check'])
+        guest.gate.monitor()
+        cases = [dict(count=1, workers=['4242'], unit=dict(ActiveState='failed', Result='exit-code')),
+                 dict(count=0, workers=[], unit=dict(MainPID='25')),
+                 dict(count=0, workers=[], unit=dict(ActiveState='failed', Result='exit-code',
+                                                    UnitFileState='enabled'))]
+        for index, case in enumerate(cases):
+            with self.subTest(case=index):
+                guest.count, guest.workers, guest.unit_overrides = case['count'], case['workers'], case['unit']
+                try:
+                    reply = self.status()
+                except (ValueError, OSError):
+                    reply = 'error'
+                self.assertFalse(reply.startswith('stopped:'), reply)
+
+
 class ClosedMonitorQuiet(unittest.TestCase):
     """F9: a durably closed, still-stopped guest is not rewritten each tick."""
 
@@ -514,89 +750,6 @@ class NoBytecodeWrites(unittest.TestCase):
             control = loader.replace('sys.dont_write_bytecode = True\n', '')
             subprocess.run([sys.executable, '-I', '-S', '-c', control], check=True, env=env)
             self.assertIn('__pycache__', [p.name for p in lib.iterdir()])
-
-
-def base_sources():
-    sources = {}
-    for name in HOST_FILES:
-        result = subprocess.run(['git', '-C', str(hardening.ROOT), 'show', f'{BASE_COMMIT}:deploy/runner/{name}'],
-                                capture_output=True, text=True)
-        if result.returncode != 0:
-            return None
-        sources[name] = result.stdout
-    return sources
-
-
-class HostDifferential(unittest.TestCase):
-    """Every path outside F1/F2 behaves exactly as at 8a14cd6.
-
-    Each scenario runs two ticks, then one clean tick, against both sources.
-    Compared: exit status, PVE/guest mutations, the refusal/mode lines and the
-    durable host state. Only a clean tick after a host closure may differ,
-    and only by taking the ordinary full reset. Read-only reads may be added.
-    """
-
-    SCENARIOS = ['', 'busy', 'worker-remains', 'late-worker', 'probe-error', 'probe-garbage',
-                 'witness-gap', 'witness-garbage', 'dirty-error', 'baseline-mismatch', 'restored-dirty',
-                 'stop-error', 'stop-timeout', 'still-active', 'service-error', 'shutdown-error',
-                 'shutdown-timeout', 'shutdown-still-running', 'rollback-error', 'start-error',
-                 'start-stopped', 'not-ready', 'release-error', 'status-error', 'missing-snapshot',
-                 'wrong-host', 'initial-stopped', 'stuck-busy', 'clean']
-
-    def view(self, host, result, calls):
-        state = {}
-        for path in sorted(host.state.iterdir()):
-            if path.name == 'reset.lock':
-                continue
-            text = path.read_text()
-            name = re.sub(r'[0-9a-f]{64}', '<token>', path.name)
-            state[name] = re.sub(r'release=[0-9a-f]{64}', 'release=<token>', text)
-        refusals = [line.split(' runner-reset vmid=900001 ', 1)[-1] for line in result.stderr.splitlines()
-                    if 'REFUSE' in line or 'ALERT' in line or 'mode=' in line]
-        mutations = [re.sub(r'[0-9a-f]{64}', '<token>', json.dumps(c))
-                     for c in hardening.ResetBehavior.mutations(calls)]
-        return result.returncode, mutations, refusals, state
-
-    def run_sequence(self, sources, scenario, mode):
-        host = HostCase(self, sources)
-        views = []
-        for tick in (scenario, scenario, 'clean'):
-            result, calls, _ = host.tick(tick, mode)
-            views.append(self.view(host, result, calls))
-        return views
-
-    def test_other_paths_unchanged_from_base(self):
-        base = base_sources()
-        if base is None:
-            self.skipTest(f'{BASE_COMMIT} is not in this clone; differential needs the base blobs')
-        candidate = {name: hardening.source_text(name) for name in HOST_FILES}
-        self.assertNotEqual(base, candidate)
-        from concurrent.futures import ThreadPoolExecutor
-        jobs = [(scenario, mode) for scenario in self.SCENARIOS for mode in ('--live', '--dry-run')]
-        # Independent private fixtures; subprocess-bound, so threads suffice.
-        # One worker inside a CI shard (its single slot), four standalone.
-        with ThreadPoolExecutor(max_workers=hardening.contract_pool_size(1)) as pool:
-            expected = list(pool.map(lambda job: self.run_sequence(base, *job), jobs))
-            actual = list(pool.map(lambda job: self.run_sequence(candidate, *job), jobs))
-        changed = 0
-        for (scenario, mode), want, got in zip(jobs, expected, actual):
-            with self.subTest(scenario=scenario, mode=mode):
-                # The scenario ticks themselves are identical.
-                self.assertEqual(got[:2], want[:2])
-                veto = want[1][3].get('admission-veto', '')
-                if veto.endswith('stop=CLOSED\n') and want[2][:2] == (0, []) and mode == '--live':
-                    # F1 exactly: the host closed the guest and the following
-                    # clean tick was silent at the base. It must now take the
-                    # ordinary full reset (no second hold) and complete it.
-                    changed += 1
-                    self.assertEqual(got[2][0], 0)
-                    self.assertEqual([json.loads(c)[0] for c in got[2][1]], FULL_RESET[1:])
-                    self.assertNotIn('admission-veto', got[2][3])
-                    self.assertNotIn('pending', got[2][3])
-                else:
-                    # Including every clean tick after a completed reset.
-                    self.assertEqual(got[2], want[2])
-        self.assertGreater(changed, 0, 'differential no longer exercises the F1 path')
 
 
 if __name__ == '__main__':

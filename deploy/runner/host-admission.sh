@@ -9,6 +9,12 @@ admission_unused=''
 admission_generation=''
 admission_closed_now=''
 validated_rootfs=''
+# Consecutive clean-tick conversions (held-and-clean guest -> full reset).
+# Third consecutive conversion latches STUCK instead of a third rollback.
+CONVERSIONS=$STATE_DIR/clean-conversions
+CONVERSION_LIMIT=3
+conversion_count=''
+conversion_seen=''
 
 admission_record() {
     local file=$1 value=$2 temporary
@@ -473,8 +479,9 @@ admission_clean_check() {
     # A clean counter alone never proves the runner is available. Once this
     # host has closed or released the guest, a clean tick must read back a
     # bound released/running guest with an active runner, or take the full
-    # reset (a fresh rollback replays nothing), or refuse loudly every tick.
-    # Read-only: no hold, stop, release or start is submitted here.
+    # reset (a fresh rollback replays nothing) under the bounded conversion
+    # counter, or refuse loudly every tick. No hold, stop, release or start is
+    # submitted here; only the host-local conversion record is written.
     local result status=0 receipts state
     receipts=("$STATE_DIR"/completed-*)
     if [[ -z $admission_stop && ! -e ${receipts[0]} && ! -L ${receipts[0]} ]]; then
@@ -493,14 +500,23 @@ admission_clean_check() {
             # systemctl is-active: exit 0 only for active, 3 for inactive/failed.
             state=$(timeout 30 pct exec "$VMID" -- systemctl is-active -- "$GUEST_SERVICE" 2>/dev/null) || status=$?
             case "$status:$state" in
-                0:active) return 0 ;;
+                0:active)
+                    conversion_released "$result"
+                    return 0 ;;
                 3:inactive|3:failed)
-                    log "WARNING: clean witness, admission released but runner $state; treating guest as DIRTY"
-                    dirty=dirty
+                    # Baseline 17 guest: only an inactive unit with Result
+                    # success reads released; a failed one fails --status.
+                    admission_convert "admission released but runner $state"
                     return 0 ;;
             esac
             log "ALERT: clean witness, admission released but runner state inconclusive (read status=$status); reset refused"
             refuse 'released runner state unknown on clean witness'
+        fi
+        if [[ -z $admission_stop && $result == stopped:* ]] && admission_release_bound "released:${result#stopped:}"; then
+            # Baseline 18 guest proof: the Listener started under this release
+            # and stopped (inactive or failed) with no job and no unit process.
+            admission_convert 'admission released but runner stopped without a job'
+            return 0
         fi
         if [[ $result =~ ^(held|held-unreconciled):([0-9a-f]{64})$ ]]; then
             state=${BASH_REMATCH[1]}
@@ -509,13 +525,98 @@ admission_clean_check() {
                 refuse 'admission is not held for the stopped generation'
             fi
             # Conclusively not released and the runner unit is stopped.
-            log "WARNING: clean witness but admission $state; runner not released; treating guest as DIRTY"
-            dirty=dirty
+            admission_convert "admission $state; runner not released"
             return 0
         fi
     fi
     log "ALERT: clean witness but admission state inconclusive (read status=$status); runner availability unproven; reset refused"
     refuse 'admission state unknown on clean witness'
+}
+conversion_invalid() {
+    log 'ALERT: clean-tick conversion record missing or invalid; no conversion or reset; owner reconciliation required (runner-reset.sh --reset-conversions --confirm-reconciled)'
+    refuse 'clean-tick conversion record missing or invalid'
+}
+conversion_load() {
+    # Returns 1 only when the record is absent; anything else invalid refuses.
+    local content rest
+    [[ -e $CONVERSIONS || -L $CONVERSIONS ]] || return 1
+    trusted_path "$CONVERSIONS"
+    [[ -f $CONVERSIONS && ! -L $CONVERSIONS && $(stat -c '%a' -- "$CONVERSIONS") == 600 ]] || conversion_invalid
+    content=$(cat -- "$CONVERSIONS")
+    rest=${content#"$busy_identity"$'\n'}
+    [[ $content != "$rest" && $rest =~ ^conversions=([0-9])$'\n'released=(-|[0-9a-f]{64})$ ]] || conversion_invalid
+    conversion_count=${BASH_REMATCH[1]} conversion_seen=${BASH_REMATCH[2]}
+    (( conversion_count < CONVERSION_LIMIT )) || conversion_invalid
+}
+conversion_save() {
+    # Atomic, file- and directory-synced, survives host reboot.
+    conversion_count=$1 conversion_seen=$2
+    admission_record "$CONVERSIONS" "$busy_identity"$'\n'"conversions=$conversion_count"$'\n'"released=$conversion_seen"
+}
+conversion_init() {
+    # Create a zero record only for a host with no release history (its first
+    # closure or first release). Never recreate a deleted record otherwise.
+    local receipts
+    [[ $mode == --live || $mode == --bootstrap-release ]] || return 0
+    [[ ! -e $CONVERSIONS && ! -L $CONVERSIONS ]] || return 0
+    receipts=("$STATE_DIR"/completed-*)
+    if (( $# == 1 )); then
+        [[ ${#receipts[@]} == 1 && ${receipts[0]} == "$STATE_DIR/completed-$1" ]] || return 0
+    else
+        [[ ! -e ${receipts[0]} && ! -L ${receipts[0]} ]] || return 0
+    fi
+    conversion_save 0 -
+}
+conversion_released() {
+    # Positive evidence: the same bound release read back released/running with
+    # an active runner on two consecutive clean ticks (it stayed released
+    # across a full tick interval). The first sighting only records the token.
+    local token=${1#*:}
+    token=${token#*:}
+    token=${token%%:*}
+    if [[ $mode != --live ]]; then return 0; fi  # Observers never write.
+    if ! conversion_load; then
+        conversion_save 0 -
+        return 0
+    fi
+    if [[ $conversion_seen == "$token" ]]; then
+        if [[ $conversion_count != 0 ]]; then
+            log "admission stayed released across a tick; clean-tick conversion count cleared (was $conversion_count)"
+            conversion_save 0 -
+        fi
+    elif [[ $conversion_count != 0 ]]; then
+        conversion_save "$conversion_count" "$token"
+    fi
+}
+conversion_job() {
+    # Positive evidence: a job was admitted under a bound host release.
+    if [[ $mode != --live ]]; then return 0; fi  # Observers never write.
+    if ! conversion_load || [[ $conversion_count != 0 || $conversion_seen != - ]]; then
+        log 'job admitted under a bound release; clean-tick conversion count cleared'
+        conversion_save 0 -
+    fi
+}
+admission_convert() {
+    # One clean-tick conversion. The incremented count is durable BEFORE any
+    # hold, shutdown or rollback it authorizes; observers never write it.
+    local reason=$1 next
+    conversion_load || conversion_invalid
+    next=$((conversion_count + 1))
+    if (( next >= CONVERSION_LIMIT )); then
+        log "ALERT: clean-tick conversion $next reaches limit $CONVERSION_LIMIT (clean witness but $reason); no further rollback"
+        if [[ $mode == --live ]]; then
+            busy_ticks=$next
+            write_busy_record "$STUCK"
+        fi
+        refuse 'STUCK: repeated held-and-clean guest after full resets; owner reconciliation required; no automatic retry, reset or runner restart'
+    fi
+    if [[ $mode == --live ]]; then conversion_save "$next" -; fi
+    if (( next >= 2 )); then
+        log "ALERT: consecutive clean-tick conversion $next of limit $CONVERSION_LIMIT: clean witness but $reason; treating guest as DIRTY"
+    else
+        log "WARNING: clean witness but $reason; treating guest as DIRTY"
+    fi
+    dirty=dirty
 }
 admission_hold() {
     local result
@@ -542,6 +643,7 @@ admission_close() {
     # veto/UNKNOWN before submission; a crash here never authorizes another try.
     validate_target
     admission_session=$(admission_read_session) || exit 1
+    conversion_init
     admission_stop=UNKNOWN
     admission_save
     intent stop-runner
@@ -652,6 +754,7 @@ admission_deliver() {
     # boundary leave the guest held; neither timer nor witness manufactures a
     # replacement release. Immutable per-release receipts stay on the host.
     admission_record "$STATE_DIR/completed-$token" "$release_identity"
+    conversion_init "$token"
     rm -- "$PENDING" || exit 1
     sync -f "$STATE_DIR" || exit 1
     admission_record "$STATE_DIR/release-$token" "$release_identity"

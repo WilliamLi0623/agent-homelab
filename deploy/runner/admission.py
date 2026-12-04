@@ -472,10 +472,18 @@ def status_reply():
     if data['phase'] == 'RELEASED':
         data, _, sample = checked_observation()
         fields = unit_state(config()[0])
+        binding = ':' + data['session'] + ':' + data['token'] + ':' + data['generation']
+        if (data['start_attempted'] and not data['job'] and sample['count'] == 0 and
+                not sample['workers'] and fields['UnitFileState'] == 'disabled' and stopped_state(fields)):
+            # The once-only Listener ran (precheck passed) and stopped, inactive
+            # or failed, with no job seen and no unit process or cgroup left.
+            # Never reported before the start, so a release read-back still
+            # reads released.
+            return 'stopped' + binding
         if fields['UnitFileState'] != 'disabled' or fields['Result'] != 'success':
             raise ValueError('runner boot/failure state unreconciled')
         phase = 'released' if sample['count'] == 0 else ('running' if sample['workers'] else 'finished')
-        return phase + ':' + data['session'] + ':' + data['token'] + ':' + data['generation']
+        return phase + binding
     fields = unit_state(config()[0])
     phase = ('held' if releasable(fields) else 'held-unreconciled') if stopped_state(fields) else 'unknown'
     return phase + ':' + data['session']

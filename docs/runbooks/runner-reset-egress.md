@@ -34,12 +34,19 @@ P3). Nothing here was deployed or run against a live guest.
   - `released:`/`running:` bound to both host receipts, with
     `systemctl is-active` of the runner reporting `active` (exit 0): unchanged,
     no mutation.
-  - `held:`/`held-unreconciled:` (the runner unit is stopped), or released but
-    the runner `inactive`/`failed` (exit 3): logged
-    `WARNING: clean witness ...; treating guest as DIRTY`, then the ordinary
-    dirty path: hold read-back, idle proof, shutdown, rollback, start, fresh
-    release. A fresh rollback replays nothing; it is the designed way to get a
-    clean released guest.
+  - A conversion: `held:`/`held-unreconciled:` (the runner unit is stopped);
+    or released and the Listener stopped without a job. This is either the
+    baseline-18 reply `stopped:SESSION:TOKEN:GENERATION` (the precheck ran,
+    the unit is inactive or failed with no process or cgroup, no job seen,
+    count 0), or, on baseline 17, `released:` plus `systemctl is-active`
+    reporting `inactive` (exit 3). A conversion takes the ordinary dirty path:
+    hold read-back, idle proof, shutdown, rollback, start, fresh release. A
+    fresh rollback replays nothing; it is the designed way to get a clean
+    released guest. The #195 unused-release step is a conversion too.
+  - On baseline 17 a **failed** released unit makes `--status` itself fail
+    (`runner boot/failure state unreconciled`), so the host sees an
+    inconclusive read: ALERT + refuse every tick (manual). Baseline 18 proves
+    that state as `stopped:` and converts it.
   - Anything else (read failure, timeout, lock busy, `unknown:`, `finished:`,
     unbound or malformed reply, inconclusive runner state, a host-closed
     session differing from the guest's held session, host stop `UNKNOWN`):
@@ -48,6 +55,40 @@ P3). Nothing here was deployed or run against a live guest.
   - A host that never released the guest (no `completed-*`, no
     `admission-veto`: before the explicit first release) is unchanged. The
     first release stays the operator bootstrap transition.
+- Host: bounded conversions. The host keeps
+  `/var/lib/homelab-runner-reset/clean-conversions`: identity, `conversions=N`
+  and `released=TOKEN|-`. It is mode 0600, atomically replaced, file- and
+  directory-synced, and survives host reboot. Each live conversion writes N+1
+  **before** the hold, shutdown or rollback it authorizes.
+  - Conversion 1 logs `WARNING`. Conversion 2 logs
+    `ALERT: consecutive clean-tick conversion 2 of limit 3` and still resets.
+  - The third consecutive conversion does not reset. It logs
+    `ALERT: clean-tick conversion 3 reaches limit 3`, writes the existing
+    `stuck` latch and refuses. Every later invocation refuses before any PVE
+    call until owner recovery.
+  - The limit is 3: one conversion is the normal recovery from a reboot or veto
+    and one more rules out a transient on the fresh boot. A third means the
+    fresh rollback itself does not yield a usable runner, so each further
+    rollback would only churn.
+  - The count returns to 0 only on positive evidence. Either a job was
+    admitted (a dirty counter with the guest `released:`/`running:` bound to
+    the host receipts, the `authorized` path), or the same bound release read
+    back released with an active runner on two consecutive clean ticks (it
+    stayed released across a tick). One released tick only records the token.
+  - The ordinary dirty-idle reset, dry-run and `--status` never change the
+    record.
+  - The host creates a zero record only at its first-ever closure or first
+    release (no prior `completed-*`), or on positive evidence. A missing (for
+    example deleted) or malformed, wrong-mode, wrong-identity or over-limit
+    record makes any conversion refuse with
+    `ALERT: clean-tick conversion record missing or invalid`, every tick and
+    with no mutation. It is never silently reset to zero.
+  - Owner recovery, after reconciling the guest by read-back:
+    `runner-reset.sh --reset-conversions --confirm-reconciled` sets the record
+    to 0. It is host-local, makes no PVE call and is refused while `pending`
+    exists. Then clear `stuck` with the existing STUCK owner procedure. A
+    host upgraded while its guest is stranded (records from before this
+    change, no counter) needs this one command before the first conversion.
 - Host. `--release` returning exactly exit 75 with
   `lock-busy:no-submission` is a proven non-submission: the host records the
   guest's (read-back held) session as `stop=CLOSED`, deletes the undelivered
@@ -77,6 +118,12 @@ P3). Nothing here was deployed or run against a live guest.
 - A host-closed session with a guest that has since rebooted into another
   held session refuses with an ALERT on every tick. Reconcile it by
   read-back; it is not reset automatically.
+- A persistent cause of held-and-clean guests ends in STUCK after two
+  conversions (see bounded conversions above). Recover with
+  `--reset-conversions --confirm-reconciled` and the STUCK owner procedure,
+  after finding the cause.
+- On baseline 17, a released runner unit that failed refuses with an ALERT
+  every tick (the guest cannot prove it); baseline 18 converts it.
 - F3 (revocation between confirmed release and the runner start still
   latches `step=start-runner`), F5 (a full guest state filesystem turns a
   hold into UNKNOWN), F6 (100 ms witness publication window) and F8 (host
@@ -86,7 +133,8 @@ P3). Nothing here was deployed or run against a live guest.
 ### Deployment note
 
 - Host files: `/usr/local/lib/homelab-runner/runner-reset.sh` and
-  `host-admission.sh` on the PVE host. `common.sh` is unchanged. Deploy them
+  `host-admission.sh` on the PVE host. `common.sh` is unchanged. New host
+  state: `clean-conversions` (see above) and the `--reset-conversions` mode. Deploy them
   with the usual procedure: stop `homelab-runner-reset.timer` and confirm
   that no reset is in flight, back up the installed files, install atomically
   (root-owned, not group/other writable), run `runner-reset.sh --dry-run` and
@@ -100,11 +148,27 @@ P3). Nothing here was deployed or run against a live guest.
 - The host change works with the current guest files (baseline 17). Its
   only guest contract is the existing `--status` replies and the `--release`
   exit 75 + `lock-busy:no-submission` reply, which baseline 17 already
-  returns. Deploy the host files first. Until baseline 18, `--status` on
-  baseline 17 still takes the lock, now on every clean tick of a released
-  guest: an F4-style veto of an idle released runner is then reset by F1
-  rather than stranded, and a lock-busy status read refuses with an ALERT for
-  that tick.
+  returns. It also accepts the new baseline-18 `stopped:` reply. Every other
+  reply stays inconclusive (ALERT + refuse).
+- Host-first risk on baseline 17: the old `--status` holds the guest's
+  exclusive admission lock while it runs the witness observation and
+  `systemctl show`. Before, the host read it only while a job ran (counter
+  1). With this host it runs on **every clean tick** of a released guest. If
+  one read keeps the lock longer than the monitor can tolerate, the monitor's
+  2 s marker freshness bound (`MAX_AGE_NS`, about 1.5 s of lock hold) vetoes
+  the idle runner. The next tick then converts it, and with the bounded
+  counter that may end in STUCK. A job assigned in that window can be cut.
+  - Measure on baseline 17 before enabling the timer. On the guest, as root,
+    time about 20 consecutive read-only reads while the runner is released
+    and idle, and again during a CI job:
+    `time /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py --status`.
+    Count monitor vetoes in the same window
+    (`journalctl -u homelab-runner-admission-monitor.service` for
+    `marker-stale`).
+  - Proceed host-first only if the maximum is well below 1 s and no
+    `marker-stale` appears. Otherwise deploy host and guest together.
+  - Either way, ship baseline `runner-filtered-18` promptly: its `--status`
+    takes no lock.
 
 ## RELBIND source update, 2026-12-02 (not deployed)
 
