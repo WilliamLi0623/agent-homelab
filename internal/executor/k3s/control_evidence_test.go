@@ -75,7 +75,7 @@ func TestWorkerPodNamingAnotherNamespaceIsNotTheControlTarget(t *testing.T) {
 				name += "/pinned"
 			}
 			t.Run(name, func(t *testing.T) {
-				pod := map[string]any{"metadata": map[string]any{"name": "pod-original", "uid": "pod-uid", "namespace": namespace, "labels": labels, "ownerReferences": []any{map[string]string{"kind": "Job", "name": jobID, "uid": "job-uid"}}}}
+				pod := map[string]any{"kind": "Pod", "apiVersion": "v1", "metadata": map[string]any{"name": "pod-original", "uid": "pod-uid", "namespace": namespace, "labels": labels, "ownerReferences": []any{map[string]string{"kind": "Job", "name": jobID, "uid": "job-uid"}}}}
 				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					switch {
 					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/jobs/"+jobID):

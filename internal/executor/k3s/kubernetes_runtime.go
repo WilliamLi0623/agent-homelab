@@ -159,7 +159,9 @@ type kJob struct {
 	} `json:"status"`
 }
 type kPod struct {
-	Metadata struct {
+	Kind       string `json:"kind"`
+	APIVersion string `json:"apiVersion"`
+	Metadata   struct {
 		Name            string            `json:"name"`
 		UID             string            `json:"uid"`
 		Namespace       string            `json:"namespace"`
@@ -171,6 +173,7 @@ type kPod struct {
 		} `json:"ownerReferences"`
 	} `json:"metadata"`
 }
+
 type kPodList struct {
 	Items []kPod `json:"items"`
 }
@@ -336,6 +339,8 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 		container["resources"] = resources
 	}
 	podSpec := map[string]any{
+		"hostPID":                      false,
+		"shareProcessNamespace":        false,
 		"restartPolicy":                "Never",
 		"automountServiceAccountToken": false,
 		"serviceAccountName":           r.config.ServiceAccount,

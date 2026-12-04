@@ -118,6 +118,10 @@ func (a *CapacityAdapter) Claim(ctx context.Context, request CapacityClaimReques
 func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimRequest) (store.CapacityClaim, error) {
 	blocked := map[int]struct{}{}
 	for tries := 0; tries < 1000; tries++ {
+		// Upgrade recovery for an orphan reservation with no admitted effect.
+		if err := a.store.ClearRefusedCapacityAdmission(ctx, request.TaskID, request.AttemptID); err != nil {
+			return store.CapacityClaim{}, err
+		}
 		claim, created, err := a.store.ClaimCapacityExcluding(ctx, store.CapacityClaimRequest{
 			TaskID: request.TaskID, AttemptID: request.AttemptID, Generation: request.Generation,
 			Priority: request.Priority, VMID: request.VMID,
@@ -126,6 +130,16 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 			return store.CapacityClaim{}, err
 		}
 		if !created {
+			phase, phaseErr := a.store.CapacityAdmissionPhase(ctx, claim.TaskID, claim.AttemptID)
+			if phaseErr != nil {
+				return claim, phaseErr
+			}
+			if phase == "REFUSED" {
+				if err := a.store.DeleteRefusedCapacityClaim(ctx, claim); err != nil {
+					return claim, err
+				}
+				continue
+			}
 			if claim.State == store.CapacityUnknown {
 				return claim, ErrCapacityUnknown
 			}
@@ -148,24 +162,25 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 
 		available, err := a.manager.TargetAvailable(ctx, claim.VMID)
 		if err != nil {
+			// Preserve the uncertain inventory observation. RESERVED separately
+			// proves no clone was admitted, so cancellation can discard it locally.
 			_ = a.store.TransitionCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityClaimed, store.CapacityUnknown)
 			claim.State = store.CapacityUnknown
 			return claim, fmt.Errorf("%w: target VMID preflight: %v", capacity.ErrUnknown, err)
 		}
 		if !available {
-			if request.VMID != 0 {
-				_ = a.store.DeleteCapacityClaimIfState(ctx, claim.TaskID, claim.AttemptID, claim.VMID, store.CapacityClaimed)
-				return claim, capacity.ErrVMIDOccupied
-			}
-			if err := a.store.DeleteCapacityClaimIfState(ctx, claim.TaskID, claim.AttemptID, claim.VMID, store.CapacityClaimed); err != nil {
+			if err := a.store.RefuseCapacityClaim(ctx, claim); err != nil {
 				return claim, err
+			}
+			if request.VMID != 0 {
+				return claim, capacity.ErrVMIDOccupied
 			}
 			blocked[claim.VMID] = struct{}{}
 			continue
 		}
 		// The intent: only the caller that inserted the claim, and only from
 		// the CLAIMED state it observed, may record that it is about to clone.
-		if err := a.store.TransitionCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityClaimed, store.CapacityCreating); err != nil {
+		if err := a.store.BeginCapacityMutation(ctx, claim.TaskID, claim.AttemptID, "CLONE"); err != nil {
 			return store.CapacityClaim{}, err
 		}
 		claim.State = store.CapacityCreating
@@ -179,9 +194,12 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 			Storage: request.Storage, Bridge: request.Bridge, Cores: request.Cores, MemoryMiB: request.MemoryMiB, DiskGiB: request.DiskGiB,
 			Metadata: workerMetadata(claim),
 		})
-		if errors.Is(err, capacity.ErrVMIDOccupied) && request.VMID == 0 {
-			if deleteErr := a.store.DeleteCapacityClaimIfState(ctx, claim.TaskID, claim.AttemptID, claim.VMID, store.CapacityCreating); deleteErr != nil {
-				return claim, deleteErr
+		if errors.Is(err, capacity.ErrVMIDOccupied) && !errors.Is(err, capacity.ErrUnknown) {
+			if cleanupErr := a.store.RefuseCapacityClaim(ctx, claim); cleanupErr != nil {
+				return claim, cleanupErr
+			}
+			if request.VMID != 0 {
+				return claim, err
 			}
 			blocked[claim.VMID] = struct{}{}
 			continue
@@ -196,11 +214,20 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 		}
 		if err != nil {
 			if errors.Is(err, capacity.ErrRejected) {
-				if deleteErr := a.store.DeleteCapacityClaimIfState(ctx, claim.TaskID, claim.AttemptID, claim.VMID, store.CapacityCreating); deleteErr != nil {
-					return claim, fmt.Errorf("%w: rejected capacity claim cleanup: %w", ErrCapacityLedgerReconciliation, deleteErr)
+				if cleanupErr := a.store.RefuseCapacityClaim(ctx, claim); cleanupErr != nil {
+					return claim, fmt.Errorf("%w: rejected capacity claim cleanup: %w", ErrCapacityLedgerReconciliation, cleanupErr)
 				}
 			}
 			return claim, err
+		}
+		if err := a.store.RecordCapacityMutation(ctx, claim.TaskID, claim.AttemptID, "CLONE", "CLONED"); err != nil {
+			return claim, err
+		}
+		if err := a.store.BeginCapacityMutation(ctx, claim.TaskID, claim.AttemptID, "START"); err != nil {
+			if errors.Is(err, store.ErrCancellationRequested) {
+				return claim, err
+			}
+			return claim, fmt.Errorf("%w: admit capacity start after clone: %w", ErrCapacityLedgerReconciliation, err)
 		}
 		if err := a.manager.Start(ctx, createdNode); errors.Is(err, capacity.ErrUnknown) {
 			if persistErr := a.store.TransitionCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityCreating, store.CapacityUnknown); persistErr != nil {
@@ -212,7 +239,7 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 		} else if err != nil {
 			return claim, err
 		}
-		if err := a.store.TransitionCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityCreating, store.CapacityClaimed); err != nil {
+		if err := a.store.RecordCapacityReady(ctx, claim); err != nil {
 			return claim, fmt.Errorf("%w: persist completed capacity claim: %w", ErrCapacityLedgerReconciliation, err)
 		}
 		claim.State = store.CapacityClaimed
@@ -569,4 +596,40 @@ func releaseStepFromStore(step string) (capacity.ReleaseStep, error) {
 	default:
 		return "", ErrCapacityReleaseUnsafe
 	}
+}
+
+// ReconcileProvisioning reads back an admitted START, never resubmits it. A
+// cancellation with no Job can then use the durable READY checkpoint for cleanup.
+func (a *CapacityAdapter) ReconcileProvisioning(ctx context.Context, task, attempt string) error {
+	in, err := a.store.GetExecutionInput(ctx, task, attempt)
+	if err != nil {
+		return err
+	}
+	if in.JobID != "" || in.Binding.JobUID != "" {
+		return nil
+	}
+	if _, err := a.store.GetExecutionHandle(ctx, attempt); !errors.Is(err, store.ErrExecutionHandleNotFound) {
+		if err != nil {
+			return err
+		}
+		return nil
+	}
+	claim, err := a.store.GetCapacityClaim(ctx, task, attempt)
+	if errors.Is(err, store.ErrCapacityClaimNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	phase, err := a.store.CapacityAdmissionPhase(ctx, task, attempt)
+	if err != nil {
+		return err
+	}
+	if phase != "START" {
+		return nil
+	}
+	if err = a.manager.VerifyReady(ctx, capacity.Node{VMID: claim.VMID, Generation: claim.Generation, TaskID: task, AttemptID: attempt, KubeNode: workerHostname(claim.VMID, claim.Generation)}); err != nil {
+		return err
+	}
+	return a.store.RecordCapacityReady(ctx, claim)
 }

@@ -171,6 +171,9 @@ func (r *KubernetesRuntime) protocolTarget(ctx context.Context, in store.Executi
 		}
 	}
 	pod := pods.Items[0]
+	if (!initial && (pod.Kind != "Pod" || pod.APIVersion != "v1")) || (pod.Kind != "" && pod.Kind != "Pod") || (pod.APIVersion != "" && pod.APIVersion != "v1") {
+		return target, ErrWorkerControl
+	}
 	if pod.Metadata.Name == "" || !wp.ValidID(pod.Metadata.UID) || !sameNamespace(pod.Metadata.Namespace, r.config.Namespace) || !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": in.Spec.TaskID, "attempt_id": in.Spec.AttemptID, "executor": executorName, controlSpecLabel: controlDigestLabel(in.Binding.SpecSHA256)}) || sameRoute(observedRouteLabels(pod.Metadata.Labels), route) != nil {
 		return target, ErrWorkerControl
 	}
@@ -187,10 +190,10 @@ func (r *KubernetesRuntime) protocolTarget(ctx context.Context, in store.Executi
 	return target, nil
 }
 
-// workerRequest uses independent inner credentials. The outer bearer is only
+// prepareWorkerRequest uses independent inner credentials. The outer bearer is only
 // for the Kubernetes API; the deployment must prove API auth strips it before
 // Pod forwarding. No upgrade, redirect or arbitrary endpoint is accepted.
-func (c *WorkerCoordinator) workerRequest(ctx context.Context, in store.ExecutionInput, method, endpoint string, input any) (*http.Response, error) {
+func (c *WorkerCoordinator) prepareWorkerRequest(ctx context.Context, in store.ExecutionInput, method, endpoint string, input any) (*http.Request, error) {
 	if c.verifyKey(in) != nil || in.Binding.Validate() != nil || in.PodName == "" {
 		return nil, ErrWorkerControl
 	}
@@ -223,6 +226,12 @@ func (c *WorkerCoordinator) workerRequest(ctx context.Context, in store.Executio
 	if input != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
+	return request, nil
+}
+
+// Sending a prepared request performs no fallible read-only preflight after
+// the caller has acquired durable submission ownership.
+func (c *WorkerCoordinator) sendWorkerRequest(request *http.Request) (*http.Response, error) {
 	client := *c.runtime.config.HTTPClient
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	response, err := client.Do(request)
@@ -235,6 +244,13 @@ func (c *WorkerCoordinator) workerRequest(ctx context.Context, in store.Executio
 	}
 	return response, nil
 }
+func (c *WorkerCoordinator) workerRequest(ctx context.Context, in store.ExecutionInput, method, endpoint string, input any) (*http.Response, error) {
+	request, err := c.prepareWorkerRequest(ctx, in, method, endpoint, input)
+	if err != nil {
+		return nil, err
+	}
+	return c.sendWorkerRequest(request)
+}
 func (c *WorkerCoordinator) workerJSON(ctx context.Context, in store.ExecutionInput, method, endpoint string, input, output any) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -242,6 +258,9 @@ func (c *WorkerCoordinator) workerJSON(ctx context.Context, in store.ExecutionIn
 	if err != nil {
 		return err
 	}
+	return decodeWorkerJSON(response, output)
+}
+func decodeWorkerJSON(response *http.Response, output any) error {
 	defer response.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(response.Body, wp.MaxMetadata+1))
 	if err != nil || len(b) > wp.MaxMetadata || wp.DecodeCanonical(bytes.TrimSpace(b), output) != nil {
@@ -481,6 +500,14 @@ func (c *WorkerCoordinator) Verify(ctx context.Context, task, attempt string) (c
 // MayRelease refuses started, unverified attempts. A never-submitted idle Job
 // can be cleaned up without inventing a successful result.
 func (c *WorkerCoordinator) MayRelease(ctx context.Context, task, attempt string) error {
+	if m, e := c.database.GetExecutionMaintenance(ctx, task, attempt); e == nil {
+		if m.State != "SETTLED" {
+			return ErrWorkerControl
+		}
+		return c.database.MaintenanceAllowsRelease(ctx, task, attempt)
+	} else if !errors.Is(e, store.ErrExecutionProtocolNotFound) {
+		return e
+	}
 	in, err := c.database.GetExecutionInput(ctx, task, attempt)
 	if err != nil {
 		return ErrWorkerControl
@@ -530,6 +557,11 @@ func validCleanupPin(in store.ExecutionInput) bool {
 
 func (r *KubernetesRuntime) validateCleanupPod(pod kPod, in store.ExecutionInput, route map[string]string) error {
 	id := jobName(in.Spec.TaskID, in.Spec.AttemptID)
+	// List items may omit TypeMeta; an explicitly foreign kind or version is
+	// never evidence for this Pod.
+	if (pod.Kind != "" && pod.Kind != "Pod") || (pod.APIVersion != "" && pod.APIVersion != "v1") {
+		return ErrWorkerControl
+	}
 	if in.JobID != id || in.Binding.JobUID == "" || !wp.ValidID(pod.Metadata.Name) || !wp.ValidID(pod.Metadata.UID) || !sameNamespace(pod.Metadata.Namespace, r.config.Namespace) || !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": in.Spec.TaskID, "attempt_id": in.Spec.AttemptID, "executor": executorName, controlSpecLabel: controlDigestLabel(in.Binding.SpecSHA256)}) || sameRoute(observedRouteLabels(pod.Metadata.Labels), route) != nil {
 		return ErrWorkerControl
 	}
@@ -556,6 +588,10 @@ func (r *KubernetesRuntime) controlledCleanupPods(ctx context.Context, in store.
 		var pod kPod
 		err := r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods/"+url.PathEscape(in.PodName)), nil, &pod, true)
 		if err == nil {
+			// A direct Pod GET must identify core/v1 Pod, as for control targets.
+			if pod.Kind != "Pod" || pod.APIVersion != "v1" {
+				return pods, ErrWorkerControl
+			}
 			if err = r.validateCleanupPod(pod, in, route); err != nil {
 				return pods, err
 			}

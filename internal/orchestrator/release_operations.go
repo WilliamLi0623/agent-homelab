@@ -96,6 +96,9 @@ func (o *ReleaseOperations) Drain(ctx context.Context, node capacity.Node) error
 			return err
 		}
 		cleanup = func() error { return bound.CleanupExecutionBound(ctx, node.TaskID, node.AttemptID, route) }
+		// A runtime that requires the original execution identity refuses
+		// this route-bound form; it cleans up only with the complete durable
+		// pin supplied below (WithExecutionSource).
 	}
 	if o.inputs != nil {
 		bound, ok := o.k3s.(interface {

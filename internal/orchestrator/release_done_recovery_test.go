@@ -169,7 +169,10 @@ func TestReleasedAttemptCannotBeProvisionedAgain(t *testing.T) {
 	r := f.open(t)
 	ctx := context.Background()
 	_, err := r.adapter.Create(ctx, ClaimRequest{TaskID: f.task, AttemptID: f.attempt})
-	if !errors.Is(err, store.ErrCapacityAttemptReleased) || r.proxmox.createCalls != 0 || r.proxmox.startCalls != 0 {
+	// The fixture's task is terminal, so the execution admission that guards
+	// every claim refuses first; a released attempt of a live task is refused
+	// by ErrCapacityAttemptReleased (TestP18RedispatchAfterRejectedCreateClaimsNoSecondWorker).
+	if !errors.Is(err, store.ErrCancellationRequested) || r.proxmox.createCalls != 0 || r.proxmox.startCalls != 0 {
 		t.Fatalf("replacement provisioned for a released attempt: err=%v creates=%d starts=%d", err, r.proxmox.createCalls, r.proxmox.startCalls)
 	}
 	if _, claimErr := r.db.GetCapacityClaim(ctx, f.task, f.attempt); !errors.Is(claimErr, store.ErrCapacityClaimNotFound) {

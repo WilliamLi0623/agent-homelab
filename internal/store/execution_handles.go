@@ -145,11 +145,11 @@ func (s *Store) getExecutionHandle(ctx context.Context, clause, value string) (E
 // a handle, whatever its state. A lost reply, a crashed process or a failed
 // later write therefore leaves an unresolved handle, never an absent one.
 func (s *Store) BeginExecutionCreate(ctx context.Context, taskID, attemptID, executor, externalID string) (ExecutionHandle, bool, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, finish, err := s.beginImmediate(ctx)
 	if err != nil {
 		return ExecutionHandle{}, false, fmt.Errorf("begin execution create intent: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer finish(false)
 	var exists int
 	if err := tx.QueryRowContext(ctx, "SELECT 1 FROM task_attempts WHERE id = ? AND task_id = ?", attemptID, taskID).Scan(&exists); err == sql.ErrNoRows {
 		return ExecutionHandle{}, false, ErrAttemptNotFound
@@ -175,8 +175,11 @@ func (s *Store) BeginExecutionCreate(ctx context.Context, taskID, attemptID, exe
 	if hasHandle {
 		return existing, false, nil
 	}
-	// A release that reached a step beyond NONE without completing may have
-	// submitted a platform mutation. Releases recorded before migration 20
+	if err := checkExecutionAdmission(ctx, tx, taskID, attemptID); err != nil {
+		return ExecutionHandle{}, false, err
+	}
+	// Only NONE/PENDING establishes that no release step was submitted.
+	// Releases recorded before migration 20
 	// never held the execution admission, so their unfinished progress is
 	// itself the fence: nothing is created under it.
 	if unfinished, err := unfinishedExecutionRelease(ctx, tx, taskID, attemptID); err != nil {
@@ -188,14 +191,14 @@ func (s *Store) BeginExecutionCreate(ctx context.Context, taskID, attemptID, exe
 	if _, err := tx.ExecContext(ctx, "INSERT INTO execution_handles(id,attempt_id,executor,external_id,state,op_id,op_kind) VALUES (?,?,?,?,?,?,?)", handle.ID, handle.AttemptID, handle.Executor, handle.ExternalID, handle.State, handle.OperationID, handle.OperationKind); err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique constraint failed") {
 			// A concurrent caller acquired the creation first.
-			_ = tx.Rollback()
+			_ = finish(false)
 			if winner, readErr := s.getExecutionHandle(ctx, "WHERE attempt_id = ?", attemptID); readErr == nil {
 				return winner, false, nil
 			}
 		}
 		return ExecutionHandle{}, false, fmt.Errorf("insert execution create intent: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := finish(true); err != nil {
 		return ExecutionHandle{}, false, fmt.Errorf("commit execution create intent: %w", err)
 	}
 	return handle, true, nil
@@ -214,19 +217,41 @@ func (s *Store) BeginExecutionOperation(ctx context.Context, externalID, kind, e
 	if externalID == "" || kind == "" || expectedState == "" || expectedState == ExecutionHandleUnknown {
 		return "", ErrExecutionHandleConflict
 	}
+	c, finish, err := s.beginImmediate(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer finish(false)
+	// The external ID is unique only per executor. Inside this immediate
+	// transaction (it holds the write lock, so nothing changes between this
+	// read and the write below) it must name exactly one handle: otherwise
+	// nothing is checked or written.
+	var handles int
+	var attempt string
+	if err = c.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MIN(attempt_id), '') FROM execution_handles WHERE external_id=?`, externalID).Scan(&handles, &attempt); err != nil {
+		return "", err
+	}
+	if handles == 0 {
+		return "", ErrExecutionHandleNotFound
+	}
+	if handles > 1 {
+		return "", ErrExecutionHandleConflict
+	}
+	if err = checkCleanupAcquire(ctx, c, attempt, kind); err != nil {
+		return "", err
+	}
 	operationID := newStoreID("operation")
-	// One write-first statement: it waits for a concurrent writer like any
-	// other write. It acquires only when the external ID names exactly one
-	// handle, and any release progress beyond NONE fences it: a completed one
+	// The guarded write acquires only when the external ID names exactly one
+	// handle, and any release progress except NONE/PENDING fences it: a completed one
 	// permanently, an unfinished one (for example a legacy DRAIN of unknown
 	// outcome that never held the admission) until it is reconciled.
-	result, err := s.db.ExecContext(ctx, `UPDATE execution_handles SET state = ?, op_id = ?, op_kind = ?
+	result, err := c.ExecContext(ctx, `UPDATE execution_handles SET state = ?, op_id = ?, op_kind = ?
  WHERE external_id = ? AND state = ? AND op_id = ''
  AND (SELECT COUNT(*) FROM execution_handles same WHERE same.external_id = execution_handles.external_id) = 1
  AND NOT EXISTS (
    SELECT 1 FROM release_progress p JOIN task_attempts a ON a.id = execution_handles.attempt_id
-   WHERE p.task_id = a.task_id AND p.attempt_id = a.id AND p.step <> ?
- )`, ExecutionHandleUnknown, operationID, kind, externalID, expectedState, ReleaseStepNone)
+   WHERE p.task_id = a.task_id AND p.attempt_id = a.id AND NOT(p.step = ? AND p.state = ?)
+ )`, ExecutionHandleUnknown, operationID, kind, externalID, expectedState, ReleaseStepNone, ReleaseStatePending)
 	if err != nil {
 		return "", fmt.Errorf("record execution operation intent: %w", err)
 	}
@@ -235,12 +260,13 @@ func (s *Store) BeginExecutionOperation(ctx context.Context, externalID, kind, e
 		return "", fmt.Errorf("count execution operation intent: %w", err)
 	}
 	if changed == 1 {
+		if err = finish(true); err != nil {
+			return "", err
+		}
 		return operationID, nil
 	}
-	if ambiguous, err := s.externalIDAmbiguous(ctx, externalID); err != nil {
+	if err = finish(false); err != nil {
 		return "", err
-	} else if ambiguous {
-		return "", ErrExecutionHandleConflict
 	}
 	handle, readErr := s.GetExecutionHandleByExternalID(ctx, externalID)
 	if errors.Is(readErr, ErrExecutionHandleNotFound) {
@@ -274,11 +300,11 @@ func (s *Store) externalIDAmbiguous(ctx context.Context, externalID string) (boo
 	return count > 1, nil
 }
 
-// unfinishedExecutionRelease reports release progress that left NONE (a step
-// was, or may have been, submitted) and has not completed.
+// unfinishedExecutionRelease preserves uncertain or malformed release evidence.
+// Only NONE/PENDING proves no submission, and DONE/COMPLETED proves completion.
 func unfinishedExecutionRelease(ctx context.Context, query executionReleaseQueryer, taskID, attemptID string) (bool, error) {
 	var unfinished int
-	if err := query.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM release_progress WHERE task_id = ? AND attempt_id = ? AND step <> ? AND NOT (step = ? AND state = ?))`, taskID, attemptID, ReleaseStepNone, ReleaseStepDone, ReleaseStateCompleted).Scan(&unfinished); err != nil {
+	if err := query.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM release_progress WHERE task_id = ? AND attempt_id = ? AND NOT (step = ? AND state = ?) AND NOT (step = ? AND state = ?))`, taskID, attemptID, ReleaseStepNone, ReleaseStatePending, ReleaseStepDone, ReleaseStateCompleted).Scan(&unfinished); err != nil {
 		return false, fmt.Errorf("read execution release fence: %w", err)
 	}
 	return unfinished != 0, nil
@@ -454,6 +480,9 @@ func (s *Store) beginExecutionRelease(ctx context.Context, taskID, attemptID str
 		return ExecutionAdmission{}, nil
 	} else if err != nil {
 		return ExecutionAdmission{}, fmt.Errorf("check attempt for release admission: %w", err)
+	}
+	if err := checkCleanupAcquire(ctx, tx, attemptID, ExecutionOperationRelease); err != nil {
+		return ExecutionAdmission{}, err
 	}
 	var id, externalID, state, operationID, kind string
 	err = tx.QueryRowContext(ctx, "SELECT id, external_id, state, op_id, op_kind FROM execution_handles WHERE attempt_id = ? ORDER BY id LIMIT 1", attemptID).Scan(&id, &externalID, &state, &operationID, &kind)

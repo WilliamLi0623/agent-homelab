@@ -53,6 +53,7 @@ func loadControlConfig(codex string, environment []string) (controlConfig, error
 	}
 	cfg := controlConfig{identity: id, verifier: values["CODEX_WORKER_VERIFIER"], podUID: values["CODEX_POD_UID"], root: values["CODEX_CONTROL_ROOT"], workspace: work, gitBinary: policy.GitBinary}
 	cfg.factory = productionFactory(codex, environment, policy)
+	cfg.quiesce = quiesceWorkerDomain
 	return cfg, nil
 }
 

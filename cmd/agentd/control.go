@@ -34,6 +34,8 @@ type controlConfig struct {
 	verifier, podUID, root, workspace, gitBinary string
 	factory                                      backendFactory
 	export                                       func(context.Context, wp.Artifact) (wp.Artifact, error)
+	quiesce                                      func(context.Context, <-chan struct{}) error
+	stopTimeout                                  time.Duration
 }
 type turnIntent struct {
 	Version     int        `json:"version"`
@@ -58,6 +60,11 @@ type controlTurn struct {
 }
 type controlServer struct {
 	ctx         context.Context
+	workCtx     context.Context
+	cancelWork  context.CancelFunc
+	active      sync.WaitGroup
+	stopRequest *wp.StopRequest
+	stopReceipt wp.StopReceipt
 	cfg         controlConfig
 	guard       *workercontrol.Guard
 	store       *workerartifact.Storage
@@ -80,14 +87,17 @@ func newControlServer(ctx context.Context, cfg controlConfig) (*controlServer, e
 	if e != nil {
 		return nil, errControl
 	}
-	c := &controlServer{ctx: ctx, cfg: cfg, guard: guard, store: store, turns: map[string]*controlTurn{}}
+	workCtx, cancelWork := context.WithCancel(ctx)
+	c := &controlServer{ctx: ctx, workCtx: workCtx, cancelWork: cancelWork, cfg: cfg, guard: guard, store: store, turns: map[string]*controlTurn{}}
 	if c.recover() != nil {
+		cancelWork()
 		store.Close()
 		return nil, errControl
 	}
 	return c, nil
 }
 func (c *controlServer) Close() error {
+	c.cancelWork()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.backend != nil {
@@ -139,6 +149,8 @@ func (c *controlServer) recover() error {
 			c.recovered = true
 		} else if strings.HasSuffix(name, ".intent.pending") {
 			return errControl
+		} else if name == "cancel.intent" || name == "cancel.receipt" || name == "cancel.receipt.pending" {
+			continue
 		} else if name == "seal.intent" || name == "seal.receipt" || name == "seal.receipt.pending" || name == "bundle.pending" || name == "export.pending" || strings.HasPrefix(name, "bundle-") || strings.HasPrefix(name, "turn-") && (strings.HasSuffix(name, ".receipt") || strings.HasSuffix(name, ".receipt.pending")) {
 			continue
 		} else {
@@ -184,11 +196,13 @@ func (c *controlServer) recover() error {
 			if !validTurnFiles[name] {
 				return errControl
 			}
+		} else if strings.HasPrefix(name, "cancel.") {
+			continue
 		} else if c.sealRequest == nil {
 			return errControl
 		}
 	}
-	return nil
+	return c.recoverStop()
 }
 
 func exactControlHeader(h http.Header, name string) (string, bool) {
@@ -221,6 +235,22 @@ func (c *controlServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	path := r.URL.Path
 	switch {
+	case path == "/v1/stop" && r.Method == http.MethodPost:
+		var req wp.StopRequest
+		if !decodeControlBody(w, r, &req) || req.Validate() != nil || !c.bindingOK(req.Binding) || req.Binding.JobUID != job {
+			writeHTTPError(w, 400, "invalid stop request")
+			return
+		}
+		c.stop(w, req)
+	case strings.HasPrefix(path, "/v1/cancellations/") && r.Method == http.MethodGet:
+		id := strings.TrimPrefix(path, "/v1/cancellations/")
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if !wp.ValidID(id) || c.stopRequest == nil || c.stopRequest.OperationID != id {
+			writeHTTPError(w, 404, "stop not found")
+			return
+		}
+		c.writeStop(w)
 	case path == "/v1/healthz" && r.Method == http.MethodGet:
 		writeJSON(w, http.StatusOK, wp.Health{Version: wp.Version, Binding: wp.Binding{TaskID: c.cfg.identity.TaskID, AttemptID: c.cfg.identity.AttemptID, SpecSHA256: c.cfg.identity.SpecSHA256, KeyID: c.cfg.identity.KeyID, JobUID: job, PodUID: c.cfg.podUID}, Status: "ok"})
 	case (path == "/v1/start" || path == "/v1/messages") && r.Method == http.MethodPost:
@@ -233,6 +263,10 @@ func (c *controlServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == "/v1/result" && r.Method == http.MethodGet:
 		c.mu.Lock()
 		defer c.mu.Unlock()
+		if c.stopRequest != nil {
+			writeHTTPError(w, 409, "worker stopped")
+			return
+		}
 		if c.latest == nil {
 			writeHTTPError(w, http.StatusNotFound, "result not found")
 			return
@@ -285,6 +319,11 @@ func (c *controlServer) turn(w http.ResponseWriter, req wp.TurnRequest) {
 		return
 	}
 	c.mu.Lock()
+	if c.stopRequest != nil {
+		c.mu.Unlock()
+		writeHTTPError(w, 409, "worker stopped")
+		return
+	}
 	if existing := c.turns[req.OperationID]; existing != nil {
 		if existing.intent.Hash != hash {
 			c.mu.Unlock()
@@ -315,10 +354,12 @@ func (c *controlServer) turn(w http.ResponseWriter, req wp.TurnRequest) {
 	c.latest = turn
 	c.binding = req.Binding
 	backend := c.backend
+	c.active.Add(1)
+	defer c.active.Done()
 	c.mu.Unlock()
 	code := ""
 	if backend == nil {
-		backend, e = c.cfg.factory(c.ctx, req)
+		backend, e = c.cfg.factory(c.workCtx, req)
 		if e != nil || backend == nil {
 			code = "setup_failed"
 		} else {
@@ -328,7 +369,7 @@ func (c *controlServer) turn(w http.ResponseWriter, req wp.TurnRequest) {
 		}
 	}
 	if code == "" {
-		receipt.ThreadID, receipt.CommitSHA, e = backend.Run(c.ctx, req.Prompt)
+		receipt.ThreadID, receipt.CommitSHA, e = backend.Run(c.workCtx, req.Prompt)
 		if e != nil || !wp.ValidObjectID(receipt.CommitSHA, req.Spec.ObjectFormat) {
 			code = "outcome_unknown"
 			if errors.Is(e, errExecutionFailed) {
@@ -356,6 +397,9 @@ func (c *controlServer) turn(w http.ResponseWriter, req wp.TurnRequest) {
 		receipt = wp.TurnReceipt{Version: wp.Version, Binding: req.Binding, OperationID: req.OperationID, Revision: req.Revision, State: wp.Unknown, ErrorCode: "outcome_unknown"}
 	}
 	c.mu.Lock()
+	if c.stopRequest != nil {
+		receipt = wp.TurnReceipt{Version: wp.Version, Binding: req.Binding, OperationID: req.OperationID, Revision: req.Revision, State: wp.Cancelled, ErrorCode: "cancelled"}
+	}
 	if receipt.State == wp.Unknown || code == "setup_failed" {
 		c.recovered = true
 	}
@@ -372,6 +416,11 @@ func (c *controlServer) turn(w http.ResponseWriter, req wp.TurnRequest) {
 }
 func (c *controlServer) seal(w http.ResponseWriter, req wp.SealRequest) {
 	c.mu.Lock()
+	if c.stopRequest != nil {
+		c.mu.Unlock()
+		writeHTTPError(w, 409, "worker stopped")
+		return
+	}
 	if c.sealRequest != nil {
 		if *c.sealRequest != req {
 			c.mu.Unlock()
@@ -396,6 +445,8 @@ func (c *controlServer) seal(w http.ResponseWriter, req wp.SealRequest) {
 	c.sealRequest = &req
 	spec := c.latest.intent.Spec
 	commit := c.latest.receipt.CommitSHA
+	c.active.Add(1)
+	defer c.active.Done()
 	c.mu.Unlock()
 	export := c.cfg.export
 	if export == nil {
@@ -403,10 +454,10 @@ func (c *controlServer) seal(w http.ResponseWriter, req wp.SealRequest) {
 			return c.store.Export(ctx, c.cfg.gitBinary, c.cfg.workspace, a)
 		}
 	}
-	artifact, e := export(c.ctx, wp.Artifact{Base: spec.BaseCommit, Result: commit, ObjectFormat: spec.ObjectFormat, Ref: spec.Branch})
+	artifact, e := export(c.workCtx, wp.Artifact{Base: spec.BaseCommit, Result: commit, ObjectFormat: spec.ObjectFormat, Ref: spec.Branch})
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if e != nil {
+	if e != nil || c.stopRequest != nil {
 		c.writeSeal(w)
 		return
 	}
@@ -417,6 +468,10 @@ func (c *controlServer) seal(w http.ResponseWriter, req wp.SealRequest) {
 	c.writeSeal(w)
 }
 func (c *controlServer) writeSeal(w http.ResponseWriter) {
+	if c.stopRequest != nil {
+		writeHTTPError(w, 409, "worker stopped")
+		return
+	}
 	if c.sealed != nil {
 		writeJSON(w, 200, *c.sealed)
 		return
@@ -432,12 +487,14 @@ func (c *controlServer) bundle(w http.ResponseWriter, r *http.Request, digest st
 		}
 	}
 	c.mu.Lock()
-	if c.sealed == nil || c.sealed.Artifact.SHA256 != digest || !wp.ValidDigest(digest) {
+	if c.stopRequest != nil || c.sealed == nil || c.sealed.Artifact.SHA256 != digest || !wp.ValidDigest(digest) {
 		c.mu.Unlock()
 		writeHTTPError(w, 404, "bundle not found")
 		return
 	}
 	artifact := c.sealed.Artifact
+	c.active.Add(1)
+	defer c.active.Done()
 	c.mu.Unlock()
 	f, e := c.store.Bundle(digest, artifact.Size)
 	if e != nil {
@@ -450,7 +507,22 @@ func (c *controlServer) bundle(w http.ResponseWriter, r *http.Request, digest st
 		writeHTTPError(w, 503, "bundle unavailable")
 		return
 	}
-	defer responseControl.SetWriteDeadline(time.Time{})
+	streamDone := make(chan struct{})
+	watcherDone := make(chan struct{})
+	defer func() {
+		close(streamDone)
+		<-watcherDone
+		_ = responseControl.SetWriteDeadline(time.Time{})
+	}()
+	go func() {
+		defer close(watcherDone)
+		select {
+		case <-c.workCtx.Done():
+			_ = responseControl.SetWriteDeadline(time.Now())
+		case <-streamDone:
+		}
+	}()
+
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.FormatInt(artifact.Size, 10))
 	w.WriteHeader(200)

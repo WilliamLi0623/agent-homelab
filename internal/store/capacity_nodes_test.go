@@ -32,7 +32,7 @@ func TestClaimCapacitySkipsReservedVMIDAndChoosesLowestFree(t *testing.T) {
 	if claim.VMID != 3000 {
 		t.Fatalf("VMID = %d, want lowest free 3000", claim.VMID)
 	}
-	claim, _, err = s.ClaimCapacity(context.Background(), capacityRequest("task-2", "attempt-1", "gen-2", 10))
+	claim, _, err = s.ClaimCapacity(context.Background(), capacityRequest("task-2", "attempt-2", "gen-2", 10))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +193,7 @@ func TestCustomReservedVMIDsAlwaysIncludeTemplate(t *testing.T) {
 		t.Fatalf("VMID = %d, want 3001 with 3000 and template 3900 reserved", claim.VMID)
 	}
 	for i := 0; i < 3; i++ {
-		claim, _, err = s.ClaimCapacity(context.Background(), capacityRequest("task-"+itoa(i), "attempt", "gen-"+itoa(i), 1))
+		claim, _, err = s.ClaimCapacity(context.Background(), capacityRequest("task-"+itoa(i), "attempt-"+itoa(i), "gen-"+itoa(i), 1))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -302,8 +302,8 @@ func TestClaimCapacityDifferentIndependentStoresRetryUniqueVMIDs(t *testing.T) {
 	results := make(chan result, 2)
 	var wg sync.WaitGroup
 	for i, request := range []CapacityClaimRequest{
-		capacityRequest("task-left", "attempt", "gen-left", 1),
-		capacityRequest("task-right", "attempt", "gen-right", 1),
+		capacityRequest("task-left", "attempt-left", "gen-left", 1),
+		capacityRequest("task-right", "attempt-right", "gen-right", 1),
 	} {
 		wg.Add(1)
 		go func(database *Store, request CapacityClaimRequest) {

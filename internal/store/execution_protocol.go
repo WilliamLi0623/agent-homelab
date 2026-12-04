@@ -103,6 +103,9 @@ func (s *Store) GetExecutionInput(ctx context.Context, task, attempt string) (Ex
 	return readExecutionInput(ctx, s.db, task, attempt)
 }
 func protocolActive(ctx context.Context, q protocolQuery, task, attempt string) error {
+	if err := checkExecutionAdmission(ctx, q, task, attempt); err != nil {
+		return err
+	}
 	var state string
 	if err := q.QueryRowContext(ctx, `SELECT t.state FROM tasks t JOIN task_attempts a ON a.task_id=t.id WHERE t.id=? AND a.id=?`, task, attempt).Scan(&state); err != nil {
 		return ErrExecutionProtocol
@@ -559,6 +562,9 @@ func (s *Store) RequestExecutionCancellation(ctx context.Context, task, attempt 
 			return ExecutionCancellation{OperationID: id, PreviousRevision: in.Revision - 1, Revision: in.Revision, Binding: in.Binding}, nil
 		}
 		return ExecutionCancellation{}, ErrExecutionProtocolConflict
+	}
+	if err := rejectAdmittedCleanup(ctx, c, task, attempt); err != nil {
+		return ExecutionCancellation{}, err
 	}
 	if in.Revision != expected || expected < 0 || expected >= 2147483647 {
 		return ExecutionCancellation{}, ErrExecutionProtocolConflict

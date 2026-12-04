@@ -17,11 +17,11 @@ var ErrAttemptFinalizationRejected = errors.New("attempt success finalization re
 // still recorded as an event; UNKNOWN and other terminal outcomes are never
 // promoted to success.
 func (s *Store) FinalizeAttemptSuccess(ctx context.Context, taskID, attemptID string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, finish, err := s.beginImmediate(ctx)
 	if err != nil {
 		return fmt.Errorf("begin attempt finalization: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer finish(false)
 
 	task, err := getTask(ctx, tx, taskID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -44,11 +44,13 @@ func (s *Store) FinalizeAttemptSuccess(ctx context.Context, taskID, attemptID st
 		return fmt.Errorf("%w: task=%s attempt=%s", ErrAttemptFinalizationRejected, task.State, attempt.State)
 	}
 
+	// Only the phases that follow the persisted state are advanced; a row that
+	// already progressed is never asked for a backward transition.
+	if err := checkExecutionAdmission(ctx, tx, taskID, attemptID); err != nil {
+		return err
+	}
 	attemptStates := []domain.AttemptState{domain.AttemptStarting, domain.AttemptRunning, domain.AttemptCompleted}
-	for _, next := range attemptStates {
-		if attempt.State == next {
-			continue
-		}
+	for _, next := range attemptStates[phasesAfter(attemptStates, attempt.State):] {
 		if err := attempt.TransitionTo(next); err != nil {
 			return fmt.Errorf("%w: %v", ErrAttemptFinalizationRejected, err)
 		}
@@ -61,10 +63,7 @@ func (s *Store) FinalizeAttemptSuccess(ctx context.Context, taskID, attemptID st
 	}
 
 	taskStates := []domain.TaskState{domain.TaskPlanned, domain.TaskWaitingForCapacity, domain.TaskQueued, domain.TaskDispatched, domain.TaskRunning, domain.TaskValidating, domain.TaskPublishing, domain.TaskSucceeded}
-	for _, next := range taskStates {
-		if task.State == next {
-			continue
-		}
+	for _, next := range taskStates[phasesAfter(taskStates, task.State):] {
 		if err := task.TransitionTo(next); err != nil {
 			return fmt.Errorf("%w: %v", ErrAttemptFinalizationRejected, err)
 		}
@@ -75,13 +74,24 @@ func (s *Store) FinalizeAttemptSuccess(ctx context.Context, taskID, attemptID st
 			return err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := finish(true); err != nil {
 		return fmt.Errorf("commit attempt finalization: %w", err)
 	}
 	return nil
 }
 
-func insertLifecycleEvent(ctx context.Context, tx *sql.Tx, taskID, attemptID, eventType string) error {
+// phasesAfter returns the index of the first phase that follows current. A
+// state that is not one of the phases (CREATED, RECEIVED) precedes all of them.
+func phasesAfter[S comparable](phases []S, current S) int {
+	for i, phase := range phases {
+		if phase == current {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+func insertLifecycleEvent(ctx context.Context, tx *sql.Conn, taskID, attemptID, eventType string) error {
 	if _, err := tx.ExecContext(ctx, "INSERT INTO task_events(id, task_id, attempt_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)", newStoreID("event"), taskID, attemptID, eventType, "{}", time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return fmt.Errorf("record lifecycle event: %w", err)
 	}
