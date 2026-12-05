@@ -1,5 +1,106 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-12-05 (after the redeploy)
+
+Recorded by the orchestrator later on 2026-12-05 from the owner's instructions
+in session and from the operator session's reports; not fresh GitHub
+verification. It supersedes conflicting current-status statements in earlier
+checkpoints, including the earlier 2026-12-05 checkpoint below ("No live change
+has been made to the Controller yet", the G6 row and the CI runner bullet),
+which retain the history. Review, CI and owner-only gates remain in force.
+
+### Controller redeploy from `main`
+
+- The Controller was redeployed from `main` on 2026-12-05 with deploy commit
+  `0332343`, the commit the online rehearsal passed on, following
+  `docs/development/controller-redeploy-from-main-plan-20261204.md` through its
+  start step.
+- The old Controller was stopped for 101 seconds. A backup of the database was
+  taken first. Migrations 24 and 25 ran; the database is at schema version 25.
+  The plan's migration read-backs held: the 18 migration-24 triggers by name,
+  117 triggers in total, and the two hardened migration-23 guards present.
+- No row was changed by the redeploy, there was no platform effect and no
+  rollback.
+- The Controller now listens on loopback only (the owner's containment choice,
+  G8 option (a)) and runs with the intake pause switch on.
+- The gateway was replaced and started, loopback only. The UI backend and the
+  MCP tunnel are stopped.
+
+### Credentialed verifications (supersedes the G6 row)
+
+- After the redeploy the owner delegated the remaining credentialed
+  verifications and the provisioning of the recovery-operator credential to
+  the orchestrator for this redeploy (owner, in translation: "you do these").
+- The operator session did them without printing or exporting any credential
+  value: the principal checks, the gateway checks, the restart-recovery check
+  and the Kubernetes read all passed. The recovery-operator credential was
+  generated on the Controller guest and exists only there.
+
+### Proxmox token check and worker pool
+
+- The token check found that the Controller's restricted token listed no guest
+  and that five existing stopped guests in the worker VMID range were outside
+  the worker pool and invisible to it.
+- Owner decision (in translation: "add to pool"): the five guests were added to
+  the worker pool; nothing else about them changed. The repeated token check
+  then showed no worker-range VMID invisible to the token.
+- Consequence: the token now holds its pool permissions on those five guests
+  (three of them templates), although the Controller only acts on workers it
+  created and recorded.
+- Open: whether the token can clone the worker template, which it cannot see.
+  To be checked before the first execution.
+
+### Legacy settlement
+
+- Owner instructions (in translation): "start the settlement", and, for the
+  rows whose history cannot be established (two execution rows whose Job may
+  never have been created; four capacity rows whose guests were removed by an
+  unrecorded actor), "accepted".
+- All 18 legacy UNKNOWN rows were settled with the record-only tool in the
+  sheet's order (3 releases, 10 executions, 5 capacity claims), each with fresh
+  present-state evidence, a dry-run, one submission and a read-back by nonce.
+- The 13 legacy PLANNED tasks were closed with reason
+  `closed_by_legacy_settlement`. The two task-only legacy PLANNED tasks were
+  cancelled through the normal cancellation route.
+- Result: no UNKNOWN handle, claim or release row and no PLANNED task remain;
+  task states are 19 cancelled, 1 failed, 13 succeeded; no platform effect.
+- The D40 condition "the legacy UNKNOWN rows are settled" is met.
+
+### Open before intake is resumed
+
+Each of the following stays open before the intake pause is turned off, the UI
+backend and tunnel are reopened, or the scheduler is connected:
+
+- G8 item (1): the owner's check of the tunnel's ingress configuration (the
+  operator's local cross-check saw it pointing at a local port with no
+  listener).
+- G8 item (2): the owner's confirmation of the credential inventory.
+- The worker image built from the deploy commit and the template read-back.
+  How the image is built is not in the repository; open with the owner.
+- The token-scope review, including the template clone question above.
+- The cluster DNS re-check before the first execution. Cluster DNS still relies
+  on the live toleration; the durable addon configuration of #196 is not rolled
+  out.
+- The first test task, by the owner.
+
+Follow-ups recorded but not started: the remaining audits (Controller start-up,
+provisioning scripts, test suite, UI); an immutability guard for the settlement
+and closure audit events; the items the reviews listed as non-blocking.
+
+### CI runner (supersedes the earlier 2026-12-05 bullet)
+
+- The host files of #214 were deployed on 2026-12-05. The guest files stay at
+  baseline 17; they need a new baseline, which needs the owner's confirmation.
+- A full CI run on `main` then completed with a normal job-and-reset cycle and
+  no refusal or alert. No latch or refusal has occurred since the baseline of
+  2026-12-02.
+
+### Housekeeping
+
+- On the owner's instruction, the rehearsal's database copies, binary and row
+  dumps were deleted from the Controller guest and the host staging directory
+  was removed. The small evidence files and the two window backups are kept.
+
 ## Checkpoint: 2026-12-05
 
 Recorded by the orchestrator from the owner's replies in the planning session
