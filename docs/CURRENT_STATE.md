@@ -1,5 +1,49 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-12-05
+
+Recorded by the orchestrator from the owner's replies in the planning session
+of 2026-12-05 and from the operator's read-only reports; not fresh GitHub
+verification. It supersedes conflicting current-status statements in earlier
+checkpoints, which retain the history. Review, CI and owner-only gates remain
+in force.
+
+### Controller redeploy: state and gate decisions
+
+- Convergence is complete: steps PR01 to PR13 and the audit fixes #206 to #211
+  are on `main`, with the integrated release change #212 (intake pause switch,
+  record-only settlement and closure of legacy UNKNOWN rows, migration 25), the
+  redeploy plan #213 and its amendment #215 (online rehearsal, corrected
+  migration read-back). The plan is
+  `docs/development/controller-redeploy-from-main-plan-20261204.md`.
+- The online rehearsal of plan section 6a passed on 2026-12-05 for deploy commit
+  `0332343` on a read-only copy of the database: only the two migration rows
+  differ, no platform connection was attempted, every new-work request was
+  refused with `intake_paused`, and the deployed Controller, its database and
+  its units were unchanged before and after. The preflight checks passed; the
+  credentialed checks were not run.
+- No live change has been made to the Controller yet.
+
+Gate decisions for the plan's section 2:
+
+| Gate | Decision | By |
+| --- | --- | --- |
+| G2 | Option B: migration 25 installs the hardened migration-23 guards; it is part of the deploy commit. The plan names this an owner decision; it was taken under the owner's 2026-11-30 delegation and reported to the owner in session on 2026-12-04. | orchestrator, under the 2026-11-30 delegation |
+| G4 | The worker image and template check stay after the settlement and before the first execution; intake stays paused until then, so no worker can start. The plan names the order an owner decision; it was taken under the 2026-11-30 delegation. The owner still has to supply how the image is built. | orchestrator, under the 2026-11-30 delegation; image source open with the owner |
+| G5 | The owner approved the window on 2026-12-05 ("agreed, start now") for the live sequence up to "new build running, intake paused, read-backs passed". The orchestrator named its operator session as the only runtime operator for the Controller guest and undertakes that nothing else touches that guest, the gateway, the UI or K3s in the window, with no K3s restart or upgrade; the owner did not name the operator separately. Steps are confirmed by the orchestrator under the 2026-11-30 delegation; the settlement and everything after it need the owner's separate confirmation. | owner; orchestrator |
+| G6 | The owner performs the credentialed verifications himself (the authenticated gateway checks and the restart-recovery check of the live sequence, the Kubernetes read P8b and the Proxmox token checks P16). The operator does not use or read any credential; the deploy stops after the read-backs that need none. | owner |
+| G8 | Closed only in part, by the owner's choice. (3) Containment option (a): the Controller listens on loopback only from the redeploy on. (2) The owner has NOT confirmed the credential inventory of plan section 7.2: asked whether a holder of a task-write or Session-operator credential exists outside the guest, the owner answered "not sure"; option (a) was chosen for that case. (1) The owner has NOT yet read the tunnel's ingress configuration: the owner chose to close the tunnel and the UI backend as the plan prescribes and to check the ingress before they are reopened, because the operator's read-only cross-check saw it pointing at a local port on which nothing listens. Items (1) and (2) therefore stay open past the start of the redeploy, which departs from the plan's rule that every gate closes first; the orchestrator accepted this for the window because the listener is loopback-only, intake is paused and the tunnel and UI backend stay closed until the owner has done both. | owner; departure accepted by the orchestrator |
+| G9 | The live toleration is read back immediately before the start step and again before the first execution; the durable addon configuration of #196 is rolled out later as its own step. The owner was told in session on 2026-12-04 that cluster DNS still relies on the live toleration and that the durable rollout is a later step. | orchestrator; owner informed 2026-12-04 |
+
+G1, G3, G7 and G10 are satisfied as the plan defines them, as reported by the operator's read-only checks on 2026-12-05 (G1 from GitHub's verified state and CI result for the deploy commit at that time); G10 holds only while the conditions of plan section 6a.5 still hold at window time.
+
+### CI runner
+
+- #214 (a held idle guest is recovered through the existing reset path, with a
+  bounded count of consecutive recoveries) is merged; its host files are not
+  deployed yet and its guest files need a new baseline snapshot, which needs
+  the owner's confirmation.
+
 ## Checkpoint: 2026-12-02
 
 The decision, merge, review and operational facts below come from the supplied
