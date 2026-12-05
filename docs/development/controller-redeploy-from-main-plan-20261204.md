@@ -320,8 +320,11 @@ prints):
 ```sh
 sqlite3 -readonly DB "SELECT group_concat(version) FROM (SELECT version FROM schema_migrations ORDER BY version);"
 # before: 1,...,20,22,23            after: 1,...,20,22,23,24,25
+sqlite3 -readonly DB "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN ('srb_no_replace_insert','srb_no_replace_update','srb_fenced_no_delete','srr_no_replace_insert','srr_no_replace_update','se_no_replace_insert','se_no_replace_update','se_fenced_no_delete','sessions_no_replace_insert','sessions_no_replace_update','sbc_no_replace_insert','sbc_no_replace_update','sbc_unknown_no_delete','sos_no_replace_rowid','srbh_no_replace_insert','te_append_only_delete','te_append_order_update','te_append_order_insert');"
+# before: 0                         after: 18 (the 18 migration-24 triggers, by name)
 sqlite3 -readonly DB "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND sql LIKE '%schema24%';"
-# before: 0                         after: 18
+# before: 0                         after: 17 (sos_no_replace_rowid raises a 'schema17: ...'
+#                                   message, so only 17 of the 18 carry 'schema24')
 sqlite3 -readonly DB "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='execution_maintenance' ORDER BY name;"
 # before: identity, no_delete, no_replace (3 lines)
 # after:  execution_maintenance_binding, execution_maintenance_identity,
@@ -343,7 +346,23 @@ sqlite3 -readonly DB "PRAGMA integrity_check;"
 ```
 
 Without G2-B (option A) the expected values are: ledger ending `23,24`, 3
-maintenance triggers, `instr` 0, the "before" digests, and 116 triggers.
+maintenance triggers, `instr` 0, the "before" digests, 18 migration-24
+triggers by name (17 with a `schema24` message) and 116 triggers.
+
+Every "before" and "after" value above was re-derived on 2026-12-05 on
+scratch databases on the build host (not live), with sqlite3 3.46.1: an
+empty database created by the running tree's store (`b5fe833`, old
+migration 23), copied, then opened once by the store of `main`, and a
+fresh database created by `main` alone. Before: ledger to 23, 48 tables,
+98 triggers, 0 migration-24 names, 0 `schema24` messages, 3 maintenance
+triggers, `instr` 0, identity digest `55d6d78d…becd`, binding absent. After
+(both databases): ledger to 25, 48 tables, 117 triggers, 18 migration-24
+names, **17** `schema24` messages, 4 maintenance triggers, `instr` 1,
+identity `527fae04…1eb4`, binding `49ebca50…8b50`; the data dump differs only
+by `INSERT INTO schema_migrations VALUES(24);` and `(25);`. All held except
+the earlier `schema24` count of 18, corrected above. (The live database's
+"before" values were also read live on 2026-12-04: 98 triggers, 48 tables,
+the same identity digest.)
 
 ### 4.3 Table snapshot
 
@@ -586,7 +605,7 @@ before R1; the scripts are pushed with `pct push … --perms 0700 --user 0
 | R2 | Copy the live database by the SQLite online backup, read-only on the live side | `pve.sh 'pct exec <controller-ctid> -- sh -c "test ! -e DB-journal && test ! -e DB-wal && umask 077 && sqlite3 -init /dev/null -readonly DB \".backup <rh>/db/before.sqlite\" && cp --preserve=mode <rh>/db/before.sqlite <rh>/db/controller.sqlite && sha256sum <rh>/db/before.sqlite <rh>/db/controller.sqlite"'` | equal hashes; on `before.sqlite` (`sqlite3 -init /dev/null -readonly`): `PRAGMA integrity_check` = `ok`, `PRAGMA foreign_key_check` empty, ledger 1-20,22,23, 98 triggers, 48 `sqlite_master` tables (47 plus `sqlite_sequence`), and the P5 row counts of section 1.2; then `live-proof.sh` again into `live-after-copy.txt`, identical to `live-before.txt` | delete nothing on the live side (nothing was written there); keep the copy for analysis; stop |
 | R3 | Bring the exact binary to the rehearsal directory, never to `<install-root>` | on the build host (section 3 build of `<new-commit>`, hash `H` recorded): `cat out/bin/codex-controller-v3 \| pve.sh 'install -d -m 0700 <host-stage> && cat > <host-stage>/codex-controller-v3 && sha256sum <host-stage>/codex-controller-v3'`; then `pve.sh 'pct push <controller-ctid> <host-stage>/codex-controller-v3 <rh>/bin/codex-controller-v3 --perms 0700 --user 0 --group 0 && pct exec <controller-ctid> -- sha256sum <rh>/bin/codex-controller-v3'` | `H` on the build host, on the host stage and in `<rh>/bin`, all equal | stop; the files stay inert |
 | R4 | Assemble the throwaway configuration inside the guest | `pve.sh 'pct exec <controller-ctid> -- python3 <rh>/run/assemble.py <rh> <execution-config> <install-root>'` | exit 0; it prints only key **names** (copied, generated, live keys ignored, drop-in keys) and the hidden-path list; `stat` shows every file in `<rh>/etc` root:root 0600 with one link; `custody` and `source` root 0700 and empty | stop; R7 deletes `<rh>/etc` |
-| R5 | Run the rehearsal Controller isolated, paused, for a fixed time (detached) | `pve.sh 'pct exec <controller-ctid> -- sh -c "systemd-run --unit=<unit> --collect --property=RemainAfterExit=yes --property=EnvironmentFile=<rh>/etc/controller.env --property=PrivateNetwork=yes --property=RestrictAddressFamilies=\"AF_INET AF_INET6 AF_NETLINK\" --property=PrivateTmp=yes --property=ProtectSystem=strict --property=ReadWritePaths=<rh> --property=TemporaryFileSystem=/root:ro --property=BindPaths=<rh> --property=NoNewPrivileges=yes --property=CapabilityBoundingSet= --property=UMask=0077 \$(sed \"s|^|--property=InaccessiblePaths=-|\" <rh>/etc/hidden-paths.txt) --property=WorkingDirectory=<rh>/run /bin/sh <rh>/run/run.sh"'` | poll every 30 s with `pve.sh 'pct exec <controller-ctid> -- sh -c "systemctl show <unit> -p ActiveState -p SubState -p ExecMainStatus; cat <rh>/run/status.txt 2>/dev/null"'` until `status.txt` ends with `done` (about 210 s) | `pve.sh 'pct exec <controller-ctid> -- sh -c "systemctl stop <unit>; systemctl reset-failed <unit>"'`; read back `LoadState=not-found`; evaluate what exists; stop |
+| R5 | Run the rehearsal Controller isolated, paused, for a fixed time (detached) | `pve.sh 'pct exec <controller-ctid> -- sh -c "test \$(systemctl --version \| sed -n \"1s/^systemd \([0-9]*\).*/\1/p\") -ge 257 && test -s <rh>/etc/hidden-paths.txt && systemd-run --unit=<unit> --collect --property=PrivatePIDs=yes --property=RemainAfterExit=yes --property=EnvironmentFile=<rh>/etc/controller.env --property=PrivateNetwork=yes --property=RestrictAddressFamilies=\"AF_INET AF_INET6 AF_NETLINK\" --property=PrivateTmp=yes --property=ProtectSystem=strict --property=ReadWritePaths=<rh> --property=TemporaryFileSystem=/root:ro --property=BindPaths=<rh> --property=NoNewPrivileges=yes --property=CapabilityBoundingSet= --property=UMask=0077 \$(sed \"s|^|--property=InaccessiblePaths=-|\" <rh>/etc/hidden-paths.txt) --property=WorkingDirectory=<rh>/run /bin/sh <rh>/run/run.sh"'` | poll every 30 s with `pve.sh 'pct exec <controller-ctid> -- sh -c "systemctl show <unit> -p ActiveState -p SubState -p ExecMainStatus; cat <rh>/run/status.txt 2>/dev/null"'` until `status.txt` ends with `done` (about 210 s). If `done` is missing after 300 s, or the unit is gone or `failed` without `done` (with `--collect` a failed unit disappears), the run has failed: stop polling and go to R6 (which then reports the failures) and R7 | if the pre-checks fail (systemd older than 257, which lacks `PrivatePIDs`, or an empty hidden-path list), `systemd-run` is not called and nothing starts; otherwise `pve.sh 'pct exec <controller-ctid> -- sh -c "systemctl stop <unit>; systemctl reset-failed <unit>"'`; read back `LoadState=not-found`; evaluate what exists; stop |
 | R6 | Evaluate (read-only on the copies) | `pve.sh 'pct exec <controller-ctid> -- python3 <rh>/run/evaluate.py <rh> <unit>'` (6a.3) | every check of 6a.3; the last line is `REHEARSAL PASS` | the rehearsal fails: no window is scheduled until the cause is found |
 | R7 | Clean up and prove the live side unchanged | `pve.sh 'pct exec <controller-ctid> -- sh -c "systemctl stop <unit> 2>/dev/null; systemctl reset-failed <unit> 2>/dev/null; rm -f <rh>/etc/controller.env <rh>/etc/probe-auth.env <rh>/etc/master.bin <rh>/etc/principals.json; sh <rh>/run/live-proof.sh > <rh>/evidence/live-after.txt; ls -la <rh> <rh>/etc <rh>/db <rh>/evidence"'` | `systemctl show <unit> -p LoadState` = `not-found`; the four files absent; `live-after.txt` identical to `live-before.txt`; what remains is listed in 6a.4 | report; nothing on the live side to undo |
 
@@ -626,9 +645,19 @@ Isolation of R5, and what it rests on:
   `/etc/codex`, `/etc/cloudflared`, `/etc/ssh`, and, added by `assemble.py`
   from the live configuration, the directories of the live execution config,
   principals file, master key file and source policy, and the Session SSH
-  material, artifact and backup roots. `assemble.py` stops if any of them is
-  not covered. The rehearsal process therefore cannot open the live
+  material, artifact and backup roots. `assemble.py` adds every such
+  directory that the fixed list does not already cover, and stops if one of
+  them is too broad to hide (`/`, `/etc`, `/root`, `/usr`, `/var`,
+  `/var/lib`, `/home`). The rehearsal process therefore cannot open the live
   database or lock, read a live credential file or execute a live binary.
+- Processes: `PrivatePIDs=yes` (systemd 257 or newer; the guest runs 259)
+  puts the unit in its own PID namespace, so it cannot see or signal the
+  live Controller or any other guest process. systemd ignores the setting
+  if the kernel lacks PID namespaces, so `run.sh` checks it before anything
+  starts: it must be PID 1 and see at most a handful of processes in `/proc`,
+  else it exits 92 (`PID_ISOLATION_FAIL`). R5 does not call `systemd-run` at
+  all on an older systemd. Because the script is PID 1, `systemctl stop`
+  ends it only with the stop timeout's SIGKILL; R5 normally ends by itself.
 - Privileges: `NoNewPrivileges=yes` and an empty `CapabilityBoundingSet`
   (it still runs as root, which owns every file it needs). A start that fails
   because of these restrictions is a rehearsal failure, not a safety problem.
@@ -791,6 +820,8 @@ live_dirs = {os.path.dirname(live_exec_path), os.path.dirname(live_exec["master_
              os.path.dirname(live_exec["source_policy_file"]), os.path.dirname(live_exec["custody_root"])}
 live_dirs |= {os.path.dirname(v) if k.endswith(("_FILE", "_CONFIG")) else v for k, v in paths.items() if v}
 for d in sorted(live_dirs):
+    if d.rstrip("/") in ("", "/etc", "/root", "/usr", "/var", "/var/lib", "/home"):
+        sys.exit("stop: a live credential directory is too broad to hide: " + d)
     if not any(d == h or d.startswith(h + "/") for h in hidden):
         hidden.append(d)
 for name, data in [("master.bin", os.urandom(32))]:
@@ -900,6 +931,9 @@ RH=$(dirname "$(dirname "$(readlink -f "$0")")"); cd "$RH/run" || exit 91
 links=$(ip -o link 2>/dev/null | awk -F': ' '{print $2}')
 printf '%s\n' "$links" > netns-links.txt
 if [ "$links" != "lo" ]; then echo "ISOLATION_FAIL" >> status.txt; echo done >> status.txt; exit 90; fi
+# PrivatePIDs: this script is PID 1 of a new PID namespace, and /proc shows only that namespace
+if [ "$$" != 1 ] || [ "$(ls /proc | grep -c '^[0-9][0-9]*$')" -gt 5 ]; then
+  echo "PID_ISOLATION_FAIL" >> status.txt; echo done >> status.txt; exit 92; fi
 python3 recorder.py & r=$!; sleep 1
 timeout 180 "$RH/bin/codex-controller-v3" --listen 127.0.0.1:18081 \
   --database "$RH/db/controller.sqlite" > controller.log 2>&1 & c=$!
@@ -926,13 +960,18 @@ run, ev = os.path.join(rh, "run"), os.path.join(rh, "evidence")
 A, B = os.path.join(rh, "db", "before.sqlite"), os.path.join(rh, "db", "controller.sqlite")
 fails = []
 def fail(name): fails.append(name); print("FAIL", name)
-def read(p): return open(os.path.join(run, p)).read()
+def read(p):
+    try:
+        return open(os.path.join(run, p)).read()
+    except OSError:
+        fail("missing:" + p); return ""
 def q(db, sql):          # a failing query returns a marker that matches no expected value
     r = subprocess.run(["sqlite3", "-init", "/dev/null", "-readonly", "-cmd", ".timeout 5000", db, sql],
                        capture_output=True, text=True)
     return r.stdout if r.returncode == 0 else "<sqlite-error>\n"
 status = read("status.txt").split()
 if "ISOLATION_FAIL" in status: fail("isolation")
+if "PID_ISOLATION_FAIL" in status: fail("pid_isolation")
 if read("netns-links.txt").strip() != "lo": fail("netns_links")
 for want in ("probes_exit=0", "controller_exit=124", "recorder_exit=143", "done"):
     if want not in status: fail("status:" + want)
@@ -940,9 +979,13 @@ if read("connections.log").strip(): fail("stub_connections")
 log = read("controller.log")
 if "controller listening on 127.0.0.1:18081" not in log: fail("listen")
 if log.count("controller intake PAUSED (") != 1: fail("intake_line")
-for bad in ("open controller store", "invalid Proxmox configuration", "invalid private Controller execution configuration"):
+for bad in ("open controller store", "invalid Proxmox configuration", "invalid private Controller execution configuration",
+            "observation pass failed", "controller observation loop stopped"):
     if bad in log: fail("startup_error:" + bad)
-p = {r["name"]: r for r in json.load(open(os.path.join(run, "probes.json")))}
+try:
+    p = {r["name"]: r for r in json.loads(read("probes.json") or "[]")}
+except ValueError:
+    fail("probes_json"); p = {}
 def body(n):
     try: return json.loads(p[n]["body"])
     except (KeyError, ValueError): return None
@@ -960,7 +1003,14 @@ for n in ("create", "dispatch", "retry", "attempts", "messages", "turns", "sessi
 ledger = q(B, "SELECT group_concat(version) FROM (SELECT version FROM schema_migrations ORDER BY version)").strip()
 if ledger != "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,22,23,24,25": fail("ledger")
 if q(B, "SELECT count(*) FROM sqlite_master WHERE type='trigger'").strip() != "117": fail("trigger_count")
-if q(B, "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND sql LIKE '%schema24%'").strip() != "18": fail("schema24_count")
+M24 = ["srb_no_replace_insert", "srb_no_replace_update", "srb_fenced_no_delete", "srr_no_replace_insert",
+       "srr_no_replace_update", "se_no_replace_insert", "se_no_replace_update", "se_fenced_no_delete",
+       "sessions_no_replace_insert", "sessions_no_replace_update", "sbc_no_replace_insert", "sbc_no_replace_update",
+       "sbc_unknown_no_delete", "sos_no_replace_rowid", "srbh_no_replace_insert", "te_append_only_delete",
+       "te_append_order_update", "te_append_order_insert"]
+present = q(B, "SELECT name FROM sqlite_master WHERE type='trigger' AND name IN (%s)" % ",".join("'%s'" % n for n in M24)).split()
+if sorted(present) != sorted(M24): fail("migration24_triggers_by_name")
+if q(B, "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND sql LIKE '%schema24%'").strip() != "17": fail("schema24_message_count")
 if q(B, "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='execution_maintenance' ORDER BY name").split() != [
         "execution_maintenance_binding", "execution_maintenance_identity",
         "execution_maintenance_no_delete", "execution_maintenance_no_replace"]: fail("maintenance_triggers")
@@ -972,8 +1022,9 @@ if q(B, "PRAGMA integrity_check").strip() != "ok": fail("integrity")
 if q(B, "PRAGMA foreign_key_check").strip(): fail("foreign_keys")
 before, after = q(A, ".dump --data-only"), q(B, ".dump --data-only")
 open(os.path.join(ev, "before.data"), "w").write(before); open(os.path.join(ev, "after.data"), "w").write(after)
-added = sorted(set(after.splitlines()) - set(before.splitlines()))
-removed = sorted(set(before.splitlines()) - set(after.splitlines()))
+from collections import Counter
+cb, ca = Counter(before.splitlines()), Counter(after.splitlines())
+added, removed = sorted((ca - cb).elements()), sorted((cb - ca).elements())
 open(os.path.join(ev, "data.diff"), "w").write("".join("+%s\n" % l for l in added) + "".join("-%s\n" % l for l in removed))
 if removed or added != ["INSERT INTO schema_migrations VALUES(24);", "INSERT INTO schema_migrations VALUES(25);"]: fail("data_diff")
 if "rehearsal-6a-probe" in after: fail("probe_recorded")
