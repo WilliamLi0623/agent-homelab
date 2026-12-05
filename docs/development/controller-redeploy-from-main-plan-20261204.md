@@ -94,7 +94,8 @@ principal and no credential.
   and the worker binary `codex-agentd` built from the same tree.
 - Database: `PRAGMA user_version` is 0; the schema version is the
   `schema_migrations` ledger, which holds 1-20, 22, 23 (no 21). `journal_mode`
-  is `delete`; no `-wal`/`-shm` files. 48 tables, 98 triggers. File
+  is `delete`; no `-wal`/`-shm` files. 48 tables in `sqlite_master` (47 application
+  tables plus SQLite's `sqlite_sequence`), 98 triggers. File
   root:codex-controller 0660.
 - Rows: tasks CANCELLED 4, FAILED 1, PLANNED 15, SUCCEEDED 13; attempts
   CANCELLED 2, COMPLETED 13, CREATED 15, EXECUTION_FAILED 1; execution handles
@@ -212,7 +213,7 @@ board.
 | G7 Intake pause switch | `<new-commit>` contains the approved switch (`INTAKEPAUSE-NOTES.md`): its route classification test fails on any unclassified mutating route, and its tests show each gated route refusing with no state change and the open routes working while paused. The rehearsal (section 6) re-proves it on a copy of the live database. | orchestrator |
 | G8 Hold containment and credential inventory | **OWNER.** (1) The owner reads the Cloudflare connector's remotely managed ingress (Cloudflare Zero Trust tunnel configuration) and confirms it maps only to the UI BFF's loopback port; the operator may cross-check privately with `journalctl -u cloudflared -o cat \| grep -m1 'Updated to new configuration'` and record only the list of local ports, never names. (2) The owner confirms the credential inventory in 7.2 and states whether any off-guest holder of a task-write or Session-operator credential exists. (3) The owner chooses one containment for the Controller listener while `PAUSE` is the main control: (a, recommended) bind `<controller-listen>` to loopback in the L7 drop-in (the gateway and UI BFF already use loopback URLs); (b) a temporary guest firewall rule; (c) a written statement that no off-guest holder exists. | owner |
 | G9 Cluster DNS | **OWNER-informed.** Either the durable addon manifests of #196 are rolled out first as their own step (with that runbook's rehearsal), or P14 reads back the live toleration on all three addons immediately before L8 and again before S9. | owner |
-| G10 Rehearsal | Section 6 passes: the new build, run for a fixed time on a copy of the backed-up database with no reachable platform, writes nothing except the migrations, attempts no platform connection, and refuses every intake probe. | operator |
+| G10 Rehearsal | Section 6a passes before the window (or, if 6a was not run or its conditions in 6a.5 no longer hold, section 6 passes in the window): the new build, run for a fixed time on a copy of the backed-up database with no reachable platform, writes nothing except the migrations, attempts no platform connection, and refuses every intake probe. | operator |
 
 ## 3. Build and artifacts
 
@@ -319,8 +320,11 @@ prints):
 ```sh
 sqlite3 -readonly DB "SELECT group_concat(version) FROM (SELECT version FROM schema_migrations ORDER BY version);"
 # before: 1,...,20,22,23            after: 1,...,20,22,23,24,25
+sqlite3 -readonly DB "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN ('srb_no_replace_insert','srb_no_replace_update','srb_fenced_no_delete','srr_no_replace_insert','srr_no_replace_update','se_no_replace_insert','se_no_replace_update','se_fenced_no_delete','sessions_no_replace_insert','sessions_no_replace_update','sbc_no_replace_insert','sbc_no_replace_update','sbc_unknown_no_delete','sos_no_replace_rowid','srbh_no_replace_insert','te_append_only_delete','te_append_order_update','te_append_order_insert');"
+# before: 0                         after: 18 (the 18 migration-24 triggers, by name)
 sqlite3 -readonly DB "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND sql LIKE '%schema24%';"
-# before: 0                         after: 18
+# before: 0                         after: 17 (sos_no_replace_rowid raises a 'schema17: ...'
+#                                   message, so only 17 of the 18 carry 'schema24')
 sqlite3 -readonly DB "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='execution_maintenance' ORDER BY name;"
 # before: identity, no_delete, no_replace (3 lines)
 # after:  execution_maintenance_binding, execution_maintenance_identity,
@@ -342,7 +346,23 @@ sqlite3 -readonly DB "PRAGMA integrity_check;"
 ```
 
 Without G2-B (option A) the expected values are: ledger ending `23,24`, 3
-maintenance triggers, `instr` 0, the "before" digests, and 116 triggers.
+maintenance triggers, `instr` 0, the "before" digests, 18 migration-24
+triggers by name (17 with a `schema24` message) and 116 triggers.
+
+Every "before" and "after" value above was re-derived on 2026-12-05 on
+scratch databases on the build host (not live), with sqlite3 3.46.1: an
+empty database created by the running tree's store (`b5fe833`, old
+migration 23), copied, then opened once by the store of `main`, and a
+fresh database created by `main` alone. Before: ledger to 23, 48 tables,
+98 triggers, 0 migration-24 names, 0 `schema24` messages, 3 maintenance
+triggers, `instr` 0, identity digest `55d6d78d…becd`, binding absent. After
+(both databases): ledger to 25, 48 tables, 117 triggers, 18 migration-24
+names, **17** `schema24` messages, 4 maintenance triggers, `instr` 1,
+identity `527fae04…1eb4`, binding `49ebca50…8b50`; the data dump differs only
+by `INSERT INTO schema_migrations VALUES(24);` and `(25);`. All held except
+the earlier `schema24` count of 18, corrected above. (The live database's
+"before" values were also read live on 2026-12-04: 98 triggers, 48 tables,
+the same identity digest.)
 
 ### 4.3 Table snapshot
 
@@ -419,7 +439,7 @@ only from operator routes.
 
 | Work | Condition to act (write or platform call) | Current live input | Outcome on current rows |
 | --- | --- | --- | --- |
-| `PrepareSessionStartup` | a foreign-write mark; a STARTING tip epoch with a thread-start intent and no thread, stray thread or login fence; a binding with a pending operation | 0, 0, 0 (P13) | reads only |
+| `PrepareSessionStartup` | a foreign-write mark; a STARTING tip epoch with a thread-start intent and no thread, stray thread or login fence; a binding with a pending operation; a Session bootstrap checkpoint in status INTENT (startup turns it into UNKNOWN) | 0, 0, 0, 0 (P13; checkpoints are COMPLETE 48, UNKNOWN 7) | reads only |
 | `RetainLegacyTerminalMaintenance` | an attempt CANCELLED, PROVIDER_FAILED, EXECUTION_FAILED or VALIDATION_FAILED with no maintenance row and either a claim or an unfinished release row | 0 | inserts nothing |
 | Pending maintenance | a maintenance row not SETTLED, or SETTLED without terminal record or with a claim | 4 rows, all SETTLED/DONE | none pending |
 | Pending specs, see 5.2 | per category | 17 specs | per category |
@@ -462,6 +482,9 @@ only writes are the migrations, that no platform connection is attempted, and
 that `PAUSE` refuses every intake path. It runs on the Controller guest inside
 a private network namespace, after L6 (binary staged) and before L7 (drop-ins
 changed), while the old services are stopped. It uses no live credential.
+When the online rehearsal (6a) passed on the same `<new-commit>` and the P5
+row counts are unchanged at window time (6a.5), this in-window rehearsal is
+optional and only confirmatory; otherwise it is mandatory.
 
 1. Layout (root 0700): `<record-dir>/rehearsal/{db,etc,custody,source,run}`.
    `cp <record-dir>/pre-redeploy.sqlite <record-dir>/rehearsal/db/controller.sqlite`;
@@ -543,6 +566,516 @@ rehearsal's fresh master key differs from the live one; only the two
 non-pending `execution_inputs` rows reference a key, and no pending path reads
 them.
 
+## 6a. Online rehearsal before the window (no live change)
+
+Purpose: the same proof as section 6 (the exact new Controller binary, run
+for a fixed time on a copy of the live database with every platform endpoint
+unreachable, writes nothing but the migrations, attempts no platform
+connection and refuses every intake probe), obtained **before** any window
+while the live Controller, gateway and UI keep running untouched. Nothing is
+written under a live path; no live unit, drop-in, environment file,
+principal or credential changes; no live credential is used for any request,
+and the rehearsal process cannot read one (the sandbox hides them).
+
+Placeholders used only here:
+
+| Placeholder | Meaning |
+| --- | --- |
+| `<rh>` | the rehearsal directory on the Controller guest, `/root/controller-rehearsal-<date>` (root 0700), outside `<install-root>` and outside the live database directory |
+| `<host-stage>` | a root 0700 staging directory on the Proxmox host, `/root/controller-rehearsal-<date>-stage` |
+| `<unit>` | the transient unit name, `controller-rehearsal-<date>` (distinct from every live unit) |
+| `<execution-config>` | the value of `CODEX_CONTROLLER_EXECUTION_CONFIG` (a path, read by key in P4) |
+| `pve.sh` | the operator's host-shell wrapper: one fresh root shell on the Proxmox host per call, stdin passed through, about 115 s per call; anything longer runs detached and is polled |
+
+Every step: intent line appended to `<rh>/evidence/intent.log` (from R1 on;
+R0's intent goes to the operator's private log), one submission, read-back,
+receipt line; an unclear outcome is read back, never resubmitted. Each step
+needs the owner's confirmation like any live step, although none changes the
+live side. Every script the operator runs is written out in 6a.2 and 6a.3
+and is checked with `bash -n` / `python3 -m py_compile` on the build host
+before R1; the scripts are pushed with `pct push … --perms 0700 --user 0
+--group 0` and their sha256 is compared with the build host's.
+
+### 6a.1 Steps
+
+| Step | Intent | Single submission | Read-back | Abort |
+| --- | --- | --- | --- | --- |
+| R0 | Create the rehearsal directory | `pve.sh 'pct exec <controller-ctid> -- install -d -m 0700 -o root -g root <rh> <rh>/db <rh>/etc <rh>/bin <rh>/run <rh>/custody <rh>/source <rh>/evidence'` | `stat -c '%U:%G %a %n'` on each: root:root 0700; all empty | none needed; stop |
+| R1 | Install the scripts and record the live side (read-only) | push `live-proof.sh`, `assemble.py`, `recorder.py`, `probes.py`, `run.sh`, `evaluate.py` into `<rh>/run`; then `pve.sh 'pct exec <controller-ctid> -- sh -c "sha256sum <rh>/run/*; sh <rh>/run/live-proof.sh > <rh>/evidence/live-before.txt"'` | script hashes equal the build host's; `live-before.txt` holds, for the three services, `MainPID`, `NRestarts`, the process start ticks (field 22 of `/proc/<pid>/stat`) and `sha256sum /proc/<pid>/exe`; for `DB`: size, mtime and sha256, and no `-journal`/`-wal`/`-shm`; the entry count and the sha256 of the sorted name list of the live database directory | stop |
+| R2 | Copy the live database by the SQLite online backup, read-only on the live side | `pve.sh 'pct exec <controller-ctid> -- sh -c "test ! -e DB-journal && test ! -e DB-wal && umask 077 && sqlite3 -init /dev/null -readonly DB \".backup <rh>/db/before.sqlite\" && cp --preserve=mode <rh>/db/before.sqlite <rh>/db/controller.sqlite && sha256sum <rh>/db/before.sqlite <rh>/db/controller.sqlite"'` | equal hashes; on `before.sqlite` (`sqlite3 -init /dev/null -readonly`): `PRAGMA integrity_check` = `ok`, `PRAGMA foreign_key_check` empty, ledger 1-20,22,23, 98 triggers, 48 `sqlite_master` tables (47 plus `sqlite_sequence`), and the P5 row counts of section 1.2; then `live-proof.sh` again into `live-after-copy.txt`, identical to `live-before.txt` | delete nothing on the live side (nothing was written there); keep the copy for analysis; stop |
+| R3 | Bring the exact binary to the rehearsal directory, never to `<install-root>` | on the build host (section 3 build of `<new-commit>`, hash `H` recorded): `cat out/bin/codex-controller-v3 \| pve.sh 'install -d -m 0700 <host-stage> && cat > <host-stage>/codex-controller-v3 && sha256sum <host-stage>/codex-controller-v3'`; then `pve.sh 'pct push <controller-ctid> <host-stage>/codex-controller-v3 <rh>/bin/codex-controller-v3 --perms 0700 --user 0 --group 0 && pct exec <controller-ctid> -- sha256sum <rh>/bin/codex-controller-v3'` | `H` on the build host, on the host stage and in `<rh>/bin`, all equal | stop; the files stay inert |
+| R4 | Assemble the throwaway configuration inside the guest | `pve.sh 'pct exec <controller-ctid> -- python3 <rh>/run/assemble.py <rh> <execution-config> <install-root>'` | exit 0; it prints only key **names** (copied, generated, live keys ignored, drop-in keys) and the hidden-path list; `stat` shows every file in `<rh>/etc` root:root 0600 with one link; `custody` and `source` root 0700 and empty | stop; R7 deletes `<rh>/etc` |
+| R5 | Run the rehearsal Controller isolated, paused, for a fixed time (detached) | `pve.sh 'pct exec <controller-ctid> -- sh -c "test \$(systemctl --version \| sed -n \"1s/^systemd \([0-9]*\).*/\1/p\") -ge 257 && test -s <rh>/etc/hidden-paths.txt && systemd-run --unit=<unit> --collect --property=PrivatePIDs=yes --property=RemainAfterExit=yes --property=EnvironmentFile=<rh>/etc/controller.env --property=PrivateNetwork=yes --property=RestrictAddressFamilies=\"AF_INET AF_INET6 AF_NETLINK\" --property=PrivateTmp=yes --property=ProtectSystem=strict --property=ReadWritePaths=<rh> --property=TemporaryFileSystem=/root:ro --property=BindPaths=<rh> --property=NoNewPrivileges=yes --property=CapabilityBoundingSet= --property=UMask=0077 \$(sed \"s|^|--property=InaccessiblePaths=-|\" <rh>/etc/hidden-paths.txt) --property=WorkingDirectory=<rh>/run /bin/sh <rh>/run/run.sh"'` | poll every 30 s with `pve.sh 'pct exec <controller-ctid> -- sh -c "systemctl show <unit> -p ActiveState -p SubState -p ExecMainStatus; cat <rh>/run/status.txt 2>/dev/null"'` until `status.txt` ends with `done` (about 210 s). If `done` is missing after 300 s, or the unit is gone or `failed` without `done` (with `--collect` a failed unit disappears), the run has failed: stop polling and go to R6 (which then reports the failures) and R7 | if the pre-checks fail (systemd older than 257, which lacks `PrivatePIDs`, or an empty hidden-path list), `systemd-run` is not called and nothing starts; otherwise `pve.sh 'pct exec <controller-ctid> -- sh -c "systemctl stop <unit>; systemctl reset-failed <unit>"'`; read back `LoadState=not-found`; evaluate what exists; stop |
+| R6 | Evaluate (read-only on the copies) | `pve.sh 'pct exec <controller-ctid> -- python3 <rh>/run/evaluate.py <rh> <unit>'` (6a.3) | every check of 6a.3; the last line is `REHEARSAL PASS` | the rehearsal fails: no window is scheduled until the cause is found |
+| R7 | Clean up and prove the live side unchanged | `pve.sh 'pct exec <controller-ctid> -- sh -c "systemctl stop <unit> 2>/dev/null; systemctl reset-failed <unit> 2>/dev/null; rm -f <rh>/etc/controller.env <rh>/etc/probe-auth.env <rh>/etc/master.bin <rh>/etc/principals.json; sh <rh>/run/live-proof.sh > <rh>/evidence/live-after.txt; ls -la <rh> <rh>/etc <rh>/db <rh>/evidence"'` | `systemctl show <unit> -p LoadState` = `not-found`; the four files absent; `live-after.txt` identical to `live-before.txt`; what remains is listed in 6a.4 | report; nothing on the live side to undo |
+
+Why R2 changes nothing on the live side: `sqlite3 -readonly` opens `DB`
+read-only, and `.backup` copies it through the SQLite online-backup
+interface into the destination file only. With `journal_mode=delete` and no
+WAL, a read-only reader takes only a shared lock on the database file for
+the duration of its read transaction (here the copy of about 0.7 MB, a few
+milliseconds); it never creates a rollback journal, `-wal` or `-shm` file, so
+nothing appears in the live directory. The only effect on the live
+Controller is that a write starting during those milliseconds would wait
+(its `busy_timeout` is 5 s); the live Controller has written nothing since
+2026-11-10. The precondition (no `-journal`/`-wal`) matters: a hot journal
+would need a writer to roll back, which a read-only connection refuses, and
+the step then stops. `-init /dev/null` keeps any `~/.sqliterc` out. The live
+Controller's own instance lock (`flock` on `controller.lock` and on the
+database inode) is a different lock type and is neither taken nor needed by
+`sqlite3`.
+
+Isolation of R5, and what it rests on:
+
+- Network: `PrivateNetwork=yes` gives the unit a new network namespace with
+  only `lo`; `RestrictAddressFamilies` allows only IPv4, IPv6 and netlink
+  sockets (no Unix sockets, so no D-Bus or other local service). The live
+  Controller's listener, the Proxmox and Kubernetes APIs and every other host
+  are unreachable. `run.sh` first requires the link list to be exactly `lo`
+  (an empty or unreadable list also fails) and exits 90 otherwise, before
+  anything else starts. The guest is a privileged container with
+  `nesting=1`; that `PrivateNetwork` works there is proven by that check.
+- Files: `ProtectSystem=strict` makes the file system read-only except
+  `ReadWritePaths=<rh>`; `TemporaryFileSystem=/root:ro` replaces the root
+  user's home with an empty read-only directory, into which only `<rh>` is
+  bound back (`BindPaths=<rh>`), so nothing else under `/root` is visible;
+  `InaccessiblePaths` hides every path in `<rh>/etc/hidden-paths.txt`: the
+  live database directory (database, lock, backups, custody, source), the
+  live install root, `/etc/codex-controller` (which contains `<config-dir>`),
+  `/etc/codex`, `/etc/cloudflared`, `/etc/ssh`, and, added by `assemble.py`
+  from the live configuration, the directories of the live execution config,
+  principals file, master key file and source policy, and the Session SSH
+  material, artifact and backup roots. `assemble.py` adds every such
+  directory that the fixed list does not already cover, and stops if one of
+  them is too broad to hide (`/`, `/etc`, `/root`, `/usr`, `/var`,
+  `/var/lib`, `/home`). The rehearsal process therefore cannot open the live
+  database or lock, read a live credential file or execute a live binary.
+- Processes: `PrivatePIDs=yes` (systemd 257 or newer; the guest runs 259)
+  puts the unit in its own PID namespace, so it cannot see or signal the
+  live Controller or any other guest process. systemd ignores the setting
+  if the kernel lacks PID namespaces, so `run.sh` checks it before anything
+  starts: it must be PID 1 and see at most a handful of processes in `/proc`,
+  else it exits 92 (`PID_ISOLATION_FAIL`). R5 does not call `systemd-run` at
+  all on an older systemd. Because the script is PID 1, `systemctl stop`
+  ends it only with the stop timeout's SIGKILL; R5 normally ends by itself.
+- Privileges: `NoNewPrivileges=yes` and an empty `CapabilityBoundingSet`
+  (it still runs as root, which owns every file it needs). A start that fails
+  because of these restrictions is a rehearsal failure, not a safety problem.
+- Its own lock and working directory: the instance lock is
+  `controller.lock` next to the database it opens, `<rh>/db/controller.lock`;
+  the working directory is `<rh>/run`; it listens on `127.0.0.1:18081` inside
+  its own namespace.
+- Platform endpoints: the only endpoints the Controller itself dials are
+  `PROXMOX_BASE_URL` (capacity and Session runtime) and
+  `KUBERNETES_BASE_URL`; both point at the recording stubs
+  `https://127.0.0.1:18006` and `https://127.0.0.1:16443` in the same
+  namespace. The model and route base URLs are only written into worker Job
+  specifications, never dialed by the Controller; they are copied (validation
+  requires them) and are unreachable anyway. Repository fetches use the
+  rehearsal source policy, whose only repository is
+  `https://example.invalid/r.git`. Session bootstrap (the only SSH user) is
+  disabled.
+
+Configuration: an allow-list, throwaway credentials only.
+
+- `assemble.py` reads the five live Controller environment files of section
+  1.1 and the live execution config **only** to copy the values of the
+  allow-listed, non-secret keys below; it holds nothing else and prints key
+  names only. It never opens the live master key file, the live principals
+  file, the live source policy or any per-principal credential file. It
+  reads the key **names** set by the unit's drop-ins
+  (`systemctl show codex-controller-v3 -p Environment`) and stops if one is
+  neither allow-listed nor generated (today the drop-ins set no
+  `Environment=` key; after the redeploy the pause line would be one, and the
+  rehearsal sets it itself).
+- Copied (allow-list; a missing one is simply absent): `CODEX_MODEL`,
+  `CODEX_MODEL_PROFILE`, `CODEX_MODEL_REASONING_EFFORT`, `CODEX_WIRE_API`,
+  `CODEX_OPENAI_BASE_URL`, `CODEX_MODEL_SECRET_NAME`,
+  `CODEX_MODEL_SECRET_KEY`, `CODEX_CCH_ROUTE_BASE_URL`,
+  `CODEX_CCH_ROUTE_SECRET_NAME`, `CODEX_CCH_ROUTE_SECRET_KEY`,
+  `CODEX_OPENAI_ROUTE_BASE_URL`, `CODEX_OPENAI_ROUTE_SECRET_NAME`,
+  `CODEX_OPENAI_ROUTE_SECRET_KEY`, `CODEX_CONTROLLER_WORKER_MODEL`,
+  `CODEX_SESSION_THREAD_MODEL`, `CODEX_SESSION_THREAD_MODEL_PROVIDER`,
+  `CODEX_SESSION_THREAD_EFFORT`, `KUBERNETES_NAMESPACE`,
+  `KUBERNETES_SERVICE_ACCOUNT`, `KUBERNETES_WORKER_IMAGE`,
+  `KUBERNETES_CPU_REQUEST`, `KUBERNETES_CPU_LIMIT`,
+  `KUBERNETES_MEMORY_REQUEST`, `KUBERNETES_MEMORY_LIMIT`, `KUEUE_QUEUE_NAME`,
+  `PROXMOX_NODE`, `PROXMOX_POOL`, `PROXMOX_TEMPLATE_VMID`,
+  `SESSION_RUNTIME_TEMPLATE_VMID`, `SESSION_WORKSPACE_SIZE_GIB`. The
+  `*_SECRET_NAME`/`*_SECRET_KEY` keys name a Kubernetes Secret and the key
+  inside it; they are not secret values. From the live execution config:
+  `key_id`, `custody_git_binary`, `custody_limits`, `worker` (paths inside
+  workers, the result author identity).
+- Generated: `PROXMOX_BASE_URL` and `KUBERNETES_BASE_URL` (stubs);
+  `PROXMOX_TOKEN`, `SESSION_PROXMOX_TOKEN`, `KUBERNETES_TOKEN` (three distinct
+  fixed dummy strings: validation requires non-empty, distinct values);
+  `CODEX_SESSION_OPERATOR_TOKEN` (fresh random); `CODEX_CONTROLLER_AUTH_MODE=enforce`;
+  `HOMELAB_LEGACY_EXECUTABLE_UNFREEZE` (the fixed phrase the binary checks,
+  from its source, not copied); `SESSION_BOOTSTRAP_ENABLED=false`;
+  `CODEX_CONTROLLER_INTAKE_PAUSED=1`; `CODEX_CONTROLLER_EXECUTION_CONFIG` and
+  `CODEX_CONTROLLER_PRINCIPALS_FILE` (the rehearsal's own files).
+- Omitted (everything else), in particular every live token, the task
+  recovery and routing-state tokens, every `SESSION_BOOTSTRAP_*` path and
+  `SESSION_SSH_*` key, and the authentication exemption keys.
+- Throwaway files in `<rh>/etc` (root 0600): `controller.env` (systemd
+  `EnvironmentFile` syntax, every value double-quoted and escaped; no value
+  may contain a newline); `execution.json` (live shape, every path inside
+  `<rh>`); `master.bin` (32 fresh random bytes); `source-policy.json`;
+  `principals.json` (two throwaway principals, `rehearsal-writer` with the
+  live task-write scopes and `rehearsal-reader` with `read`); `probe-auth.env`
+  (their random tokens and the Session operator token, read only by
+  `probes.py`); `hidden-paths.txt`. Since every credential in them is
+  generated in R4, a real credential cannot be written by construction: the
+  copied keys are a fixed list of non-secret names.
+
+What a throwaway master key cannot rehearse, and why it does not matter
+here: the master key is an HMAC signing key, not an encryption key. The
+Controller uses it to derive a per-attempt verifier at dispatch
+(`PrepareJob`), to compare that verifier with `execution_inputs.verifier_sha256`
+before any request to a worker (`verifyKey`), and to sign worker requests
+(`AuthorizeRequest`); at startup it only derives a verifier for a synthetic
+preflight identity. No row is decrypted. The live database has 2
+`execution_inputs` rows, and both belong to terminal attempts
+(EXECUTION_FAILED, CANCELLED) with settled maintenance (SETTLED/DONE), so
+neither the observation pass (it lists only non-terminal specs, 5.2) nor
+the maintenance pass (it lists only maintenance not DONE) reaches them, and
+dispatch is refused by the pause. Talking to an existing worker cannot be
+rehearsed with a throwaway key (the verifier would not match and the
+coordinator would refuse with `ErrWorkerControl`, writing nothing); no such
+path runs in the rehearsal.
+
+### 6a.2 Scripts (in `<rh>/run`, root 0700)
+
+`live-proof.sh` (read-only):
+
+```sh
+for u in codex-controller-v3 codex-mcp-gateway codex-task-ui-bff; do
+  p=$(systemctl show -p MainPID --value "$u")
+  echo "$u pid=$p restarts=$(systemctl show -p NRestarts --value "$u") start_ticks=$(cut -d' ' -f22 "/proc/$p/stat") exe=$(sha256sum "/proc/$p/exe" | cut -d' ' -f1)"
+done
+D=/var/lib/codex-controller/controller.sqlite
+echo "db $(stat -c '%s %Y' "$D") $(sha256sum "$D" | cut -d' ' -f1)"
+for x in -journal -wal -shm; do test -e "$D$x" && echo "db$x PRESENT"; done
+echo "dir entries=$(ls -A /var/lib/codex-controller | wc -l) names=$(ls -A /var/lib/codex-controller | sha256sum | cut -d' ' -f1)"
+```
+
+`assemble.py <rh> <execution-config> <install-root>`:
+
+```python
+import hashlib, json, os, secrets, subprocess, sys
+rh, live_exec_path, install_root = sys.argv[1], sys.argv[2], sys.argv[3]
+etc = os.path.join(rh, "etc"); os.umask(0o077)
+LIVE_ENV = ["/etc/codex-controller/static.env", "/etc/codex-controller/proxmox.env",
+            "/etc/codex-controller/k3s.env", "/etc/codex-controller/session.env",
+            os.path.join(os.path.dirname(live_exec_path), "controller-live.env")]   # unit load order
+COPY = ["CODEX_MODEL", "CODEX_MODEL_PROFILE", "CODEX_MODEL_REASONING_EFFORT", "CODEX_WIRE_API",
+        "CODEX_OPENAI_BASE_URL", "CODEX_MODEL_SECRET_NAME", "CODEX_MODEL_SECRET_KEY",
+        "CODEX_CCH_ROUTE_BASE_URL", "CODEX_CCH_ROUTE_SECRET_NAME", "CODEX_CCH_ROUTE_SECRET_KEY",
+        "CODEX_OPENAI_ROUTE_BASE_URL", "CODEX_OPENAI_ROUTE_SECRET_NAME", "CODEX_OPENAI_ROUTE_SECRET_KEY",
+        "CODEX_CONTROLLER_WORKER_MODEL", "CODEX_SESSION_THREAD_MODEL", "CODEX_SESSION_THREAD_MODEL_PROVIDER",
+        "CODEX_SESSION_THREAD_EFFORT", "KUBERNETES_NAMESPACE", "KUBERNETES_SERVICE_ACCOUNT",
+        "KUBERNETES_WORKER_IMAGE", "KUBERNETES_CPU_REQUEST", "KUBERNETES_CPU_LIMIT",
+        "KUBERNETES_MEMORY_REQUEST", "KUBERNETES_MEMORY_LIMIT", "KUEUE_QUEUE_NAME",
+        "PROXMOX_NODE", "PROXMOX_POOL", "PROXMOX_TEMPLATE_VMID",
+        "SESSION_RUNTIME_TEMPLATE_VMID", "SESSION_WORKSPACE_SIZE_GIB"]
+PATH_KEYS = ["SESSION_SSH_MATERIAL_ROOT", "SESSION_BOOTSTRAP_ARTIFACT_ROOT", "SESSION_BOOTSTRAP_BACKUP_ROOT",
+             "CODEX_CONTROLLER_PRINCIPALS_FILE", "CODEX_CONTROLLER_EXECUTION_CONFIG"]
+tok = {n: secrets.token_hex(32) for n in ("writer", "reader", "session")}
+GEN = {"PROXMOX_BASE_URL": "https://127.0.0.1:18006", "KUBERNETES_BASE_URL": "https://127.0.0.1:16443",
+       "PROXMOX_TOKEN": "rehearsal-dummy-proxmox", "SESSION_PROXMOX_TOKEN": "rehearsal-dummy-session-proxmox",
+       "KUBERNETES_TOKEN": "rehearsal-dummy-kubernetes", "CODEX_SESSION_OPERATOR_TOKEN": tok["session"],
+       "CODEX_CONTROLLER_AUTH_MODE": "enforce",
+       "HOMELAB_LEGACY_EXECUTABLE_UNFREEZE": "owner-break-glass-retained-line",
+       "SESSION_BOOTSTRAP_ENABLED": "false", "CODEX_CONTROLLER_INTAKE_PAUSED": "1",
+       "CODEX_CONTROLLER_EXECUTION_CONFIG": etc + "/execution.json",
+       "CODEX_CONTROLLER_PRINCIPALS_FILE": etc + "/principals.json"}
+assert not set(COPY) & set(GEN)
+copied, ignored, paths = {}, set(), {}
+for path in LIVE_ENV:
+    for line in open(path):
+        k, sep, v = line.strip().partition("=")
+        if not sep or k.startswith("#"):
+            continue
+        v = v.strip().strip('"').strip("'")
+        if k in COPY:
+            copied[k] = v
+        elif k in PATH_KEYS:
+            paths[k] = v          # a path, used only to hide it from the unit; never written to the env
+        else:
+            ignored.add(k)
+dropin = subprocess.run(["systemctl", "show", "codex-controller-v3", "-p", "Environment", "--value"],
+                        capture_output=True, text=True, check=True).stdout.split()
+dropin_keys = {item.split("=", 1)[0] for item in dropin}
+unknown = dropin_keys - set(COPY) - set(GEN)
+print("drop-in keys:", " ".join(sorted(dropin_keys)) or "(none)")
+if unknown:
+    sys.exit("stop: drop-in sets keys that are neither copied nor generated: " + " ".join(sorted(unknown)))
+for v in copied.values():
+    if "\n" in v:
+        sys.exit("stop: a copied value contains a newline")
+live_exec = json.load(open(live_exec_path))          # paths, key id, limits; the key file itself is never opened
+hidden = ["/var/lib/codex-controller", "/etc/codex-controller", "/etc/codex", "/etc/cloudflared", "/etc/ssh",
+          install_root]
+live_dirs = {os.path.dirname(live_exec_path), os.path.dirname(live_exec["master_key_file"]),
+             os.path.dirname(live_exec["source_policy_file"]), os.path.dirname(live_exec["custody_root"])}
+live_dirs |= {os.path.dirname(v) if k.endswith(("_FILE", "_CONFIG")) else v for k, v in paths.items() if v}
+for d in sorted(live_dirs):
+    if d.rstrip("/") in ("", "/etc", "/root", "/usr", "/var", "/var/lib", "/home"):
+        sys.exit("stop: a live credential directory is too broad to hide: " + d)
+    if not any(d == h or d.startswith(h + "/") for h in hidden):
+        hidden.append(d)
+for name, data in [("master.bin", os.urandom(32))]:
+    with open(os.path.join(etc, name), "wb") as f:
+        f.write(data)
+def write(name, text):
+    with open(os.path.join(etc, name), "w") as f:
+        f.write(text)
+write("source-policy.json", json.dumps({"GitBinary": "/usr/bin/git", "ResourceLimiterBinary": "/usr/bin/prlimit",
+      "ScratchRoot": rh + "/source", "Timeout": 30000000000,
+      "Repositories": {"rehearsal/placeholder": {"Transport": "https", "Location": "https://example.invalid/r.git"}}}))
+write("execution.json", json.dumps({"version": 1, "master_key_file": etc + "/master.bin", "key_id": live_exec["key_id"],
+      "source_policy_file": etc + "/source-policy.json", "custody_root": rh + "/custody",
+      "custody_git_binary": live_exec["custody_git_binary"], "custody_limits": live_exec["custody_limits"],
+      "worker": live_exec["worker"]}))
+scopes = ["read", "task-write", "task-cancel", "attempt-write", "turn", "dispatch", "complete"]
+write("principals.json", json.dumps([
+      {"name": "rehearsal-writer", "token_sha256": hashlib.sha256(tok["writer"].encode()).hexdigest(), "scopes": scopes},
+      {"name": "rehearsal-reader", "token_sha256": hashlib.sha256(tok["reader"].encode()).hexdigest(), "scopes": ["read"]}]))
+write("probe-auth.env", json.dumps(tok))
+def q(v):
+    return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+write("controller.env", "".join("%s=%s\n" % (k, q(v)) for k, v in sorted({**copied, **GEN}.items())))
+write("hidden-paths.txt", "".join(h + "\n" for h in hidden))
+print("copied:", " ".join(sorted(copied)))
+print("generated:", " ".join(sorted(GEN)))
+print("live keys ignored:", " ".join(sorted(ignored | set(paths))))
+print("hidden paths:", len(hidden))
+```
+
+`recorder.py` (the platform stubs; any accepted connection is evidence of an
+attempted platform call):
+
+```python
+import os, socket, threading, time
+log = os.path.join(os.path.dirname(os.path.abspath(__file__)), "connections.log")
+lock = threading.Lock()
+def serve(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port)); s.listen(16)
+    while True:
+        conn, _ = s.accept()
+        with lock, open(log, "a") as f:
+            f.write("%s %d\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), port))
+        conn.close()
+threads = [threading.Thread(target=serve, args=(p,), daemon=True) for p in (18006, 16443)]
+for t in threads:
+    t.start()
+while True:
+    time.sleep(3600)
+```
+
+`probes.py` (throwaway principals only; tokens are read inside the process,
+never on a command line; writes `probes.json`):
+
+```python
+import json, os, sqlite3, urllib.error, urllib.request
+here = os.path.dirname(os.path.abspath(__file__)); rh = os.path.dirname(here)
+tok = json.load(open(os.path.join(rh, "etc", "probe-auth.env")))
+db = sqlite3.connect("file:%s/db/before.sqlite?mode=ro" % rh, uri=True)
+task, attempt = db.execute("SELECT t.id, a.id FROM tasks t JOIN task_attempts a ON a.task_id = t.id "
+                           "WHERE t.state = 'PLANNED' ORDER BY t.created_at, a.attempt_number DESC LIMIT 1").fetchone()
+key = "rehearsal-6a-probe"
+task_body = {"repository": "rehearsal/placeholder", "base_ref": "main", "objective": "rehearsal probe",
+             "profile": "worker", "idempotency_key": key}
+probes = [
+    ("health", "GET", "/v1/health", None, None),
+    ("ready", "GET", "/v1/ready", None, None),
+    ("status", "GET", "/v1/status", "reader", None),
+    ("tasks", "GET", "/v1/tasks", "reader", None),
+    ("reader_create", "POST", "/v1/tasks", "reader", task_body),
+    ("create", "POST", "/v1/tasks", "writer", task_body),
+    ("dispatch", "POST", "/v1/tasks/%s/dispatch" % task, "writer", {"attempt_id": attempt, "prompt": "rehearsal probe"}),
+    ("retry", "POST", "/v1/tasks/%s/retry" % task, "writer", {"profile": "worker"}),
+    ("attempts", "POST", "/v1/tasks/%s/attempts" % task, "writer", {"profile": "worker"}),
+    ("messages", "POST", "/v1/tasks/%s/messages" % task, "writer", {"body": "rehearsal probe"}),
+    ("turns", "POST", "/v1/tasks/%s/turns" % task, "writer", {"attempt_id": attempt, "body": "rehearsal probe", "idempotency_key": key}),
+    ("session_create", "POST", "/internal/v1/session-runtimes", "session",
+     {"session_id": "rehearsal-session", "epoch_id": "rehearsal-epoch", "binding_id": "rehearsal-binding",
+      "generation": "rehearsal-generation", "title": "rehearsal probe", "backend": "codex", "identity_id": "rehearsal-identity"}),
+]
+results = []
+for name, method, path, who, body in probes:
+    data = json.dumps(body).encode() if body is not None else None
+    headers = {"Content-Type": "application/json"} if data else {}
+    if who:
+        headers["Authorization"] = "Bearer " + tok[who]
+    req = urllib.request.Request("http://127.0.0.1:18081" + path, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            results.append({"name": name, "status": r.status, "body": r.read().decode(errors="replace")})
+    except urllib.error.HTTPError as e:
+        results.append({"name": name, "status": e.code, "body": e.read().decode(errors="replace")})
+    except (urllib.error.URLError, OSError) as e:
+        results.append({"name": name, "status": "TRANSPORT_FAILURE", "body": type(e).__name__})
+json.dump(results, open(os.path.join(here, "probes.json"), "w"), indent=1)
+```
+
+`run.sh` (the unit's only command; its environment comes from the unit's
+`EnvironmentFile`, nothing is sourced):
+
+```sh
+set -u
+RH=$(dirname "$(dirname "$(readlink -f "$0")")"); cd "$RH/run" || exit 91
+: > status.txt; : > connections.log
+links=$(ip -o link 2>/dev/null | awk -F': ' '{print $2}')
+printf '%s\n' "$links" > netns-links.txt
+if [ "$links" != "lo" ]; then echo "ISOLATION_FAIL" >> status.txt; echo done >> status.txt; exit 90; fi
+# PrivatePIDs: this script is PID 1 of a new PID namespace, and /proc shows only that namespace
+if [ "$$" != 1 ] || [ "$(ls /proc | grep -c '^[0-9][0-9]*$')" -gt 5 ]; then
+  echo "PID_ISOLATION_FAIL" >> status.txt; echo done >> status.txt; exit 92; fi
+python3 recorder.py & r=$!; sleep 1
+timeout 180 "$RH/bin/codex-controller-v3" --listen 127.0.0.1:18081 \
+  --database "$RH/db/controller.sqlite" > controller.log 2>&1 & c=$!
+sleep 20; python3 probes.py > probes.err 2>&1; echo "probes_exit=$?" >> status.txt
+wait "$c"; echo "controller_exit=$?" >> status.txt
+kill "$r"; wait "$r"; echo "recorder_exit=$?" >> status.txt
+echo done >> status.txt
+```
+
+`controller_exit=124` (stopped by `timeout` after 180 s) and
+`recorder_exit=143` (stopped by `kill`, SIGTERM) are the expected,
+successful endings; an earlier Controller exit is a failure to investigate.
+
+### 6a.3 Evaluation (`evaluate.py <rh> <unit>`, read-only on the copies)
+
+It runs every check below, prints `FAIL <check>` for each one that does not
+hold, writes the dumps, diffs and listings to `<rh>/evidence`, and ends with
+`REHEARSAL PASS` only if none failed:
+
+```python
+import hashlib, json, os, subprocess, sys
+rh, unit = sys.argv[1], sys.argv[2]
+run, ev = os.path.join(rh, "run"), os.path.join(rh, "evidence")
+A, B = os.path.join(rh, "db", "before.sqlite"), os.path.join(rh, "db", "controller.sqlite")
+fails = []
+def fail(name): fails.append(name); print("FAIL", name)
+def read(p):
+    try:
+        return open(os.path.join(run, p)).read()
+    except OSError:
+        fail("missing:" + p); return ""
+def q(db, sql):          # a failing query returns a marker that matches no expected value
+    r = subprocess.run(["sqlite3", "-init", "/dev/null", "-readonly", "-cmd", ".timeout 5000", db, sql],
+                       capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else "<sqlite-error>\n"
+status = read("status.txt").split()
+if "ISOLATION_FAIL" in status: fail("isolation")
+if "PID_ISOLATION_FAIL" in status: fail("pid_isolation")
+if read("netns-links.txt").strip() != "lo": fail("netns_links")
+for want in ("probes_exit=0", "controller_exit=124", "recorder_exit=143", "done"):
+    if want not in status: fail("status:" + want)
+if read("connections.log").strip(): fail("stub_connections")
+log = read("controller.log")
+if "controller listening on 127.0.0.1:18081" not in log: fail("listen")
+if log.count("controller intake PAUSED (") != 1: fail("intake_line")
+for bad in ("open controller store", "invalid Proxmox configuration", "invalid private Controller execution configuration",
+            "observation pass failed", "controller observation loop stopped"):
+    if bad in log: fail("startup_error:" + bad)
+try:
+    p = {r["name"]: r for r in json.loads(read("probes.json") or "[]")}
+except ValueError:
+    fail("probes_json"); p = {}
+def body(n):
+    try: return json.loads(p[n]["body"])
+    except (KeyError, ValueError): return None
+if any(r["status"] == "TRANSPORT_FAILURE" for r in p.values()): fail("probe_transport")
+if p.get("health", {}).get("status") != 200 or (body("health") or {}).get("intake") != "paused": fail("health_paused")
+if p.get("ready", {}).get("status") != 200: fail("ready_200")
+if p.get("status", {}).get("status") != 200 or (body("status") or {}).get("intake_paused") is not True: fail("status_paused")
+count = q(A, "SELECT count(*) FROM tasks").strip()
+expected_tasks = int(count) if count.isdigit() else -1
+if p.get("tasks", {}).get("status") != 200 or len((body("tasks") or {}).get("tasks", [])) != expected_tasks: fail("task_count")
+if expected_tasks != 33: fail("task_count_vs_P5")
+if p.get("reader_create", {}).get("status") != 403: fail("reader_post_403")
+for n in ("create", "dispatch", "retry", "attempts", "messages", "turns", "session_create"):
+    if p.get(n, {}).get("status") != 503 or body(n) != {"error": "intake_paused"}: fail("refused:" + n)
+ledger = q(B, "SELECT group_concat(version) FROM (SELECT version FROM schema_migrations ORDER BY version)").strip()
+if ledger != "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,22,23,24,25": fail("ledger")
+if q(B, "SELECT count(*) FROM sqlite_master WHERE type='trigger'").strip() != "117": fail("trigger_count")
+M24 = ["srb_no_replace_insert", "srb_no_replace_update", "srb_fenced_no_delete", "srr_no_replace_insert",
+       "srr_no_replace_update", "se_no_replace_insert", "se_no_replace_update", "se_fenced_no_delete",
+       "sessions_no_replace_insert", "sessions_no_replace_update", "sbc_no_replace_insert", "sbc_no_replace_update",
+       "sbc_unknown_no_delete", "sos_no_replace_rowid", "srbh_no_replace_insert", "te_append_only_delete",
+       "te_append_order_update", "te_append_order_insert"]
+present = q(B, "SELECT name FROM sqlite_master WHERE type='trigger' AND name IN (%s)" % ",".join("'%s'" % n for n in M24)).split()
+if sorted(present) != sorted(M24): fail("migration24_triggers_by_name")
+if q(B, "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND sql LIKE '%schema24%'").strip() != "17": fail("schema24_message_count")
+if q(B, "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='execution_maintenance' ORDER BY name").split() != [
+        "execution_maintenance_binding", "execution_maintenance_identity",
+        "execution_maintenance_no_delete", "execution_maintenance_no_replace"]: fail("maintenance_triggers")
+def digest(name): return hashlib.sha256(q(B, "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='%s'" % name).encode()).hexdigest()
+if digest("execution_maintenance_identity") != "527fae04a08aa73299c59e60668b5172d3ad7904771edd667dbcf995ed431eb4": fail("identity_digest")
+if digest("execution_maintenance_binding") != "49ebca50f7ae2f966d12f375c4ccd8e8cab2a23582e24c45b7d50c36b1258b50": fail("binding_digest")
+if q(B, "SELECT state, cleanup_state, count(*) FROM execution_maintenance GROUP BY 1,2").strip() != "SETTLED|DONE|4": fail("maintenance_rows")
+if q(B, "PRAGMA integrity_check").strip() != "ok": fail("integrity")
+if q(B, "PRAGMA foreign_key_check").strip(): fail("foreign_keys")
+before, after = q(A, ".dump --data-only"), q(B, ".dump --data-only")
+open(os.path.join(ev, "before.data"), "w").write(before); open(os.path.join(ev, "after.data"), "w").write(after)
+from collections import Counter
+cb, ca = Counter(before.splitlines()), Counter(after.splitlines())
+added, removed = sorted((ca - cb).elements()), sorted((cb - ca).elements())
+open(os.path.join(ev, "data.diff"), "w").write("".join("+%s\n" % l for l in added) + "".join("-%s\n" % l for l in removed))
+if removed or added != ["INSERT INTO schema_migrations VALUES(24);", "INSERT INTO schema_migrations VALUES(25);"]: fail("data_diff")
+if "rehearsal-6a-probe" in after: fail("probe_recorded")
+def schema(db):
+    r = subprocess.run(["sqlite3", "-init", "/dev/null", "-readonly", "-json", db,
+                        "SELECT type, name, sql FROM sqlite_master"], capture_output=True, text=True)
+    if r.returncode != 0:
+        fail("schema_read:" + os.path.basename(db)); return {}
+    return {(x["type"], x["name"]): x["sql"] for x in json.loads(r.stdout or "[]")}
+sa, sb = schema(A), schema(B)
+json.dump({"added": sorted(map(list, sb.keys() - sa.keys())), "removed": sorted(map(list, sa.keys() - sb.keys())),
+           "changed": sorted(list(k) for k in sa.keys() & sb.keys() if sa[k] != sb[k])},
+          open(os.path.join(ev, "schema.diff.json"), "w"), indent=1)
+allowed = {"srb_no_replace_insert", "srb_no_replace_update", "srb_fenced_no_delete", "srr_no_replace_insert",
+           "srr_no_replace_update", "se_no_replace_insert", "se_no_replace_update", "se_fenced_no_delete",
+           "sessions_no_replace_insert", "sessions_no_replace_update", "sbc_no_replace_insert", "sbc_no_replace_update",
+           "sbc_unknown_no_delete", "sos_no_replace_rowid", "srbh_no_replace_insert", "te_append_only_delete",
+           "te_append_order_update", "te_append_order_insert", "execution_maintenance_binding"}
+added_s = {k for k in sb.keys() - sa.keys()}
+changed_s = {k for k in sa.keys() & sb.keys() if sa[k] != sb[k]}
+if sa.keys() - sb.keys() or added_s != {("trigger", n) for n in allowed} or changed_s != {("trigger", "execution_maintenance_identity")}:
+    fail("schema_diff")
+open(os.path.join(ev, "journal.txt"), "w").write(
+    subprocess.run(["journalctl", "-u", unit, "-o", "cat"], capture_output=True, text=True).stdout)
+print("REHEARSAL PASS" if not fails else "REHEARSAL FAIL")
+sys.exit(0 if not fails else 1)
+```
+
+### 6a.4 What remains after R7
+
+In `<rh>` (root 0700): `bin/codex-controller-v3` (0700, hash `H`); `db/`
+with `before.sqlite`, `controller.sqlite` (the copies, 0600: they hold the
+same private task data as the live database and stay root-only on the same
+guest; deleting them is an owner decision) and the rehearsal's
+`controller.lock`; `custody/` and `source/` (empty unless the run wrote
+there, which the evaluation would show); `run/` (scripts 0700; logs,
+`status.txt`, `connections.log`, `netns-links.txt`, `probes.json` 0600);
+`evidence/` (intents, `live-before.txt`, `live-after-copy.txt`,
+`live-after.txt`, data dumps and diff, schema diff, journal excerpt, all
+0600). `<rh>/etc` keeps only `execution.json`, `source-policy.json` and
+`hidden-paths.txt` (no credential, 0600). On the host, `<host-stage>` keeps
+the binary (root 0700). No transient unit remains (`--collect`, and R7's
+`reset-failed` for a failed run).
+
+### 6a.5 Relation to the window
+
+If 6a passed on the same `<new-commit>` (binary hash `H` equal to the one
+staged in L6) and the P5 row counts at window time equal those of
+`before.sqlite`, section 6 (L6b) is optional and only confirmatory; the
+owner decides whether to run it. If either differs, section 6 is mandatory.
+
 ## 7. Preflight (read-only, immediately before the window)
 
 ### 7.1 Checks
@@ -566,7 +1099,7 @@ window before L1.
 | P10 | Gateway listen rule | classify `MCP_GATEWAY_LISTEN`'s host with a parser without printing it | canonical IP, not unspecified |
 | P11 | Build artifacts | `sha256sum` of the transferred archive on the guest | equals the recorded digest |
 | P12 | Pending spec categories | the query below | exactly K1 2, K2 5, K3 7, K4 1, K5 2 (5.2) |
-| P13 | Startup and maintenance predicates | the 5.1 predicates as `count(*)` queries | 0, 0, 0; retention 0; no pending maintenance |
+| P13 | Startup and maintenance predicates | the 5.1 predicates as `count(*)` queries, including `SELECT count(*) FROM session_bootstrap_checkpoints WHERE status='INTENT'` | 0, 0, 0, 0; retention 0; no pending maintenance |
 | P14 | Cluster DNS (G9) | `pct exec <k3s-ctid> -- /usr/local/bin/k3s kubectl -n kube-system get deploy coredns local-path-provisioner metrics-server -o jsonpath='{range .items[*]}{.metadata.name} {.spec.template.spec.tolerations[*].key}{"\n"}{end}'`; `… get pods --no-headers` | each lists `codex-control`; all `kube-system` Pods Running. Repeat immediately before L8 and before S9 |
 
 P6, F6 worker naming (deferred note NB6). The orchestrator fix compares the
@@ -793,7 +1326,7 @@ owner confirms each step before it is submitted.
 | L4 | Stop the old Controller after a zero-work read-back | repeat P5, P7, P12, P13 and 4.4 (`pre-stop`); then `systemctl stop codex-controller-v3` | inactive; old PID gone; no Controller listener; `controller.lock` not held (`fuser` empty) | start it, verify P1 hash; undo L3-L1; stop |
 | L5 | Back up the database | 4.1; then `snap <record-dir>/pre-redeploy.sqlite pre-stop` | equal sha256, `ok`, no FK rows | restart old services (undo L4-L1); stop |
 | L6 | Stage the new build (no activation) | unpack into `<install-root>/<new-tree>/` (root:root, dirs 0755, binaries 0755, `manifest.json` 0644) | each file's sha256 equals the build record | leave the directory inert; undo L4-L1 |
-| L6b | Rehearsal (G10) | section 6 | section 6, step 6 | the window ends: R0 |
+| L6b | Rehearsal (G10); optional and confirmatory if 6a passed and 6a.5 holds | section 6 | section 6, step 6 | the window ends: R0 |
 | L7 | Point the Controller and gateway drop-ins at the new build and set `PAUSE` | copy both `zz-controller-revival.conf` files to `<record-dir>/before/`; write the drop-ins, which differ only in the tree component of `ExecStart` plus, in the Controller drop-in, the `PAUSE` line (and, with G8 option (a), `<controller-listen>` set to a loopback address); `systemctl daemon-reload` | `systemctl cat` shows the new path; `diff` against the saved copies shows only those changes; `systemctl show codex-controller-v3 -p Environment` contains `CODEX_CONTROLLER_INTAKE_PAUSED=1`; drop-in modes root:root 0644 | restore both files, `daemon-reload`, read back; undo L4-L1 |
 | L8 | Start the new Controller once (migrations run), paused | P14 again; `systemctl start codex-controller-v3`; record `<t8>` | active; `sha256sum /proc/<pid>/exe` = new hash; `journalctl -u codex-controller-v3 -b \| grep 'controller intake'` shows exactly one `controller intake PAUSED (...)` line; `controller listening`, no `open controller store`, `invalid Proxmox configuration` or `invalid private Controller execution configuration` error (the only startup evidence the build gives for the VMID range and custody settings, 7.3); 4.2 read-backs; `GET /v1/health` 200 with `"intake":"paused"`; ready 200; after 60 s `snap DB post-start`: only the migrations; 4.4 (`post-start`): unchanged | stop the Controller; then R1 (section 9) if its conditions hold, else stop and assess (R2) |
 | L9 | **OWNER (G6)**: authentication and intake read-back | from the guest, without echoing credentials, in this order: anonymous `GET /v1/tasks`; read-only principal `GET /v1/status`, `GET /v1/tasks` and `POST /v1/tasks` (empty body); only if L8 confirmed the new hash and `"intake":"paused"` (on a build without the switch this request would create a task): `live-verifier` `POST /v1/tasks` with a complete valid body and a fresh idempotency key | 401; `"intake_paused":true`; 200 with 33 tasks; 403; `503 {"error":"intake_paused"}`, and afterwards `GET /v1/tasks` and `SELECT count(*) FROM tasks` = 33 and the idempotency key in no table; `snap` unchanged | stop the Controller; R1 |
