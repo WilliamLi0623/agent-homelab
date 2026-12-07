@@ -387,7 +387,7 @@ func TestUIBFFBoundsConcurrentProxiedRequests(t *testing.T) {
 }
 
 func TestUIBFFUsesDedicatedUpstreamTransportWithTimeouts(t *testing.T) {
-	client := newUpstreamClient(defaultUILimits(), uiUpstreamResponseHeaderTimeout)
+	client := newUpstreamClient(defaultUILimits())
 	if client == http.DefaultClient {
 		t.Fatal("the BFF must not use http.DefaultClient")
 	}
@@ -417,9 +417,10 @@ func TestUIBFFTimesOutASilentController(t *testing.T) {
 		handler := newUIHandler(hardeningConfig(t, upstream.URL, func(l *uiLimits) {
 			l.upstreamResponseHeaderTimeout = 200 * time.Millisecond
 			l.upstreamRequestTimeout = 400 * time.Millisecond
-			// The stream has no response-header deadline (the Controller sends
-			// its headers with the first event); its lifetime bounds it.
-			l.maxStreamLifetime = 400 * time.Millisecond
+			// The Controller flushes the stream's headers on its first 250 ms
+			// tick, so the stream gets a response-header deadline too; the long
+			// lifetime proves that deadline, not the lifetime, ends the wait.
+			l.maxStreamLifetime = time.Minute
 		}))
 		request := httptest.NewRequest(http.MethodGet, path, nil)
 		request.Header.Set("Authorization", "Bearer "+hardeningToken)

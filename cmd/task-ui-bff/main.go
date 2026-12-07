@@ -56,7 +56,7 @@ const (
 const (
 	uiUpstreamDialTimeout           = 5 * time.Second
 	uiUpstreamTLSHandshakeTimeout   = 5 * time.Second
-	uiUpstreamResponseHeaderTimeout = 20 * time.Second // non-stream requests only
+	uiUpstreamResponseHeaderTimeout = 20 * time.Second // also the event stream: the Controller flushes its headers within one 250 ms tick
 	uiUpstreamRequestTimeout        = 25 * time.Second // a whole non-stream exchange
 	uiMaxUpstreamErrorBody          = 4 << 10
 )
@@ -204,13 +204,13 @@ func validatePrivateAddress(address string) error {
 
 // newUpstreamClient builds the Controller client: its own transport with dial,
 // TLS and response-header timeouts, and no redirects.
-func newUpstreamClient(limits uiLimits, responseHeaderTimeout time.Duration) *http.Client {
+func newUpstreamClient(limits uiLimits) *http.Client {
 	dialer := &net.Dialer{Timeout: limits.upstreamDialTimeout, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           dialer.DialContext,
 		TLSHandshakeTimeout:   limits.upstreamTLSHandshakeTimeout,
-		ResponseHeaderTimeout: responseHeaderTimeout,
+		ResponseHeaderTimeout: limits.upstreamResponseHeaderTimeout,
 		ExpectContinueTimeout: time.Second,
 		MaxIdleConns:          16,
 		MaxIdleConnsPerHost:   16,
@@ -224,7 +224,6 @@ type uiHandler struct {
 	config        uiConfig
 	limits        uiLimits
 	apiClient     *http.Client
-	streamClient  *http.Client
 	eventStreams  chan struct{}
 	proxiedCalls  chan struct{}
 	staticHandler http.Handler
@@ -243,13 +242,8 @@ func newUIHandler(config uiConfig) http.Handler {
 	}
 	if config.upstreamClient != nil {
 		handler.apiClient = safehttp.NoRedirect(config.upstreamClient)
-		handler.streamClient = handler.apiClient
 	} else {
-		handler.apiClient = newUpstreamClient(limits, limits.upstreamResponseHeaderTimeout)
-		// The Controller sends the stream's headers with its first event, so an
-		// idle stream has no response-header deadline; it is bounded by
-		// maxStreamLifetime instead.
-		handler.streamClient = newUpstreamClient(limits, 0)
+		handler.apiClient = newUpstreamClient(limits)
 	}
 	return handler
 }
@@ -465,7 +459,7 @@ func (h *uiHandler) sendUpstream(ctx context.Context, writer http.ResponseWriter
 	case response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden:
 		// The operator passed the BFF check; this is the BFF's own Controller
 		// credential (TASK_UI_CONTROLLER_TOKEN) or its scopes.
-		log.Printf("task UI BFF: the Controller refused the BFF service credential with status %d for %s %s", response.StatusCode, request.Method, upstreamPath)
+		log.Printf("task UI BFF: the Controller refused the BFF service credential with status %d for %s %q", response.StatusCode, request.Method, upstreamPath)
 		writeUIError(writer, http.StatusBadGateway, controllerAuthFailedReason)
 	case response.StatusCode == http.StatusServiceUnavailable && isIntakePaused(response.Body):
 		writeUIError(writer, http.StatusServiceUnavailable, intakePausedReason)
@@ -517,7 +511,7 @@ func (h *uiHandler) proxyEventStream(writer http.ResponseWriter, request *http.R
 	extend()
 	ctx, cancel := context.WithTimeout(request.Context(), h.limits.maxStreamLifetime)
 	defer cancel()
-	response := h.sendUpstream(ctx, writer, request, h.streamClient, upstreamPath, nil)
+	response := h.sendUpstream(ctx, writer, request, h.apiClient, upstreamPath, nil)
 	if response == nil {
 		return
 	}

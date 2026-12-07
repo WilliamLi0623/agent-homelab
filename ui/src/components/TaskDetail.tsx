@@ -46,17 +46,41 @@ export function continuationIntentFor(current: ContinuationIntent | undefined, t
   return { taskID, attemptID, body, key: makeIdempotencyKey() };
 }
 
+// The panel is remounted per selected task, so a pending continuation (its
+// draft and, after an uncertain send, its idempotency key) is kept per task id
+// outside the component, in memory only. It is restored when the task is
+// selected again and cleared on a confirmed delivery; a changed draft gets a
+// new key from continuationIntentFor.
+interface PendingContinuation {
+  draft: string;
+  intent?: ContinuationIntent;
+}
+const pendingContinuations = new Map<string, PendingContinuation>();
+
+function savePendingContinuation(taskID: string, update: Partial<PendingContinuation>) {
+  const next = { draft: "", ...pendingContinuations.get(taskID), ...update };
+  if (!next.draft && !next.intent) pendingContinuations.delete(taskID);
+  else pendingContinuations.set(taskID, next);
+}
+
 export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
   const [task, setTask] = useState<Task>();
   const [attempts, setAttempts] = useState<TaskAttempt[]>([]);
   const [messages, setMessages] = useState<TaskMessage[]>([]);
   const [events, setEvents] = useState<TaskEvent[]>([]);
-  const [body, setBody] = useState("");
+  const [body, setBodyState] = useState(() => pendingContinuations.get(taskID)?.draft ?? "");
   const [loading, setLoading] = useState(true);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<ControllerError>();
   const [notice, setNotice] = useState<string>();
-  const continuationIntent = useRef<ContinuationIntent | undefined>(undefined);
+  const continuationIntent = useRef<ContinuationIntent | undefined>(pendingContinuations.get(taskID)?.intent);
+  function setBody(update: string | ((current: string) => string)) {
+    setBodyState((current) => {
+      const next = typeof update === "function" ? update(current) : update;
+      savePendingContinuation(taskID, { draft: next });
+      return next;
+    });
+  }
   // Every asynchronous result is tagged with the task it was requested for and
   // a generation. A result for another task, or older than what is already
   // shown, is dropped, so a slow reply can never replace the shown task.
@@ -214,10 +238,12 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
     const message = body.trim();
     const intent = continuationIntentFor(continuationIntent.current, target.id, latestAttempt.id, message);
     continuationIntent.current = intent;
+    savePendingContinuation(target.id, { intent });
     try {
       const result = await continueTask(intent.taskID, intent.attemptID, intent.body, intent.key);
       if (result.state === "DELIVERED") {
         if (continuationIntent.current === intent) continuationIntent.current = undefined;
+        if (pendingContinuations.get(target.id)?.intent === intent) savePendingContinuation(target.id, { intent: undefined });
         setBody((current) => current.trim() === message ? "" : current);
       }
       if (target.id !== currentTaskID.current) return;

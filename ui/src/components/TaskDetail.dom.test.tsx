@@ -132,3 +132,40 @@ describe("mutation notice (F13)", () => {
     expect(screen.getByRole("status").textContent).toContain("Attempt attempt-b1: cancellation is pending");
   });
 });
+
+describe("continuation identity across re-selection (review P3)", () => {
+  it("keeps the draft and its idempotency key when the operator selects another task and comes back", async () => {
+    const queue = installBrowserFakes();
+    const taskC = { ...taskB, id: "task-c", objective: "Objective of task C" };
+    const attemptC = { ...attemptB, id: "attempt-c1" };
+    const taskD = { ...taskA, id: "task-d", objective: "Objective of task D" };
+    render(<App />);
+    await flush();
+    queue.reply("GET", "/ui/api/tasks", { tasks: [taskC, taskD] });
+    await flush();
+    replyDetail(queue, taskC, [attemptC]);
+    await flush();
+    fireEvent.change(screen.getByLabelText("Continue this attempt"), { target: { value: "please also run the tests" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send continuation" }));
+    await flush();
+    queue.take("POST", "/ui/api/tasks/task-c/turns").reject(new TypeError("Failed to fetch"));
+    await flush();
+
+    fireEvent.click(screen.getByRole("button", { name: /Objective of task D/ }));
+    await flush();
+    replyDetail(queue, taskD, []);
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: /Objective of task C/ }));
+    await flush();
+    replyDetail(queue, taskC, [attemptC]);
+    await flush();
+
+    expect((screen.getByLabelText("Continue this attempt") as HTMLTextAreaElement).value).toBe("please also run the tests");
+    fireEvent.click(screen.getByRole("button", { name: "Send continuation" }));
+    await flush();
+    const turns = queue.requests.filter((request) => request.method === "POST" && request.url === "/ui/api/tasks/task-c/turns");
+    expect(turns).toHaveLength(2);
+    expect(JSON.parse(turns[1].body!).idempotency_key).toBe(JSON.parse(turns[0].body!).idempotency_key);
+    expect(JSON.parse(turns[1].body!)).toMatchObject({ attempt_id: "attempt-c1", body: "please also run the tests" });
+  });
+});
