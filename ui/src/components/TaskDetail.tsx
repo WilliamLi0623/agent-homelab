@@ -57,10 +57,35 @@ interface PendingContinuation {
 }
 const pendingContinuations = new Map<string, PendingContinuation>();
 
-function savePendingContinuation(taskID: string, update: Partial<PendingContinuation>) {
+// A small bound for the page lifetime. The oldest draft-only entries are
+// evicted first; an entry holding an unconfirmed key is never evicted, even if
+// that leaves the store above the bound.
+export const MAX_PENDING_CONTINUATIONS = 20;
+export function pendingContinuationFor(taskID: string): PendingContinuation | undefined { return pendingContinuations.get(taskID); }
+export function pendingContinuationCount(): number { return pendingContinuations.size; }
+export function resetPendingContinuations() { pendingContinuations.clear(); }
+
+export function savePendingContinuation(taskID: string, update: Partial<PendingContinuation>) {
   const next = { draft: "", ...pendingContinuations.get(taskID), ...update };
-  if (!next.draft && !next.intent) pendingContinuations.delete(taskID);
-  else pendingContinuations.set(taskID, next);
+  pendingContinuations.delete(taskID);
+  if (!next.draft && !next.intent) return;
+  pendingContinuations.set(taskID, next);
+  for (const [id, entry] of pendingContinuations) {
+    if (pendingContinuations.size <= MAX_PENDING_CONTINUATIONS) break;
+    if (!entry.intent) pendingContinuations.delete(id);
+  }
+}
+
+// A confirmed delivery ends the pending continuation of the task the request
+// was made for, whichever task is shown now: its key is dropped, and its draft
+// too while it still holds the delivered text.
+function settleDeliveredContinuation(taskID: string, intent: ContinuationIntent) {
+  const entry = pendingContinuations.get(taskID);
+  if (!entry) return;
+  savePendingContinuation(taskID, {
+    intent: entry.intent === intent ? undefined : entry.intent,
+    draft: entry.draft.trim() === intent.body ? "" : entry.draft,
+  });
 }
 
 export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
@@ -86,6 +111,13 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
   // shown, is dropped, so a slow reply can never replace the shown task.
   const currentTaskID = useRef(taskID);
   currentTaskID.current = taskID;
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const nextGeneration = useRef(0);
   const shownGeneration = useRef(0);
 
@@ -161,6 +193,9 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
   // A mutation's own result is shown first. A failed refresh afterwards adds
   // an error but never replaces the confirmed result.
   async function refreshAfterMutation(requestedID: string) {
+    // A panel that was unmounted meanwhile does not refresh; the remounted
+    // panel loads its own data.
+    if (!mounted.current) return;
     try {
       await refresh(requestedID);
     } catch {
@@ -243,7 +278,7 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
       const result = await continueTask(intent.taskID, intent.attemptID, intent.body, intent.key);
       if (result.state === "DELIVERED") {
         if (continuationIntent.current === intent) continuationIntent.current = undefined;
-        if (pendingContinuations.get(target.id)?.intent === intent) savePendingContinuation(target.id, { intent: undefined });
+        settleDeliveredContinuation(target.id, intent);
         setBody((current) => current.trim() === message ? "" : current);
       }
       if (target.id !== currentTaskID.current) return;

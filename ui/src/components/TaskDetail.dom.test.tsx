@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import TaskDetail from "./TaskDetail";
+import TaskDetail, { MAX_PENDING_CONTINUATIONS, pendingContinuationCount, pendingContinuationFor, resetPendingContinuations, savePendingContinuation } from "./TaskDetail";
 import App from "../App";
 import { FakeEventSource, installBrowserFakes, type FetchQueue } from "../test/harness";
 
@@ -167,5 +167,57 @@ describe("continuation identity across re-selection (review P3)", () => {
     expect(turns).toHaveLength(2);
     expect(JSON.parse(turns[1].body!).idempotency_key).toBe(JSON.parse(turns[0].body!).idempotency_key);
     expect(JSON.parse(turns[1].body!)).toMatchObject({ attempt_id: "attempt-c1", body: "please also run the tests" });
+  });
+});
+
+describe("continuation delivered while another task is shown (review round 2)", () => {
+  it("clears the delivered draft and key for the task the request was made for", async () => {
+    const queue = installBrowserFakes();
+    const taskE = { ...taskB, id: "task-e", objective: "Objective of task E" };
+    const attemptE = { ...attemptB, id: "attempt-e1" };
+    const taskF = { ...taskA, id: "task-f", objective: "Objective of task F" };
+    render(<App />);
+    await flush();
+    queue.reply("GET", "/ui/api/tasks", { tasks: [taskE, taskF] });
+    await flush();
+    replyDetail(queue, taskE, [attemptE]);
+    await flush();
+    fireEvent.change(screen.getByLabelText("Continue this attempt"), { target: { value: "deliver me once" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send continuation" }));
+    await flush();
+
+    fireEvent.click(screen.getByRole("button", { name: /Objective of task F/ }));
+    await flush();
+    replyDetail(queue, taskF, []);
+    await flush();
+    queue.reply("POST", "/ui/api/tasks/task-e/turns", { id: "turn-1", task_id: "task-e", attempt_id: "attempt-e1", idempotency_key: "k", state: "DELIVERED" }, 202);
+    await flush();
+
+    fireEvent.click(screen.getByRole("button", { name: /Objective of task E/ }));
+    await flush();
+    replyDetail(queue, taskE, [attemptE]);
+    await flush();
+    expect((screen.getByLabelText("Continue this attempt") as HTMLTextAreaElement).value).toBe("");
+    expect(pendingContinuationFor("task-e")).toBeUndefined();
+  });
+});
+
+describe("pending continuation store bound", () => {
+  afterEach(() => resetPendingContinuations());
+  it("evicts the oldest draft-only entries but never one holding an unconfirmed key", () => {
+    const intent = (taskID: string) => ({ taskID, attemptID: "a", body: "b", key: `k-${taskID}` });
+    savePendingContinuation("keyed-0", { draft: "b", intent: intent("keyed-0") });
+    for (let i = 0; i < MAX_PENDING_CONTINUATIONS + 5; i++) savePendingContinuation(`draft-${i}`, { draft: `d${i}` });
+    expect(pendingContinuationCount()).toBe(MAX_PENDING_CONTINUATIONS);
+    expect(pendingContinuationFor("keyed-0")?.intent?.key).toBe("k-keyed-0");
+    expect(pendingContinuationFor("draft-0")).toBeUndefined();
+    expect(pendingContinuationFor(`draft-${MAX_PENDING_CONTINUATIONS + 4}`)?.draft).toBe(`d${MAX_PENDING_CONTINUATIONS + 4}`);
+
+    resetPendingContinuations();
+    for (let i = 0; i < MAX_PENDING_CONTINUATIONS + 3; i++) savePendingContinuation(`keyed-${i}`, { draft: "b", intent: intent(`keyed-${i}`) });
+    savePendingContinuation("draft-only", { draft: "x" });
+    expect(pendingContinuationCount()).toBe(MAX_PENDING_CONTINUATIONS + 3);
+    expect(pendingContinuationFor("keyed-0")?.intent).toBeDefined();
+    expect(pendingContinuationFor("draft-only")).toBeUndefined();
   });
 });
