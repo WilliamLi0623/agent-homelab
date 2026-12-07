@@ -1,24 +1,108 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/safehttp"
 )
 
 const defaultUIListenAddress = "127.0.0.1:8081"
-const maxUIRequestBody = 1 << 20
+
+// Server limits. Every response except the event stream must finish within
+// uiWriteTimeout; the event stream instead gets a deadline per write.
+const (
+	uiReadHeaderTimeout = 5 * time.Second
+	uiReadTimeout       = 15 * time.Second // the whole request, body included
+	uiIdleTimeout       = 60 * time.Second
+	uiWriteTimeout      = 30 * time.Second
+	uiMaxHeaderBytes    = 16 << 10
+	uiMaxRequestBody    = 1 << 20 // larger bodies are refused with 413
+)
+
+// Concurrency limits for authenticated API traffic. Requests over a limit are
+// refused with 503 and Retry-After, never queued.
+const (
+	uiMaxEventStreams    = 16
+	uiMaxProxiedRequests = 64
+	uiRetryAfterSeconds  = "2"
+)
+
+// Event stream limits. A reader that accepts nothing for uiStreamWriteTimeout
+// is dropped, and every stream ends after uiMaxStreamLifetime; the browser
+// reconnects with its last event id (?after=).
+const (
+	uiStreamWriteTimeout = 30 * time.Second
+	uiMaxStreamLifetime  = 15 * time.Minute
+)
+
+// Upstream (Controller) limits on the BFF's dedicated transport.
+const (
+	uiUpstreamDialTimeout           = 5 * time.Second
+	uiUpstreamTLSHandshakeTimeout   = 5 * time.Second
+	uiUpstreamResponseHeaderTimeout = 20 * time.Second // non-stream requests only
+	uiUpstreamRequestTimeout        = 25 * time.Second // a whole non-stream exchange
+	uiMaxUpstreamErrorBody          = 4 << 10
+)
+
+// minOperatorTokenLength is the start-up floor for TASK_UI_AUTH_TOKEN.
+const minOperatorTokenLength = 32
+
+// Fixed machine reasons the BFF sends instead of upstream error text.
+const (
+	intakePausedReason         = "intake_paused"
+	controllerAuthFailedReason = "controller_auth_failed"
+	requestTooLargeReason      = "request_too_large"
+)
+
+// uiContentSecurityPolicy fits the Vite build: module scripts, stylesheets and
+// assets come from the same origin, API calls and the event stream are
+// same-origin, and nothing inline is needed.
+const uiContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
+type uiLimits struct {
+	writeTimeout                  time.Duration
+	maxRequestBody                int64
+	maxEventStreams               int
+	maxProxiedRequests            int
+	streamWriteTimeout            time.Duration
+	maxStreamLifetime             time.Duration
+	upstreamDialTimeout           time.Duration
+	upstreamTLSHandshakeTimeout   time.Duration
+	upstreamResponseHeaderTimeout time.Duration
+	upstreamRequestTimeout        time.Duration
+}
+
+func defaultUILimits() uiLimits {
+	return uiLimits{
+		writeTimeout:                  uiWriteTimeout,
+		maxRequestBody:                uiMaxRequestBody,
+		maxEventStreams:               uiMaxEventStreams,
+		maxProxiedRequests:            uiMaxProxiedRequests,
+		streamWriteTimeout:            uiStreamWriteTimeout,
+		maxStreamLifetime:             uiMaxStreamLifetime,
+		upstreamDialTimeout:           uiUpstreamDialTimeout,
+		upstreamTLSHandshakeTimeout:   uiUpstreamTLSHandshakeTimeout,
+		upstreamResponseHeaderTimeout: uiUpstreamResponseHeaderTimeout,
+		upstreamRequestTimeout:        uiUpstreamRequestTimeout,
+	}
+}
 
 type uiConfig struct {
 	ListenAddress          string
@@ -26,6 +110,10 @@ type uiConfig struct {
 	OperatorToken          string
 	ControllerServiceToken string
 	StaticDirectory        string
+	// limits defaults to defaultUILimits() when left zero.
+	limits uiLimits
+	// upstreamClient replaces the dedicated Controller client in tests only.
+	upstreamClient *http.Client
 }
 
 func main() {
@@ -39,10 +127,22 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	server := &http.Server{Addr: config.ListenAddress, Handler: newUIHandler(config), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 0, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+	server := newUIServer(config)
 	log.Printf("task UI BFF listening on %s", config.ListenAddress)
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
+	}
+}
+
+func newUIServer(config uiConfig) *http.Server {
+	return &http.Server{
+		Addr:              config.ListenAddress,
+		Handler:           newUIHandler(config),
+		ReadHeaderTimeout: uiReadHeaderTimeout,
+		ReadTimeout:       uiReadTimeout,
+		WriteTimeout:      uiWriteTimeout,
+		IdleTimeout:       uiIdleTimeout,
+		MaxHeaderBytes:    uiMaxHeaderBytes,
 	}
 }
 
@@ -73,6 +173,9 @@ func loadUIConfig(getenv func(string) string, flagListen, flagController, flagOp
 	if operator == "" {
 		return uiConfig{}, fmt.Errorf("TASK_UI_AUTH_TOKEN is required")
 	}
+	if utf8.RuneCountInString(operator) < minOperatorTokenLength {
+		return uiConfig{}, fmt.Errorf("TASK_UI_AUTH_TOKEN is too short: it must be at least %d characters; generate a random value of at least 32 bytes", minOperatorTokenLength)
+	}
 	service := strings.TrimSpace(flagServiceToken)
 	if service == "" {
 		service = strings.TrimSpace(getenv("TASK_UI_CONTROLLER_TOKEN"))
@@ -84,7 +187,7 @@ func loadUIConfig(getenv func(string) string, flagListen, flagController, flagOp
 	if staticDirectory == "" {
 		staticDirectory = strings.TrimSpace(getenv("TASK_UI_STATIC_DIR"))
 	}
-	return uiConfig{ListenAddress: listen, ControllerURL: controllerURL, OperatorToken: operator, ControllerServiceToken: service, StaticDirectory: staticDirectory}, nil
+	return uiConfig{ListenAddress: listen, ControllerURL: controllerURL, OperatorToken: operator, ControllerServiceToken: service, StaticDirectory: staticDirectory, limits: defaultUILimits()}, nil
 }
 
 func validatePrivateAddress(address string) error {
@@ -99,28 +202,162 @@ func validatePrivateAddress(address string) error {
 	return nil
 }
 
+// newUpstreamClient builds the Controller client: its own transport with dial,
+// TLS and response-header timeouts, and no redirects.
+func newUpstreamClient(limits uiLimits, responseHeaderTimeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: limits.upstreamDialTimeout, KeepAlive: 30 * time.Second}
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		TLSHandshakeTimeout:   limits.upstreamTLSHandshakeTimeout,
+		ResponseHeaderTimeout: responseHeaderTimeout,
+		ExpectContinueTimeout: time.Second,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       90 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+	return safehttp.NoRedirect(&http.Client{Transport: transport})
+}
+
+type uiHandler struct {
+	config        uiConfig
+	limits        uiLimits
+	apiClient     *http.Client
+	streamClient  *http.Client
+	eventStreams  chan struct{}
+	proxiedCalls  chan struct{}
+	staticHandler http.Handler
+}
+
 func newUIHandler(config uiConfig) http.Handler {
-	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if !strings.HasPrefix(request.URL.Path, "/ui/api") {
-			if config.StaticDirectory != "" && (request.Method == http.MethodGet || request.Method == http.MethodHead) {
-				http.FileServer(http.Dir(config.StaticDirectory)).ServeHTTP(writer, request)
-				return
-			}
-			writeUIError(writer, http.StatusNotFound, "UI route not found")
+	limits := config.limits
+	if limits == (uiLimits{}) {
+		limits = defaultUILimits()
+	}
+	handler := &uiHandler{
+		config:       config,
+		limits:       limits,
+		eventStreams: make(chan struct{}, limits.maxEventStreams),
+		proxiedCalls: make(chan struct{}, limits.maxProxiedRequests),
+	}
+	if config.upstreamClient != nil {
+		handler.apiClient = safehttp.NoRedirect(config.upstreamClient)
+		handler.streamClient = handler.apiClient
+	} else {
+		handler.apiClient = newUpstreamClient(limits, limits.upstreamResponseHeaderTimeout)
+		// The Controller sends the stream's headers with its first event, so an
+		// idle stream has no response-header deadline; it is bounded by
+		// maxStreamLifetime instead.
+		handler.streamClient = newUpstreamClient(limits, 0)
+	}
+	return handler
+}
+
+func (h *uiHandler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+	setSecurityHeaders(writer.Header())
+	if !strings.HasPrefix(request.URL.Path, "/ui/api") {
+		if h.config.StaticDirectory != "" && (request.Method == http.MethodGet || request.Method == http.MethodHead) {
+			serveStatic(writer, request, h.config.StaticDirectory)
 			return
 		}
-		if !authorizedUIRequest(request, config.OperatorToken) {
-			writer.Header().Set("WWW-Authenticate", "Bearer")
-			writeUIError(writer, http.StatusUnauthorized, "UI authorization required")
+		writeUIError(writer, http.StatusNotFound, "UI route not found")
+		return
+	}
+	writer.Header().Set("Cache-Control", "no-store")
+	if !authorizedUIRequest(request, h.config.OperatorToken) {
+		writer.Header().Set("WWW-Authenticate", "Bearer")
+		writeUIError(writer, http.StatusUnauthorized, "UI authorization required")
+		return
+	}
+	upstreamPath, ok := allowlistedControllerPath(request.Method, request.URL.Path)
+	if !ok {
+		writeUIError(writer, http.StatusNotFound, "UI route not found")
+		return
+	}
+	if request.Method == http.MethodGet && strings.HasSuffix(upstreamPath, "/events/stream") {
+		if !tryAcquire(h.eventStreams) {
+			writeBusy(writer)
 			return
 		}
-		upstreamPath, ok := allowlistedControllerPath(request.Method, request.URL.Path)
-		if !ok {
-			writeUIError(writer, http.StatusNotFound, "UI route not found")
-			return
+		defer release(h.eventStreams)
+		h.proxyEventStream(writer, request, upstreamPath)
+		return
+	}
+	if !tryAcquire(h.proxiedCalls) {
+		writeBusy(writer)
+		return
+	}
+	defer release(h.proxiedCalls)
+	h.proxyController(writer, request, upstreamPath)
+}
+
+func setSecurityHeaders(header http.Header) {
+	header.Set("Content-Security-Policy", uiContentSecurityPolicy)
+	header.Set("X-Content-Type-Options", "nosniff")
+	header.Set("X-Frame-Options", "DENY")
+	header.Set("Referrer-Policy", "no-referrer")
+}
+
+func tryAcquire(slots chan struct{}) bool {
+	select {
+	case slots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func release(slots chan struct{}) { <-slots }
+
+func writeBusy(writer http.ResponseWriter) {
+	writer.Header().Set("Retry-After", uiRetryAfterSeconds)
+	writeUIError(writer, http.StatusServiceUnavailable, "UI backend is busy")
+}
+
+// serveStatic serves the built UI. It never lists a directory, never serves a
+// name that starts with a dot, and never follows a symlink out of the root.
+func serveStatic(writer http.ResponseWriter, request *http.Request, directory string) {
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		http.NotFound(writer, request)
+		return
+	}
+	defer root.Close()
+	http.FileServerFS(staticFS{root.FS()}).ServeHTTP(writer, request)
+}
+
+type staticFS struct{ fs.FS }
+
+func (s staticFS) Open(name string) (fs.File, error) {
+	for _, element := range strings.Split(name, "/") {
+		if strings.HasPrefix(element, ".") && name != "." {
+			return nil, fs.ErrNotExist
 		}
-		proxyController(writer, request, config, upstreamPath)
-	})
+	}
+	file, err := s.FS.Open(name)
+	if err != nil {
+		// Escaping symlinks, permission errors and missing files all read as
+		// "not found"; no reason is disclosed.
+		return nil, fs.ErrNotExist
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	if info.IsDir() {
+		// A directory is served only through its index.html; never as a listing.
+		index, err := fs.Stat(s.FS, path.Join(name, "index.html"))
+		if err != nil || !index.Mode().IsRegular() {
+			_ = file.Close()
+			return nil, fs.ErrNotExist
+		}
+	} else if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, fs.ErrNotExist
+	}
+	return file, nil
 }
 
 func authorizedUIRequest(request *http.Request, expected string) bool {
@@ -166,18 +403,43 @@ func allowlistedControllerPath(method, path string) (string, bool) {
 	return "", false
 }
 
-func proxyController(writer http.ResponseWriter, request *http.Request, config uiConfig, upstreamPath string) {
-	body := io.Reader(http.NoBody)
-	if request.Body != nil {
-		body = http.MaxBytesReader(writer, request.Body, maxUIRequestBody)
+// readRequestBody buffers the client body up to the limit before anything is
+// sent upstream, so an oversized body is a 413 and never a Controller error.
+func (h *uiHandler) readRequestBody(writer http.ResponseWriter, request *http.Request) ([]byte, bool) {
+	if request.Body == nil || request.Body == http.NoBody {
+		return nil, true
 	}
-	upstreamURL := *config.ControllerURL
-	upstreamURL.Path = strings.TrimRight(config.ControllerURL.Path, "/") + upstreamPath
+	if request.ContentLength > h.limits.maxRequestBody {
+		writeUIError(writer, http.StatusRequestEntityTooLarge, requestTooLargeReason)
+		return nil, false
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(writer, request.Body, h.limits.maxRequestBody))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeUIError(writer, http.StatusRequestEntityTooLarge, requestTooLargeReason)
+		return nil, false
+	}
+	if err != nil {
+		writeUIError(writer, http.StatusBadRequest, "request body could not be read")
+		return nil, false
+	}
+	return body, true
+}
+
+// sendUpstream forwards the request and returns a 2xx response, or writes the
+// mapped error and returns nil.
+func (h *uiHandler) sendUpstream(ctx context.Context, writer http.ResponseWriter, request *http.Request, client *http.Client, upstreamPath string, body []byte) *http.Response {
+	var reader io.Reader = http.NoBody
+	if len(body) > 0 {
+		reader = bytes.NewReader(body)
+	}
+	upstreamURL := *h.config.ControllerURL
+	upstreamURL.Path = strings.TrimRight(h.config.ControllerURL.Path, "/") + upstreamPath
 	upstreamURL.RawQuery = request.URL.RawQuery
-	upstreamRequest, err := http.NewRequestWithContext(request.Context(), request.Method, upstreamURL.String(), body)
+	upstreamRequest, err := http.NewRequestWithContext(ctx, request.Method, upstreamURL.String(), reader)
 	if err != nil {
 		writeUIError(writer, http.StatusBadGateway, "Controller request could not be created")
-		return
+		return nil
 	}
 	if contentType := request.Header.Get("Content-Type"); contentType != "" {
 		upstreamRequest.Header.Set("Content-Type", contentType)
@@ -185,30 +447,111 @@ func proxyController(writer http.ResponseWriter, request *http.Request, config u
 	if lastEventID := request.Header.Get("Last-Event-ID"); lastEventID != "" {
 		upstreamRequest.Header.Set("Last-Event-ID", lastEventID)
 	}
-	if config.ControllerServiceToken != "" {
-		upstreamRequest.Header.Set("Authorization", "Bearer "+config.ControllerServiceToken)
+	if h.config.ControllerServiceToken != "" {
+		upstreamRequest.Header.Set("Authorization", "Bearer "+h.config.ControllerServiceToken)
 	}
-	response, err := safehttp.NoRedirect(http.DefaultClient).Do(upstreamRequest)
+	response, err := client.Do(upstreamRequest)
 	if err != nil {
 		writeUIError(writer, http.StatusBadGateway, "Controller is unavailable")
+		return nil
+	}
+	if response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusMultipleChoices {
+		return response
+	}
+	defer response.Body.Close()
+	switch {
+	case response.StatusCode >= http.StatusMultipleChoices && response.StatusCode < http.StatusBadRequest:
+		writeUIError(writer, http.StatusBadGateway, "Controller redirected the request")
+	case response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden:
+		// The operator passed the BFF check; this is the BFF's own Controller
+		// credential (TASK_UI_CONTROLLER_TOKEN) or its scopes.
+		log.Printf("task UI BFF: the Controller refused the BFF service credential with status %d for %s %s", response.StatusCode, request.Method, upstreamPath)
+		writeUIError(writer, http.StatusBadGateway, controllerAuthFailedReason)
+	case response.StatusCode == http.StatusServiceUnavailable && isIntakePaused(response.Body):
+		writeUIError(writer, http.StatusServiceUnavailable, intakePausedReason)
+	default:
+		writeUIError(writer, response.StatusCode, "Controller operation failed")
+	}
+	return nil
+}
+
+// isIntakePaused accepts exactly the Controller's fixed intake-pause body.
+func isIntakePaused(body io.Reader) bool {
+	decoder := json.NewDecoder(io.LimitReader(body, uiMaxUpstreamErrorBody))
+	decoder.DisallowUnknownFields()
+	var payload struct {
+		Error string `json:"error"`
+	}
+	if err := decoder.Decode(&payload); err != nil {
+		return false
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return false
+	}
+	return payload.Error == intakePausedReason
+}
+
+func (h *uiHandler) proxyController(writer http.ResponseWriter, request *http.Request, upstreamPath string) {
+	_ = http.NewResponseController(writer).SetWriteDeadline(time.Now().Add(h.limits.writeTimeout))
+	body, ok := h.readRequestBody(writer, request)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(request.Context(), h.limits.upstreamRequestTimeout)
+	defer cancel()
+	response := h.sendUpstream(ctx, writer, request, h.apiClient, upstreamPath, body)
+	if response == nil {
 		return
 	}
 	defer response.Body.Close()
-	if response.StatusCode >= http.StatusMultipleChoices && response.StatusCode < http.StatusBadRequest {
-		writeUIError(writer, http.StatusBadGateway, "Controller redirected the request")
-		return
-	}
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		writeUIError(writer, response.StatusCode, "Controller operation failed")
-		return
-	}
-	for _, header := range []string{"Content-Type", "Cache-Control", "Connection", "Last-Event-ID"} {
-		if value := response.Header.Get(header); value != "" {
-			writer.Header().Set(header, value)
-		}
-	}
+	copyResponseHeaders(writer.Header(), response.Header)
 	writer.WriteHeader(response.StatusCode)
 	_, _ = io.Copy(writer, response.Body)
+}
+
+// proxyEventStream relays the Controller's event stream, flushing the headers
+// at once and every chunk as it arrives.
+func (h *uiHandler) proxyEventStream(writer http.ResponseWriter, request *http.Request, upstreamPath string) {
+	controller := http.NewResponseController(writer)
+	extend := func() { _ = controller.SetWriteDeadline(time.Now().Add(h.limits.streamWriteTimeout)) }
+	extend()
+	ctx, cancel := context.WithTimeout(request.Context(), h.limits.maxStreamLifetime)
+	defer cancel()
+	response := h.sendUpstream(ctx, writer, request, h.streamClient, upstreamPath, nil)
+	if response == nil {
+		return
+	}
+	defer response.Body.Close()
+	copyResponseHeaders(writer.Header(), response.Header)
+	extend()
+	writer.WriteHeader(response.StatusCode)
+	if err := controller.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return
+	}
+	buffer := make([]byte, 32<<10)
+	for {
+		n, readErr := response.Body.Read(buffer)
+		if n > 0 {
+			extend()
+			if _, err := writer.Write(buffer[:n]); err != nil {
+				return
+			}
+			if err := controller.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+				return
+			}
+		}
+		if readErr != nil {
+			return
+		}
+	}
+}
+
+func copyResponseHeaders(destination, source http.Header) {
+	for _, header := range []string{"Content-Type", "Connection", "Last-Event-ID"} {
+		if value := source.Get(header); value != "" {
+			destination.Set(header, value)
+		}
+	}
 }
 
 func writeUIError(writer http.ResponseWriter, status int, message string) {

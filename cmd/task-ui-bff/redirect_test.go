@@ -54,7 +54,10 @@ func TestUIBFFDoesNotFollowControllerRedirects(t *testing.T) {
 					http.DefaultClient = injected
 					t.Cleanup(func() { http.DefaultClient = original })
 					controller, _ := url.Parse(origin.URL)
-					handler := newUIHandler(uiConfig{ControllerURL: controller, OperatorToken: "synthetic-operator", ControllerServiceToken: secret})
+					// The BFF has its own Controller client; the test injects the
+					// redirect-following TLS client there, and also keeps it as
+					// http.DefaultClient to prove neither is modified.
+					handler := newUIHandler(uiConfig{ControllerURL: controller, OperatorToken: "synthetic-operator", ControllerServiceToken: secret, upstreamClient: injected})
 					request := httptest.NewRequest(endpoint.method, endpoint.path, strings.NewReader(`{}`))
 					request.Header.Set("Authorization", "Bearer synthetic-operator")
 					recorder := httptest.NewRecorder()

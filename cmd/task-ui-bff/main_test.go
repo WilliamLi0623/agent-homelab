@@ -8,9 +8,13 @@ import (
 	"testing"
 )
 
+// fixtureOperatorToken is a synthetic, low-entropy operator token that meets
+// the start-up length floor; it is never a deployment credential.
+var fixtureOperatorToken = strings.Repeat("ui-operator-fixture-", 2)
+
 func TestLoadUIConfigDefaultsToPrivateListen(t *testing.T) {
 	config, err := loadUIConfig(func(name string) string {
-		return map[string]string{"TASK_UI_CONTROLLER_URL": "http://127.0.0.1:8080", "TASK_UI_AUTH_TOKEN": "operator-secret"}[name]
+		return map[string]string{"TASK_UI_CONTROLLER_URL": "http://127.0.0.1:8080", "TASK_UI_AUTH_TOKEN": fixtureOperatorToken}[name]
 	}, "", "", "", "")
 	if err != nil {
 		t.Fatalf("loadUIConfig() error = %v", err)
@@ -29,7 +33,7 @@ func TestUIBFFAuthenticatesAndAllowlistsControllerPaths(t *testing.T) {
 	}))
 	defer upstream.Close()
 	config, err := loadUIConfig(func(name string) string {
-		return map[string]string{"TASK_UI_CONTROLLER_URL": upstream.URL, "TASK_UI_AUTH_TOKEN": "operator-secret"}[name]
+		return map[string]string{"TASK_UI_CONTROLLER_URL": upstream.URL, "TASK_UI_AUTH_TOKEN": fixtureOperatorToken}[name]
 	}, "", "", "", "")
 	if err != nil {
 		t.Fatal(err)
@@ -41,14 +45,14 @@ func TestUIBFFAuthenticatesAndAllowlistsControllerPaths(t *testing.T) {
 		t.Fatalf("unauthorized status = %d, want 401", unauthorized.Code)
 	}
 	authorizedRequest := httptest.NewRequest(http.MethodGet, "/ui/api/tasks?state=RUNNING", nil)
-	authorizedRequest.Header.Set("Authorization", "Bearer operator-secret")
+	authorizedRequest.Header.Set("Authorization", "Bearer "+fixtureOperatorToken)
 	authorized := httptest.NewRecorder()
 	handler.ServeHTTP(authorized, authorizedRequest)
 	if authorized.Code != http.StatusOK || receivedPath != "/v1/tasks?state=RUNNING" {
 		t.Fatalf("authorized status=%d path=%q, want 200 and allowlisted upstream path", authorized.Code, receivedPath)
 	}
 	blockedRequest := httptest.NewRequest(http.MethodGet, "/ui/api/admin/secrets", nil)
-	blockedRequest.Header.Set("Authorization", "Bearer operator-secret")
+	blockedRequest.Header.Set("Authorization", "Bearer "+fixtureOperatorToken)
 	blocked := httptest.NewRecorder()
 	handler.ServeHTTP(blocked, blockedRequest)
 	if blocked.Code != http.StatusNotFound {
@@ -69,21 +73,21 @@ func TestUIBFFRedactsControllerErrorsAndPreservesSSE(t *testing.T) {
 	}))
 	defer upstream.Close()
 	config, err := loadUIConfig(func(name string) string {
-		return map[string]string{"TASK_UI_CONTROLLER_URL": upstream.URL, "TASK_UI_AUTH_TOKEN": "operator-secret"}[name]
+		return map[string]string{"TASK_UI_CONTROLLER_URL": upstream.URL, "TASK_UI_AUTH_TOKEN": fixtureOperatorToken}[name]
 	}, "", "", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	handler := newUIHandler(config)
 	errorRequest := httptest.NewRequest(http.MethodGet, "/ui/api/tasks/task-1", nil)
-	errorRequest.Header.Set("Authorization", "Bearer operator-secret")
+	errorRequest.Header.Set("Authorization", "Bearer "+fixtureOperatorToken)
 	errorResponse := httptest.NewRecorder()
 	handler.ServeHTTP(errorResponse, errorRequest)
 	if errorResponse.Code != http.StatusBadGateway || strings.Contains(errorResponse.Body.String(), "secret") {
 		t.Fatalf("error response = %d %q, want redacted upstream failure", errorResponse.Code, errorResponse.Body.String())
 	}
 	streamRequest := httptest.NewRequest(http.MethodGet, "/ui/api/tasks/task-1/events/stream", nil)
-	streamRequest.Header.Set("Authorization", "Bearer operator-secret")
+	streamRequest.Header.Set("Authorization", "Bearer "+fixtureOperatorToken)
 	streamResponse := httptest.NewRecorder()
 	handler.ServeHTTP(streamResponse, streamRequest)
 	if streamResponse.Code != http.StatusOK || streamResponse.Header().Get("Content-Type") != "text/event-stream" || !strings.Contains(streamResponse.Body.String(), "event: task.running") {

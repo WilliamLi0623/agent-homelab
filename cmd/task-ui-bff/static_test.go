@@ -14,7 +14,7 @@ func TestUIBFFServesOptionalStaticDirectoryWithoutExposingAPIToken(t *testing.T)
 		t.Fatalf("write static fixture: %v", err)
 	}
 	config, err := loadUIConfig(func(name string) string {
-		return map[string]string{"TASK_UI_CONTROLLER_URL": "http://127.0.0.1:18080", "TASK_UI_AUTH_TOKEN": "operator-secret"}[name]
+		return map[string]string{"TASK_UI_CONTROLLER_URL": "http://127.0.0.1:18080", "TASK_UI_AUTH_TOKEN": fixtureOperatorToken}[name]
 	}, "", "", "", "", directory)
 	if err != nil {
 		t.Fatalf("loadUIConfig() error = %v", err)
