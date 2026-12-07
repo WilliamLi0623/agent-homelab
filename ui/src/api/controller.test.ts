@@ -108,3 +108,38 @@ it("recovers a cancellation key from session storage without a prior component i
   expect(intent.idempotencyKey).toBe("persisted-cancel-key");
   expect(storage.setItem).toHaveBeenCalledWith("homelab.cancel.v1:persisted-task:attempt-a", "persisted-cancel-key");
 });
+
+describe("controller error classes (F4, F9, F12)", () => {
+  it("shows a paused intake as its own plain message", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: "intake_paused" }), { status: 503 })));
+    await expect(createTask({ repository: "owner/repo", base_ref: "main", objective: "test", idempotency_key: "ui-1" })).rejects.toMatchObject({
+      status: 503,
+      errorClass: "intake-paused",
+      message: "Task intake is paused by the operator.",
+    });
+  });
+
+  it("keeps other 5xx answers as an outage", async () => {
+    for (const body of [JSON.stringify({ error: "Controller operation failed" }), "not json", JSON.stringify({ error: "intake_paused" })]) {
+      const status = body.includes("intake_paused") ? 500 : 503;
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body, { status })));
+      await expect(listTasks()).rejects.toMatchObject({ errorClass: "unavailable", message: "The Controller is temporarily unavailable." });
+    }
+  });
+
+  it("reports an oversized request as a client error, not an outage", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: "request_too_large" }), { status: 413 })));
+    await expect(createTask({ repository: "owner/repo", base_ref: "main", objective: "x", idempotency_key: "ui-1" })).rejects.toMatchObject({
+      status: 413,
+      errorClass: "too-large",
+      message: "The request is too large to send.",
+    });
+  });
+
+  it("separates the BFF's own Controller credential failure from the operator's", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: "controller_auth_failed" }), { status: 502 })));
+    await expect(listTasks()).rejects.toMatchObject({ errorClass: "upstream-auth", message: "The console backend is not authorized at the Controller." });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: "UI authorization required" }), { status: 401 })));
+    await expect(listTasks()).rejects.toMatchObject({ errorClass: "auth", message: "This console is not authorized." });
+  });
+});

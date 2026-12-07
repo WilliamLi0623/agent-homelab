@@ -1,8 +1,8 @@
 import type { ApprovalRequest, RoutingStatus, SessionHistory, SessionNotice, SessionSummary } from "./types";
 
 export class SessionUIError extends Error {
-  constructor(readonly status: number) {
-    super(safeMessage(status));
+  constructor(readonly status: number, reason?: string) {
+    super(safeMessage(status, reason));
     this.name = "SessionUIError";
   }
 }
@@ -21,12 +21,24 @@ export interface EventSourceLike {
 
 export type SessionConnection = "connecting" | "connected" | "reconnecting";
 
-function safeMessage(status: number): string {
+function safeMessage(status: number, reason?: string): string {
+  if (status === 503 && reason === "intake_paused") return "Task intake is paused by the operator.";
+  if (status === 413) return "The request is too large to send.";
   if (status === 401 || status === 403) return "The local session UI authorization expired. Reload this page.";
   if (status === 404) return "This local session is no longer available.";
   if (status === 409) return "That approval is no longer pending or is not supported.";
   if (status >= 500) return "The local Codex session service is unavailable.";
   return "The request could not be completed.";
+}
+
+async function errorReason(response: Response): Promise<string | undefined> {
+  try {
+    const body = (await response.json()) as unknown;
+    if (typeof body === "object" && body !== null && typeof (body as { error?: unknown }).error === "string") return (body as { error: string }).error;
+  } catch {
+    // Unreadable bodies carry no reason.
+  }
+  return undefined;
 }
 
 async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
@@ -44,7 +56,7 @@ async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
   } catch {
     throw new SessionUIError(503);
   }
-  if (!response.ok) throw new SessionUIError(response.status);
+  if (!response.ok) throw new SessionUIError(response.status, await errorReason(response));
   if (response.status === 204) return undefined as T;
   try {
     return await response.json() as T;

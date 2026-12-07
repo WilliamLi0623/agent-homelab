@@ -3,32 +3,60 @@ import type { ContinuationResult, CreateTaskInput, Task, TaskAttempt, TaskEvent,
 const API_ROOT = "/ui/api";
 const WORKER_MODEL_PROFILE: WorkerModelProfile = "worker";
 
+export type ControllerErrorClass = "auth" | "upstream-auth" | "not-found" | "conflict" | "too-large" | "intake-paused" | "unavailable" | "request";
+
 export class ControllerError extends Error {
   readonly status: number;
-  readonly errorClass: "auth" | "not-found" | "conflict" | "unavailable" | "request";
+  readonly errorClass: ControllerErrorClass;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, errorClass: ControllerErrorClass = classifyStatus(status)) {
     super(message);
     this.name = "ControllerError";
     this.status = status;
-    this.errorClass = classifyStatus(status);
+    this.errorClass = errorClass;
   }
 }
 
-function classifyStatus(status: number): ControllerError["errorClass"] {
+// Fixed machine reasons the BFF passes through unchanged. Every other error
+// body is ignored, so no upstream text reaches the page.
+export const INTAKE_PAUSED_REASON = "intake_paused";
+export const CONTROLLER_AUTH_FAILED_REASON = "controller_auth_failed";
+
+function classifyStatus(status: number, reason?: string): ControllerErrorClass {
+  if (status === 503 && reason === INTAKE_PAUSED_REASON) return "intake-paused";
+  if (status === 502 && reason === CONTROLLER_AUTH_FAILED_REASON) return "upstream-auth";
   if (status === 401 || status === 403) return "auth";
   if (status === 404) return "not-found";
   if (status === 409) return "conflict";
+  if (status === 413) return "too-large";
   if (status >= 500) return "unavailable";
   return "request";
 }
 
-function safeMessage(status: number): string {
-  if (status === 401 || status === 403) return "This console is not authorized.";
-  if (status === 404) return "The requested task was not found.";
-  if (status === 409) return "The operation conflicts with the current task state.";
-  if (status >= 500) return "The Controller is temporarily unavailable.";
-  return "The request could not be completed.";
+const safeMessages: Record<ControllerErrorClass, string> = {
+  auth: "This console is not authorized.",
+  "upstream-auth": "The console backend is not authorized at the Controller.",
+  "not-found": "The requested task was not found.",
+  conflict: "The operation conflicts with the current task state.",
+  "too-large": "The request is too large to send.",
+  "intake-paused": "Task intake is paused by the operator.",
+  unavailable: "The Controller is temporarily unavailable.",
+  request: "The request could not be completed.",
+};
+
+async function errorReason(response: Response): Promise<string | undefined> {
+  try {
+    const body = (await response.json()) as unknown;
+    if (typeof body === "object" && body !== null && typeof (body as { error?: unknown }).error === "string") return (body as { error: string }).error;
+  } catch {
+    // Unreadable bodies carry no reason.
+  }
+  return undefined;
+}
+
+export async function controllerErrorFor(response: Response): Promise<ControllerError> {
+  const errorClass = classifyStatus(response.status, await errorReason(response));
+  return new ControllerError(response.status, safeMessages[errorClass], errorClass);
 }
 
 async function requestJSONWithStatus<T>(path: string, init?: RequestInit): Promise<{ data: T; status: number }> {
@@ -41,7 +69,7 @@ async function requestJSONWithStatus<T>(path: string, init?: RequestInit): Promi
       ...init?.headers,
     },
   });
-  if (!response.ok) throw new ControllerError(response.status, safeMessage(response.status));
+  if (!response.ok) throw await controllerErrorFor(response);
   return { data: (await response.json()) as T, status: response.status };
 }
 
