@@ -177,11 +177,37 @@ func TestExecutionRuntimeValidatesPrivateConfigurationBeforeSQLite(t *testing.T)
 			if !errors.Is(err, errExecutionConfiguration) || locked || strings.Contains(err.Error(), "credential-fixture") {
 				t.Fatalf("invalid configuration reached admission or disclosed input: %v locked=%v", err, locked)
 			}
+			// Each refusal names the failed check, never the path or contents.
+			if want := executionRefusalReasons[failure]; want == "" || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), filepath.Dir(path)) {
+				t.Fatalf("refusal = %q, want check %q without the path", err, want)
+			}
 			if _, err := os.Stat(database); !os.IsNotExist(err) {
 				t.Fatal("SQLite created")
 			}
 		})
 	}
+}
+
+var executionRefusalReasons = map[string]string{
+	"missing":                 "execution config file: file is missing",
+	"wide-mode":               "execution config file: mode must be exactly 0600",
+	"symlink":                 "execution config file: final path component is a symlink",
+	"hardlink":                "execution config file: must have exactly one link",
+	"wrong-owner":             "execution config file: owner",
+	"malformed":               "execution config: not strict JSON",
+	"duplicate":               "execution config: not strict JSON",
+	"unknown-field":           "execution config: unknown field, wrong type or trailing data",
+	"bad-version":             "execution config: unsupported version",
+	"missing-master":          "worker control signer",
+	"short-master":            "worker control signer",
+	"empty-key-id":            "worker control signer",
+	"bad-worker-path":         "worker control root or policy path",
+	"bad-secret-name":         "worker policy secret reference",
+	"bad-author":              "worker result author",
+	"overlap":                 "custody root and source scratch root overlap",
+	"database-under-custody":  "database or configuration file inside custody or scratch root",
+	"source-policy-malformed": "source policy: not strict JSON",
+	"source-policy-empty":     "source policy: no repositories or invalid scratch root",
 }
 
 func TestExecutionRuntimeConstructsControlledBackendWithExplicitTestOwner(t *testing.T) {

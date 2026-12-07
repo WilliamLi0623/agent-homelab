@@ -58,7 +58,7 @@ func writerPrincipal(t *testing.T) string {
 	token := strings.Repeat("intake-writer-", 4)
 	hash := sha256.Sum256([]byte(token))
 	body, _ := json.Marshal([]any{map[string]any{"name": "intake-writer", "token_sha256": hex.EncodeToString(hash[:]), "scopes": []string{"read", "task-write"}}})
-	path := filepath.Join(t.TempDir(), "writer-principals.json")
+	path := filepath.Join(privateTempDir(t), "writer-principals.json")
 	if err := os.WriteFile(path, body, 0o600); err != nil {
 		t.Fatal(err)
 	}

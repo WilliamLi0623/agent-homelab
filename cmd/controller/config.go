@@ -2,7 +2,9 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -32,6 +34,90 @@ type environmentConfig struct {
 	SessionProxmoxToken string
 }
 
+// controllerEnvironmentVariables lists every variable this package reads.
+// Tests clear all of them so the shell running them cannot change outcomes;
+// TestControllerEnvironmentVariableListIsComplete keeps the list complete.
+var controllerEnvironmentVariables = []string{
+	"PROXMOX_BASE_URL", "PROXMOX_NODE", "PROXMOX_TOKEN", "PROXMOX_TEMPLATE_VMID", "PROXMOX_POOL",
+	"KUBERNETES_BASE_URL", "KUBERNETES_NAMESPACE", "KUBERNETES_TOKEN", "KUBERNETES_WORKER_IMAGE", "KUBERNETES_SERVICE_ACCOUNT",
+	"KUBERNETES_CPU_REQUEST", "KUBERNETES_MEMORY_REQUEST", "KUBERNETES_CPU_LIMIT", "KUBERNETES_MEMORY_LIMIT", "KUEUE_QUEUE_NAME",
+	"SESSION_RUNTIME_TEMPLATE_VMID", "SESSION_WORKSPACE_SIZE_GIB", "SESSION_PROXMOX_TOKEN",
+	"SESSION_BOOTSTRAP_ENABLED", "SESSION_BOOTSTRAP_CODEX_VERSION", "SESSION_SSH_MATERIAL_ROOT", "SESSION_SSH_KEYGEN",
+	"SESSION_BOOTSTRAP_BACKUP_ROOT", "SESSION_BOOTSTRAP_ARTIFACT_ROOT", "SESSION_BOOTSTRAP_HELPER_PATH",
+	"SESSION_BOOTSTRAP_HELPER_SHA256", "SESSION_SSH_EXECUTABLE",
+	"CODEX_MODEL", "CODEX_MODEL_PROFILE", "CODEX_MODEL_REASONING_EFFORT", "CODEX_WIRE_API", "CODEX_OPENAI_BASE_URL",
+	"CODEX_MODEL_SECRET_NAME", "CODEX_MODEL_SECRET_KEY",
+	"CODEX_CONTROLLER_WORKER_MODEL", "CODEX_OPENAI_ROUTE_BASE_URL", "CODEX_OPENAI_ROUTE_SECRET_NAME", "CODEX_OPENAI_ROUTE_SECRET_KEY",
+	"CODEX_CCH_ROUTE_BASE_URL", "CODEX_CCH_ROUTE_SECRET_NAME", "CODEX_CCH_ROUTE_SECRET_KEY",
+	"CODEX_ROUTING_STATE_TOKEN", "CODEX_SESSION_OPERATOR_TOKEN", "CODEX_TASK_RECOVERY_OPERATOR_TOKEN",
+	"CODEX_SESSION_THREAD_MODEL_PROVIDER", "CODEX_SESSION_THREAD_MODEL", "CODEX_SESSION_THREAD_EFFORT",
+	"CODEX_CONTROLLER_AUTH_MODE", "CODEX_CONTROLLER_AUTH_EXEMPT_ROUTES", "CODEX_CONTROLLER_AUTH_EXEMPT_UNTIL",
+	"CODEX_CONTROLLER_AUTH_ALLOW_OPEN_UNTIL", "CODEX_CONTROLLER_PRINCIPALS_FILE", "CODEX_CONTROLLER_EXECUTION_CONFIG",
+	"CODEX_CONTROLLER_INTAKE_PAUSED", "HOMELAB_LEGACY_EXECUTABLE_UNFREEZE",
+}
+
+// requireSecurePlatformURL refuses a platform base URL that would send a
+// bearer token in cleartext: http is accepted only for a loopback host (a
+// literal loopback IP or localhost), matching the Session Proxmox runtime.
+// Other URL validation stays with the platform packages. The error names the
+// variable, never the value.
+func requireSecurePlatformURL(name, value string) error {
+	parsed, err := url.Parse(value)
+	if err != nil || !strings.EqualFold(parsed.Scheme, "http") {
+		return nil
+	}
+	host := parsed.Hostname()
+	if ip := net.ParseIP(host); strings.EqualFold(host, "localhost") || (ip != nil && ip.IsLoopback()) {
+		return nil
+	}
+	return fmt.Errorf("%s must use https; plain http is accepted only for a loopback host", name)
+}
+
+// startupConfigurationWarnings lists settings that are accepted but have no
+// effect in this assembly, so an operator learns at startup instead of never.
+// Messages name variables only, never values.
+func startupConfigurationWarnings(bootstrapEnabled, controlledExecution bool) []string {
+	var warnings []string
+	pinNames := []string{"CODEX_SESSION_THREAD_MODEL_PROVIDER", "CODEX_SESSION_THREAD_MODEL", "CODEX_SESSION_THREAD_EFFORT"}
+	pinSet, pinComplete := false, true
+	for _, name := range pinNames {
+		if os.Getenv(name) != "" {
+			pinSet = true
+		} else {
+			pinComplete = false
+		}
+	}
+	switch {
+	case pinSet && !bootstrapEnabled:
+		warnings = append(warnings, "CODEX_SESSION_THREAD_* is set but Session bootstrap is disabled; the thread pin is ignored and not validated")
+	case pinSet && pinComplete && os.Getenv("CODEX_SESSION_OPERATOR_TOKEN") == "":
+		warnings = append(warnings, "CODEX_SESSION_THREAD_* is set but CODEX_SESSION_OPERATOR_TOKEN is not; the Session thread routes are not mounted")
+	}
+	if controlledExecution {
+		var legacy []string
+		for _, name := range []string{"CODEX_MODEL", "CODEX_MODEL_PROFILE", "CODEX_MODEL_REASONING_EFFORT", "CODEX_WIRE_API", "CODEX_OPENAI_BASE_URL", "CODEX_MODEL_SECRET_NAME", "CODEX_MODEL_SECRET_KEY"} {
+			if strings.TrimSpace(os.Getenv(name)) != "" {
+				legacy = append(legacy, name)
+			}
+		}
+		if len(legacy) != 0 {
+			warnings = append(warnings, strings.Join(legacy, ", ")+" set but ignored: controlled workers always run the resolved worker route")
+		}
+	}
+	if os.Getenv("CODEX_CONTROLLER_WORKER_MODEL") != "" {
+		var routes []string
+		for _, name := range []string{"CODEX_OPENAI_ROUTE_BASE_URL", "CODEX_OPENAI_ROUTE_SECRET_NAME", "CODEX_OPENAI_ROUTE_SECRET_KEY"} {
+			if strings.TrimSpace(os.Getenv(name)) != "" {
+				routes = append(routes, name)
+			}
+		}
+		if len(routes) != 0 {
+			warnings = append(warnings, strings.Join(routes, ", ")+" set but ignored: CODEX_CONTROLLER_WORKER_MODEL selects the fixed GLM route (CODEX_OPENAI_ROUTE_* unused)")
+		}
+	}
+	return warnings
+}
+
 // proxmoxExchangeTimeout bounds one worker Proxmox request and its reply. Task
 // completion is observed separately by polling, so one exchange is short.
 const proxmoxExchangeTimeout = 60 * time.Second
@@ -55,6 +141,11 @@ func loadEnvironmentConfig() (environmentConfig, error) {
 		return environmentConfig{}, fmt.Errorf("missing required controller environment variables: %s", strings.Join(missing, ", "))
 	}
 
+	for _, name := range []string{"PROXMOX_BASE_URL", "KUBERNETES_BASE_URL"} {
+		if err := requireSecurePlatformURL(name, values[name]); err != nil {
+			return environmentConfig{}, err
+		}
+	}
 	templateVMID, err := strconv.Atoi(values["PROXMOX_TEMPLATE_VMID"])
 	if err != nil || templateVMID < controllerTemplateVMIDMin || templateVMID > controllerTemplateVMIDMax {
 		return environmentConfig{}, fmt.Errorf("PROXMOX_TEMPLATE_VMID must be an integer in %d-%d", controllerTemplateVMIDMin, controllerTemplateVMIDMax)

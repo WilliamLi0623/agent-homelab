@@ -11,8 +11,8 @@ import (
 )
 
 func TestControllerProductionLifetimeLockSurvivesStoreClose(t *testing.T) {
+	setControllerEnvironment(t) // clears every Controller variable, so first
 	setRequestAuthTestEnvironment(t)
-	setControllerEnvironment(t)
 	t.Setenv("KUBERNETES_BASE_URL", "")
 	t.Setenv("CODEX_SESSION_OPERATOR_TOKEN", "")
 	path := filepath.Join(t.TempDir(), "controller.sqlite")

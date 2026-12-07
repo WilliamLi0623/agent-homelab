@@ -159,12 +159,7 @@ func TestNewHandlerFromEnvironmentConstructsSessionBootstrapWithoutExposingAPI(t
 	t.Setenv("SESSION_WORKSPACE_SIZE_GIB", "32")
 	t.Setenv("SESSION_PROXMOX_TOKEN", "independent-session-proxmox-token")
 	t.Setenv("SESSION_BOOTSTRAP_ENABLED", "true")
-	root := t.TempDir()
-	// The private bootstrap directories also require a protected ancestor;
-	// t.TempDir's leaf is group-writable under the dev runner's umask 0002.
-	if err := os.Chmod(root, 0o700); err != nil {
-		t.Fatalf("protect fixture ancestor: %v", err)
-	}
+	root, keygen := hermeticBootstrapRoot(t)
 	materialRoot := filepath.Join(root, "ssh")
 	backupRoot := filepath.Join(root, "backups")
 	for _, dir := range []string{materialRoot, backupRoot} {
@@ -173,7 +168,7 @@ func TestNewHandlerFromEnvironmentConstructsSessionBootstrapWithoutExposingAPI(t
 		}
 	}
 	t.Setenv("SESSION_SSH_MATERIAL_ROOT", materialRoot)
-	t.Setenv("SESSION_SSH_KEYGEN", "/usr/bin/ssh-keygen")
+	t.Setenv("SESSION_SSH_KEYGEN", keygen)
 	t.Setenv("SESSION_BOOTSTRAP_BACKUP_ROOT", backupRoot)
 	t.Setenv("SESSION_BOOTSTRAP_ARTIFACT_ROOT", "/var/lib/codex-bootstrap-artifacts")
 	t.Setenv("SESSION_BOOTSTRAP_HELPER_PATH", "/var/lib/codex-bootstrap-helpers/installer")
@@ -194,6 +189,63 @@ func TestNewHandlerFromEnvironmentConstructsSessionBootstrapWithoutExposingAPI(t
 	handler.ServeHTTP(sessions, httptest.NewRequest(http.MethodGet, "/v1/sessions", nil))
 	if sessions.Code != http.StatusNotFound {
 		t.Fatalf("Session API status = %d, want route to remain unavailable", sessions.Code)
+	}
+}
+
+// hermeticBootstrapRoot returns a private (0700, symlink-free) fixture root
+// whose every ancestor satisfies the production Session material trust rule,
+// plus a stub ssh-keygen inside it (construction checks the file, it does not
+// run it). The production check is not relaxed: when no candidate root has
+// trustworthy ancestors, the test is skipped with the offending folder named.
+func hermeticBootstrapRoot(t *testing.T) (string, string) {
+	t.Helper()
+	candidates := []func() (string, error){
+		func() (string, error) { return filepath.EvalSymlinks(t.TempDir()) },
+		func() (string, error) {
+			dir, err := os.MkdirTemp("/tmp", "controller-bootstrap-")
+			if err != nil {
+				return "", err
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			return filepath.EvalSymlinks(dir)
+		},
+	}
+	var untrusted string
+	for _, candidate := range candidates {
+		root, err := candidate()
+		if err != nil {
+			continue
+		}
+		if err := os.Chmod(root, 0o700); err != nil {
+			t.Fatalf("protect fixture root: %v", err)
+		}
+		if bad := untrustedAncestor(root); bad != "" {
+			untrusted = bad
+			continue
+		}
+		keygen := filepath.Join(root, "ssh-keygen")
+		if err := os.WriteFile(keygen, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return root, keygen
+	}
+	t.Skipf("fixture ancestor %s is a symlink, owned by another non-root user, or group/other-writable without the sticky bit; the production Session material trust check refuses it by design", untrusted)
+	return "", ""
+}
+
+func untrustedAncestor(root string) string {
+	uid := uint32(os.Geteuid())
+	for dir := filepath.Dir(root); ; dir = filepath.Dir(dir) {
+		info, err := os.Lstat(dir)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || (info.Mode().Perm()&0o022 != 0 && info.Mode()&os.ModeSticky == 0) {
+			return dir
+		}
+		if owner, ok := fileOwner(info); !ok || (owner != 0 && owner != uid) {
+			return dir
+		}
+		if filepath.Dir(dir) == dir {
+			return ""
+		}
 	}
 }
 

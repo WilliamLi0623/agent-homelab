@@ -10,6 +10,8 @@ import (
 	"os"
 	"regexp"
 	"unicode"
+
+	"github.com/WilliamLi0623/agent-homelab/internal/workerartifact"
 )
 
 const maxPrincipalsFileBytes = 64 << 10
@@ -61,6 +63,27 @@ func LoadPrincipalsFile(path string) (*Authenticator, error) {
 	if len(data) > maxPrincipalsFileBytes {
 		return nil, errors.New("Controller principals file exceeds 64 KiB")
 	}
+	return parsePrincipals(data)
+}
+
+// ErrPrincipalsFileUntrusted reports that the principals file failed the
+// owned-file checks (owner, mode, links, symlinks, size). It names no path.
+var ErrPrincipalsFileUntrusted = errors.New("Controller principals file failed the owned-file checks")
+
+// LoadOwnedPrincipalsFile reads the principals file to the standard of the
+// Controller's private execution configuration, through the same helper
+// (workerartifact.ReadOwnedFile): an absolute clean path walked with no-follow
+// descriptors (no symlink in any parent or the final component), a regular
+// file owned by ownerUID, mode exactly 0600, exactly one link, 1 byte to
+// 64 KiB, unchanged while read. Anyone able to write this file can add a
+// principal with any scope, so it gets the same protection as the execution
+// configuration. Errors omit paths, token/hash values and file contents.
+func LoadOwnedPrincipalsFile(path string, ownerUID uint32) (*Authenticator, error) {
+	data, err := workerartifact.ReadOwnedFile(path, ownerUID, maxPrincipalsFileBytes)
+	if err != nil {
+		return nil, ErrPrincipalsFileUntrusted
+	}
+	defer clear(data)
 	return parsePrincipals(data)
 }
 

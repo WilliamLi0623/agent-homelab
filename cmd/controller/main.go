@@ -38,20 +38,17 @@ func main() {
 	databasePath := flag.String("database", "controller.sqlite", "SQLite database path")
 	flag.Parse()
 
-	handler, closeStore, err := newHandlerFromEnvironment(*databasePath)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer closeStore()
-
-	log.Printf("controller listening on %s", *listenAddress)
-	server := &http.Server{Addr: *listenAddress, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10}
-	// SSE owns its response lifetime; request headers/body and idle connections
-	// remain bounded without a global write deadline cutting an event stream.
-	if err := server.ListenAndServe(); err != nil {
-		log.Fatal(err)
-	}
+	os.Exit(runController(context.Background(), controllerRunOptions{
+		listen:          *listenAddress,
+		database:        *databasePath,
+		build:           newHandlerFromEnvironment,
+		grace:           shutdownGracePeriod,
+		storeCloseGrace: storeCloseGracePeriod,
+	}))
 }
+
+// principalsFileMaxBytes matches the controllerauth loader's size limit.
+const principalsFileMaxBytes = 64 << 10
 
 func newHandler(databasePath string) (http.Handler, func(), error) {
 	return newHandlerWithDispatcher(databasePath, nil)
@@ -102,7 +99,14 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 		}
 		prepared, err = assembly.prepare(databasePath, &config)
 		if err != nil || prepared == nil {
+			// Keep a named, value-free reason; anything else stays opaque.
+			if errors.Is(err, errExecutionConfiguration) {
+				return nil, nil, err
+			}
 			return nil, nil, errExecutionConfiguration
+		}
+		for _, warning := range startupConfigurationWarnings(config.SessionBootstrap != nil, !prepared.archivalForTest) {
+			log.Printf("WARNING: controller configuration: %s", warning)
 		}
 	}
 	instanceLock, err := acquire(databasePath)
@@ -401,7 +405,14 @@ func requestAuthFromEnvironment() (*controllerauth.Authenticator, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("CODEX_CONTROLLER_PRINCIPALS_FILE is required")
 	}
-	auth, err := controllerauth.LoadPrincipalsFile(path)
+	// Same owned-file standard as the execution configuration. The expected
+	// owner is the Controller's own uid: root in production, where the
+	// root-owned 0600 execution configuration is readable only by root.
+	owner := uint32(os.Geteuid())
+	auth, err := controllerauth.LoadOwnedPrincipalsFile(path, owner)
+	if errors.Is(err, controllerauth.ErrPrincipalsFileUntrusted) {
+		return nil, fmt.Errorf("Controller principals file refused: %s", ownedFileRefusalReason(path, owner, principalsFileMaxBytes))
+	}
 	if err != nil {
 		return nil, err
 	}
