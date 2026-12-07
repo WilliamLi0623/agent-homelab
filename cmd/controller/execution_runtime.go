@@ -23,6 +23,19 @@ import (
 
 var errExecutionConfiguration = errors.New("invalid private Controller execution configuration")
 
+// executionConfigError names the failed check of a refused execution
+// configuration. The reason is a fixed phrase, never a path or a value; the
+// error still matches errExecutionConfiguration.
+type executionConfigError struct{ reason string }
+
+func (e executionConfigError) Error() string {
+	return errExecutionConfiguration.Error() + ": " + e.reason
+}
+
+func (e executionConfigError) Is(target error) bool { return target == errExecutionConfiguration }
+
+func executionRefusal(reason string) error { return executionConfigError{reason: reason} }
+
 type executionConfiguration struct {
 	Version          int                      `json:"version"`
 	MasterKeyFile    string                   `json:"master_key_file"`
@@ -70,52 +83,67 @@ func productionControllerAssembly() controllerAssemblyOptions {
 // The executable always supplies ownerUID=0; an unexported function argument is
 // available to tests of the same file/constructor behavior under their own UID.
 func loadPreparedExecution(path, databasePath string, config *environmentConfig, ownerUID uint32) (*preparedExecution, error) {
-	if config == nil || !canonicalExecutionPath(path) {
-		return nil, errExecutionConfiguration
+	if config == nil {
+		return nil, executionRefusal("runtime configuration unavailable")
+	}
+	if !canonicalExecutionPath(path) {
+		return nil, executionRefusal("CODEX_CONTROLLER_EXECUTION_CONFIG must be an absolute clean path")
 	}
 	mode := modelrouter.ModeNormal
 	if config.Routes.FixedWorkerMode != "" {
 		mode = config.Routes.FixedWorkerMode
 		if mode != modelrouter.ModeFixedGLM {
-			return nil, errExecutionConfiguration
+			return nil, executionRefusal("unsupported fixed worker mode")
 		}
 	}
 	if _, err := modelrouter.Resolve(mode, modelrouter.RoleWorker, config.Routes); err != nil {
-		return nil, errExecutionConfiguration
+		return nil, executionRefusal("default worker route is not fully configured")
 	}
 	var settings executionConfiguration
-	if readExecutionJSON(path, ownerUID, &settings) != nil || settings.Version != 1 || !validWorkerDeployment(settings.Worker) {
-		return nil, errExecutionConfiguration
+	if err := readExecutionJSON("execution config", path, ownerUID, &settings); err != nil {
+		return nil, err
+	}
+	if settings.Version != 1 {
+		return nil, executionRefusal("execution config: unsupported version")
+	}
+	if reason := workerDeploymentRefusal(settings.Worker); reason != "" {
+		return nil, executionRefusal(reason)
 	}
 	for _, p := range []string{settings.MasterKeyFile, settings.SourcePolicyFile, settings.CustodyRoot, settings.CustodyGitBinary} {
 		if !canonicalExecutionPath(p) {
-			return nil, errExecutionConfiguration
+			return nil, executionRefusal("execution config: master key, source policy, custody root and custody git paths must be absolute and clean")
 		}
 	}
 	var source repositorysource.SourcePolicy
-	if readExecutionJSON(settings.SourcePolicyFile, ownerUID, &source) != nil || len(source.Repositories) == 0 || !canonicalExecutionPath(source.ScratchRoot) {
-		return nil, errExecutionConfiguration
+	if err := readExecutionJSON("source policy", settings.SourcePolicyFile, ownerUID, &source); err != nil {
+		return nil, err
+	}
+	if len(source.Repositories) == 0 || !canonicalExecutionPath(source.ScratchRoot) {
+		return nil, executionRefusal("source policy: no repositories or invalid scratch root")
 	}
 	database, err := physicalExecutionPath(databasePath)
-	if err != nil || containsExecutionPath(settings.CustodyRoot, source.ScratchRoot) || containsExecutionPath(source.ScratchRoot, settings.CustodyRoot) {
-		return nil, errExecutionConfiguration
+	if err != nil {
+		return nil, executionRefusal("database path is not a plain filesystem path")
+	}
+	if containsExecutionPath(settings.CustodyRoot, source.ScratchRoot) || containsExecutionPath(source.ScratchRoot, settings.CustodyRoot) {
+		return nil, executionRefusal("custody root and source scratch root overlap")
 	}
 	for _, protected := range []string{database, path, settings.MasterKeyFile, settings.SourcePolicyFile} {
 		if containsExecutionPath(settings.CustodyRoot, protected) || containsExecutionPath(source.ScratchRoot, protected) {
-			return nil, errExecutionConfiguration
+			return nil, executionRefusal("database or configuration file inside custody or scratch root")
 		}
 	}
 	signer, err := workercontrol.LoadSigner(settings.MasterKeyFile, ownerUID, settings.KeyID)
 	if err != nil {
-		return nil, errExecutionConfiguration
+		return nil, executionRefusal("worker control signer: master key file or key id refused")
 	}
 	objects, err := controllercustody.New(settings.CustodyRoot, settings.CustodyGitBinary, ownerUID, settings.CustodyLimits)
 	if err != nil {
-		return nil, errExecutionConfiguration
+		return nil, executionRefusal("custody store: root, git binary or limits refused")
 	}
 	resolver, err := repositorysource.New(source)
 	if err != nil {
-		return nil, errExecutionConfiguration
+		return nil, executionRefusal("source policy: refused by the repository source resolver")
 	}
 	config.Kubernetes.WorkerControlRoot = settings.Worker.ControlRoot
 	config.Kubernetes.WorkerPolicyPath = settings.Worker.PolicyPath
@@ -126,19 +154,21 @@ func loadPreparedExecution(path, databasePath string, config *environmentConfig,
 	return &preparedExecution{keyID: settings.KeyID, signer: signer, objects: objects, resolver: resolver}, nil
 }
 
-func readExecutionJSON(path string, ownerUID uint32, output any) error {
+// readExecutionJSON reads one owned configuration file and decodes it
+// strictly. label names the file in a refusal; the path never appears.
+func readExecutionJSON(label, path string, ownerUID uint32, output any) error {
 	data, err := workerartifact.ReadOwnedFile(path, ownerUID, 64<<10)
 	if err != nil {
-		return errExecutionConfiguration
+		return executionRefusal(label + " file: " + ownedFileRefusalReason(path, ownerUID, 64<<10))
 	}
 	defer clear(data)
 	if jsonstrict.Check(data) != nil {
-		return errExecutionConfiguration
+		return executionRefusal(label + ": not strict JSON (malformed, duplicate or case-folded key)")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(output) != nil || decoder.Decode(new(any)) != io.EOF {
-		return errExecutionConfiguration
+		return executionRefusal(label + ": unknown field, wrong type or trailing data")
 	}
 	return nil
 }
@@ -192,18 +222,29 @@ func containsExecutionPath(parent, child string) bool {
 var executionSecretLabel = regexp.MustCompile(`^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$`)
 var executionSecretKey = regexp.MustCompile(`^[A-Za-z0-9._-]{1,253}$`)
 
-func validWorkerDeployment(worker workerDeployment) bool {
-	if !canonicalExecutionPath(worker.ControlRoot) || !canonicalExecutionPath(worker.PolicyPath) || containsExecutionPath("/workspace", worker.ControlRoot) || containsExecutionPath("/workspace", worker.PolicyPath) || containsExecutionPath(worker.ControlRoot, worker.PolicyPath) || len(worker.PolicySecretName) > 253 || !executionSecretKey.MatchString(worker.PolicySecretKey) || worker.PolicySecretKey == "." || worker.PolicySecretKey == ".." {
-		return false
+// workerDeploymentRefusal returns the failed check, or "" when valid.
+func workerDeploymentRefusal(worker workerDeployment) string {
+	if !canonicalExecutionPath(worker.ControlRoot) || !canonicalExecutionPath(worker.PolicyPath) || containsExecutionPath("/workspace", worker.ControlRoot) || containsExecutionPath("/workspace", worker.PolicyPath) || containsExecutionPath(worker.ControlRoot, worker.PolicyPath) {
+		return "worker control root or policy path"
+	}
+	if len(worker.PolicySecretName) > 253 || !executionSecretKey.MatchString(worker.PolicySecretKey) || worker.PolicySecretKey == "." || worker.PolicySecretKey == ".." {
+		return "worker policy secret reference"
 	}
 	for _, label := range strings.Split(worker.PolicySecretName, ".") {
 		if len(label) > 63 || !executionSecretLabel.MatchString(label) {
-			return false
+			return "worker policy secret reference"
 		}
 	}
 	if worker.AuthorName == "" || len(worker.AuthorName) > 128 || strings.TrimSpace(worker.AuthorName) != worker.AuthorName || strings.IndexFunc(worker.AuthorName+worker.AuthorEmail, unicode.IsControl) >= 0 {
-		return false
+		return "worker result author"
 	}
+	if !noreplyResultAuthor(worker) {
+		return "worker result author"
+	}
+	return ""
+}
+
+func noreplyResultAuthor(worker workerDeployment) bool {
 	address, err := mail.ParseAddress(worker.AuthorEmail)
 	return err == nil && address.Address == worker.AuthorEmail && strings.HasSuffix(worker.AuthorEmail, "@users.noreply.github.com")
 }

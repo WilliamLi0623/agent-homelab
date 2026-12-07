@@ -80,6 +80,39 @@ not a copy of the Controller master. The image must provide the private control
 directory and approved Git/resource-limiter executables. Worker author identity
 must be a configured GitHub noreply identity.
 
+`CODEX_CONTROLLER_PRINCIPALS_FILE` is held to the same file standard through the
+same helper: an absolute clean path with no symlink in any parent or the final
+component, a regular file owned by the Controller's own uid (root in
+production), mode exactly `0600`, exactly one link, 1 byte to 64 KiB. A refusal
+names the failed check (for example `mode must be exactly 0600`), never the path
+or the contents. Execution-configuration refusals likewise name the check, for
+example `execution config file: owner must be uid 0` or
+`custody root and source scratch root overlap`.
+
+`PROXMOX_BASE_URL` and `KUBERNETES_BASE_URL` must use `https`; plain `http` is
+accepted only for a loopback host (a literal loopback IP or `localhost`), so the
+bearer tokens never travel in cleartext. Settings that are accepted but have no
+effect (a `CODEX_SESSION_THREAD_*` pin without Session bootstrap or without
+`CODEX_SESSION_OPERATOR_TOKEN`, the legacy `CODEX_MODEL*`/`CODEX_WIRE_API`/
+`CODEX_OPENAI_BASE_URL` group under controlled execution, `CODEX_OPENAI_ROUTE_*`
+with `CODEX_CONTROLLER_WORKER_MODEL`) are logged once at startup as `WARNING`
+lines that name the variables only.
+
+## Start and stop
+
+The Controller binds its listen address first and logs `controller listening`
+only after the bind succeeds; a bind failure refuses startup before SQLite,
+Session startup reconciliation or the observation loop. On `SIGTERM` or
+`SIGINT` it closes the listener, waits up to 30 s for in-flight requests, then
+cuts the remaining connections (event streams included), waits up to a further
+30 s for their handlers to return and for the observation loop to stop through
+its context, closes SQLite and exits 0. It never closes the store while a
+handler still runs: if handlers do not return in time it exits 1 without
+closing it, the same durable state a crash leaves. A request or pass cut by the
+stop is not retried; its outcome is settled later by read-back like any other
+unknown outcome. Give the unit a `TimeoutStopSec` above 60 s (systemd's 90 s
+default is enough).
+
 Production assembly uses the controlled coordinator, prepared broker, custody-gated
 capacity adapter and strict result consumer. Release operations are connected to
 the database's frozen route source and durable original Job/Pod identities.

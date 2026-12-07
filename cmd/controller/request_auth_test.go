@@ -43,7 +43,7 @@ func setRequestAuthTestEnvironment(t *testing.T) string {
 	token := strings.Repeat("controller-fixture-", 4)
 	hash := sha256.Sum256([]byte(token))
 	body, _ := json.Marshal([]any{map[string]any{"name": "test-controller", "token_sha256": hex.EncodeToString(hash[:]), "scopes": []string{"read"}}})
-	path := filepath.Join(t.TempDir(), "principals.json")
+	path := filepath.Join(privateTempDir(t), "principals.json")
 	if err := os.WriteFile(path, body, 0o600); err != nil {
 		t.Fatal(err)
 	}

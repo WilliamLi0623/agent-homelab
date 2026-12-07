@@ -92,8 +92,18 @@ func TestLoadEnvironmentConfigRejectsPartialModelSecretConfig(t *testing.T) {
 	}
 }
 
+// clearControllerEnvironment empties every variable the Controller reads, so
+// a value in the shell running the tests cannot change a test's outcome.
+func clearControllerEnvironment(t *testing.T) {
+	t.Helper()
+	for _, name := range controllerEnvironmentVariables {
+		t.Setenv(name, "")
+	}
+}
+
 func setControllerEnvironment(t *testing.T) {
 	t.Helper()
+	clearControllerEnvironment(t)
 	t.Setenv("PROXMOX_BASE_URL", "https://proxmox.example")
 	t.Setenv("PROXMOX_NODE", "pve-node")
 	t.Setenv("PROXMOX_TOKEN", "proxmox-token")
