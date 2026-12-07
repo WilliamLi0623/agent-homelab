@@ -101,3 +101,14 @@ describe("local Codex session API", () => {
     await expect(getRoutingStatus()).rejects.toMatchObject({ message: "The local Codex session service is unavailable." });
   });
 });
+
+describe("session API error classes (F4, F9)", () => {
+  it("shows a paused intake and an oversized request as their own messages", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: "intake_paused" }), { status: 503 })));
+    await expect(listSessions()).rejects.toMatchObject({ status: 503, message: "Task intake is paused by the operator." });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 413 })));
+    await expect(listSessions()).rejects.toMatchObject({ status: 413, message: "The request is too large to send." });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 503 })));
+    await expect(listSessions()).rejects.toMatchObject({ status: 503, message: "The local Codex session service is unavailable." });
+  });
+});

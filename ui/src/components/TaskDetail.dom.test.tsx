@@ -1,0 +1,223 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import TaskDetail, { MAX_PENDING_CONTINUATIONS, pendingContinuationCount, pendingContinuationFor, resetPendingContinuations, savePendingContinuation } from "./TaskDetail";
+import App from "../App";
+import { FakeEventSource, installBrowserFakes, type FetchQueue } from "../test/harness";
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  sessionStorage.clear();
+});
+
+const taskA = { id: "task-a", repository: "owner/a", base_ref: "main", objective: "Objective of task A", execution_class: "worker", state: "RECEIVED" };
+const taskB = { id: "task-b", repository: "owner/b", base_ref: "main", objective: "Objective of task B", execution_class: "worker", state: "RUNNING" };
+const attemptB = { id: "attempt-b1", number: 1, model_profile: "worker", state: "RUNNING" };
+
+async function flush() {
+  await act(async () => {
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+  });
+}
+
+function replyDetail(queue: FetchQueue, task: typeof taskA, attempts: unknown[]) {
+  queue.reply("GET", `/ui/api/tasks/${task.id}`, { task });
+  queue.reply("GET", `/ui/api/tasks/${task.id}/attempts`, { attempts });
+  queue.reply("GET", `/ui/api/tasks/${task.id}/messages`, { messages: [] });
+  queue.reply("GET", `/ui/api/tasks/${task.id}/events`, { events: [] });
+}
+
+describe("task detail selection race (F2)", () => {
+  it("ignores a late load for the previously selected task and acts only on the shown task", async () => {
+    const queue = installBrowserFakes();
+    const view = render(<TaskDetail taskID="task-a" onTaskChanged={() => undefined} />);
+    await flush();
+    view.rerender(<TaskDetail taskID="task-b" onTaskChanged={() => undefined} />);
+    await flush();
+    replyDetail(queue, taskB, [attemptB]);
+    await flush();
+    expect(screen.getByRole("heading", { name: "Objective of task B" })).toBeTruthy();
+
+    // The slow reply for A arrives after B is shown.
+    replyDetail(queue, taskA, []);
+    await flush();
+    expect(screen.getByRole("heading", { name: "Objective of task B" })).toBeTruthy();
+    expect(screen.queryByText("Objective of task A")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await flush();
+    const cancellation = queue.requests.filter((request) => request.method === "POST");
+    expect(cancellation).toHaveLength(1);
+    expect(cancellation[0].url).toBe("/ui/api/tasks/task-b/cancellations");
+    expect(JSON.parse(cancellation[0].body!)).toMatchObject({ expected_attempt_id: "attempt-b1" });
+  });
+
+  it("keeps the selected task when the list selection changes during a slow load", async () => {
+    const queue = installBrowserFakes();
+    render(<App />);
+    await flush();
+    queue.reply("GET", "/ui/api/tasks", { tasks: [taskA, taskB] });
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: /Objective of task B/ }));
+    await flush();
+    replyDetail(queue, taskB, [attemptB]);
+    await flush();
+    replyDetail(queue, taskA, []);
+    await flush();
+    expect(screen.getByRole("heading", { name: "Objective of task B" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await flush();
+    const posts = queue.requests.filter((request) => request.method === "POST");
+    expect(posts.map((request) => request.url)).toEqual(["/ui/api/tasks/task-b/cancellations"]);
+    expect(JSON.parse(posts[0].body!)).toMatchObject({ expected_attempt_id: "attempt-b1" });
+  });
+
+  it("does not let an older event-triggered refresh overwrite a newer one", async () => {
+    const queue = installBrowserFakes();
+    render(<TaskDetail taskID="task-b" onTaskChanged={() => undefined} />);
+    await flush();
+    replyDetail(queue, taskB, [attemptB]);
+    await flush();
+    const source = FakeEventSource.instances[0];
+    act(() => source.emit("message", { id: "event-1", type: "attempt.CREATED", created_at: "2026-12-07T00:00:00Z" }));
+    await flush();
+    act(() => source.emit("message", { id: "event-2", type: "task.message_received", created_at: "2026-12-07T00:00:01Z" }));
+    await flush();
+    // Second refresh answers first with the newer state, then the first one arrives late.
+    const newer = queue.pending("GET", "/ui/api/tasks/task-b");
+    expect(newer).toHaveLength(2);
+    newer[1].resolve(new Response(JSON.stringify({ task: { ...taskB, state: "VALIDATING" } }), { status: 200 }));
+    queue.pending("GET", "/ui/api/tasks/task-b/attempts")[1].resolve(new Response(JSON.stringify({ attempts: [{ ...attemptB, state: "RUNNING" }] }), { status: 200 }));
+    queue.pending("GET", "/ui/api/tasks/task-b/messages")[1].resolve(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
+    queue.pending("GET", "/ui/api/tasks/task-b/events")[1].resolve(new Response(JSON.stringify({ events: [] }), { status: 200 }));
+    await flush();
+    replyDetail(queue, { ...taskB, state: "RUNNING" }, [attemptB]);
+    await flush();
+    expect(screen.getAllByText("validating").length).toBeGreaterThan(0);
+  });
+
+  it("starts an attempt for the shown task only", async () => {
+    const queue = installBrowserFakes();
+    const view = render(<TaskDetail taskID="task-b" onTaskChanged={() => undefined} />);
+    await flush();
+    view.rerender(<TaskDetail taskID="task-a" onTaskChanged={() => undefined} />);
+    await flush();
+    replyDetail(queue, taskA, []);
+    await flush();
+    replyDetail(queue, taskB, [attemptB]);
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Start attempt" }));
+    await flush();
+    expect(queue.requests.filter((request) => request.method === "POST").map((request) => request.url)).toEqual(["/ui/api/tasks/task-a/attempts"]);
+  });
+});
+
+describe("mutation notice (F13)", () => {
+  it("keeps the success notice when the refresh after an accepted cancellation fails", async () => {
+    const queue = installBrowserFakes();
+    render(<TaskDetail taskID="task-b" onTaskChanged={() => undefined} />);
+    await flush();
+    replyDetail(queue, taskB, [attemptB]);
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await flush();
+    queue.reply("POST", "/ui/api/tasks/task-b/cancellations", { task: taskB, cancellation: { id: "cancel-1", task_id: "task-b", attempt_id: "attempt-b1", outcome: "CANCELLED", state: "REQUESTED", cleanup_state: "PENDING" } }, 202);
+    await flush();
+    queue.take("GET", "/ui/api/tasks/task-b").resolve(new Response("{}", { status: 503 }));
+    queue.reply("GET", "/ui/api/tasks/task-b/attempts", { attempts: [attemptB] });
+    queue.reply("GET", "/ui/api/tasks/task-b/messages", { messages: [] });
+    queue.reply("GET", "/ui/api/tasks/task-b/events", { events: [] });
+    await flush();
+    expect(screen.getByRole("status").textContent).toContain("Attempt attempt-b1: cancellation is pending");
+  });
+});
+
+describe("continuation identity across re-selection (review P3)", () => {
+  it("keeps the draft and its idempotency key when the operator selects another task and comes back", async () => {
+    const queue = installBrowserFakes();
+    const taskC = { ...taskB, id: "task-c", objective: "Objective of task C" };
+    const attemptC = { ...attemptB, id: "attempt-c1" };
+    const taskD = { ...taskA, id: "task-d", objective: "Objective of task D" };
+    render(<App />);
+    await flush();
+    queue.reply("GET", "/ui/api/tasks", { tasks: [taskC, taskD] });
+    await flush();
+    replyDetail(queue, taskC, [attemptC]);
+    await flush();
+    fireEvent.change(screen.getByLabelText("Continue this attempt"), { target: { value: "please also run the tests" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send continuation" }));
+    await flush();
+    queue.take("POST", "/ui/api/tasks/task-c/turns").reject(new TypeError("Failed to fetch"));
+    await flush();
+
+    fireEvent.click(screen.getByRole("button", { name: /Objective of task D/ }));
+    await flush();
+    replyDetail(queue, taskD, []);
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: /Objective of task C/ }));
+    await flush();
+    replyDetail(queue, taskC, [attemptC]);
+    await flush();
+
+    expect((screen.getByLabelText("Continue this attempt") as HTMLTextAreaElement).value).toBe("please also run the tests");
+    fireEvent.click(screen.getByRole("button", { name: "Send continuation" }));
+    await flush();
+    const turns = queue.requests.filter((request) => request.method === "POST" && request.url === "/ui/api/tasks/task-c/turns");
+    expect(turns).toHaveLength(2);
+    expect(JSON.parse(turns[1].body!).idempotency_key).toBe(JSON.parse(turns[0].body!).idempotency_key);
+    expect(JSON.parse(turns[1].body!)).toMatchObject({ attempt_id: "attempt-c1", body: "please also run the tests" });
+  });
+});
+
+describe("continuation delivered while another task is shown (review round 2)", () => {
+  it("clears the delivered draft and key for the task the request was made for", async () => {
+    const queue = installBrowserFakes();
+    const taskE = { ...taskB, id: "task-e", objective: "Objective of task E" };
+    const attemptE = { ...attemptB, id: "attempt-e1" };
+    const taskF = { ...taskA, id: "task-f", objective: "Objective of task F" };
+    render(<App />);
+    await flush();
+    queue.reply("GET", "/ui/api/tasks", { tasks: [taskE, taskF] });
+    await flush();
+    replyDetail(queue, taskE, [attemptE]);
+    await flush();
+    fireEvent.change(screen.getByLabelText("Continue this attempt"), { target: { value: "deliver me once" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send continuation" }));
+    await flush();
+
+    fireEvent.click(screen.getByRole("button", { name: /Objective of task F/ }));
+    await flush();
+    replyDetail(queue, taskF, []);
+    await flush();
+    queue.reply("POST", "/ui/api/tasks/task-e/turns", { id: "turn-1", task_id: "task-e", attempt_id: "attempt-e1", idempotency_key: "k", state: "DELIVERED" }, 202);
+    await flush();
+
+    fireEvent.click(screen.getByRole("button", { name: /Objective of task E/ }));
+    await flush();
+    replyDetail(queue, taskE, [attemptE]);
+    await flush();
+    expect((screen.getByLabelText("Continue this attempt") as HTMLTextAreaElement).value).toBe("");
+    expect(pendingContinuationFor("task-e")).toBeUndefined();
+  });
+});
+
+describe("pending continuation store bound", () => {
+  afterEach(() => resetPendingContinuations());
+  it("evicts the oldest draft-only entries but never one holding an unconfirmed key", () => {
+    const intent = (taskID: string) => ({ taskID, attemptID: "a", body: "b", key: `k-${taskID}` });
+    savePendingContinuation("keyed-0", { draft: "b", intent: intent("keyed-0") });
+    for (let i = 0; i < MAX_PENDING_CONTINUATIONS + 5; i++) savePendingContinuation(`draft-${i}`, { draft: `d${i}` });
+    expect(pendingContinuationCount()).toBe(MAX_PENDING_CONTINUATIONS);
+    expect(pendingContinuationFor("keyed-0")?.intent?.key).toBe("k-keyed-0");
+    expect(pendingContinuationFor("draft-0")).toBeUndefined();
+    expect(pendingContinuationFor(`draft-${MAX_PENDING_CONTINUATIONS + 4}`)?.draft).toBe(`d${MAX_PENDING_CONTINUATIONS + 4}`);
+
+    resetPendingContinuations();
+    for (let i = 0; i < MAX_PENDING_CONTINUATIONS + 3; i++) savePendingContinuation(`keyed-${i}`, { draft: "b", intent: intent(`keyed-${i}`) });
+    savePendingContinuation("draft-only", { draft: "x" });
+    expect(pendingContinuationCount()).toBe(MAX_PENDING_CONTINUATIONS + 3);
+    expect(pendingContinuationFor("keyed-0")?.intent).toBeDefined();
+    expect(pendingContinuationFor("draft-only")).toBeUndefined();
+  });
+});

@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import { ControllerError, createTask, listTasks } from "./api/controller";
 import type { Task } from "./types";
 import TaskDetail from "./components/TaskDetail";
@@ -13,6 +13,23 @@ function makeIdempotencyKey(): string {
   return `ui-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
+type TaskForm = typeof initialForm;
+
+export interface SubmissionIntent {
+  readonly form: TaskForm;
+  readonly key: string;
+}
+
+// One composed submission keeps one idempotency key: a resubmit after a lost
+// reply or an outage reuses it, so the Controller returns the task it already
+// created. Changed content, or a confirmed success, starts a new submission.
+export function submissionIntentFor(current: SubmissionIntent | undefined, form: TaskForm): SubmissionIntent {
+  if (current && current.form.repository === form.repository && current.form.base_ref === form.base_ref && current.form.objective === form.objective) return current;
+  return { form: { ...form }, key: makeIdempotencyKey() };
+}
+
+const unknownOutcomeMessage = "The outcome is unknown: the task may have been created. Submitting the same form again checks the same request.";
+
 export default function App() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [selectedID, setSelectedID] = useState<string>();
@@ -22,6 +39,7 @@ export default function App() {
   const [form, setForm] = useState(initialForm);
   const [creating, setCreating] = useState(false);
   const [createdMessage, setCreatedMessage] = useState<string>();
+  const submission = useRef<SubmissionIntent | undefined>(undefined);
 
   useEffect(() => {
     let active = true;
@@ -46,14 +64,19 @@ export default function App() {
     setCreating(true);
     setError(undefined);
     setCreatedMessage(undefined);
+    const intent = submissionIntentFor(submission.current, form);
+    submission.current = intent;
     try {
-      const task = await createTask({ ...form, idempotency_key: makeIdempotencyKey() });
+      const task = await createTask({ ...intent.form, idempotency_key: intent.key });
+      if (submission.current === intent) submission.current = undefined;
       setTasks((current) => [task, ...current.filter((item) => item.id !== task.id)]);
       setSelectedID(task.id);
       setForm(initialForm);
       setCreatedMessage("Task submitted. Start an attempt from the task detail view.");
     } catch (cause: unknown) {
-      setError(cause instanceof ControllerError ? cause : new ControllerError(0, "Could not submit task."));
+      if (!(cause instanceof ControllerError)) setError(new ControllerError(0, unknownOutcomeMessage, "unavailable"));
+      else if (cause.errorClass === "unavailable") setError(new ControllerError(cause.status, unknownOutcomeMessage, cause.errorClass));
+      else setError(cause);
     } finally {
       setCreating(false);
     }
@@ -103,7 +126,7 @@ export default function App() {
             {!loading && tasks.length > 0 && <ul className="task-list" role="list">{tasks.map((task) => <li key={task.id}><button type="button" className={task.id === selectedID ? "task-row is-selected" : "task-row"} onClick={() => setSelectedID(task.id)}><span className="task-row-main"><strong>{task.objective}</strong><span>{task.repository} · {task.base_ref}</span></span><span className={`state state-${task.state.toLowerCase()}`}>{stateLabel(task.state)}</span></button></li>)}</ul>}
           </div>
 
-          {selectedID ? <TaskDetail taskID={selectedID} onTaskChanged={updateTask} /> : <aside className="task-detail-panel"><p className="state-message">Select a task to inspect its event timeline and continuation controls.</p></aside>}
+          {selectedID ? <TaskDetail key={selectedID} taskID={selectedID} onTaskChanged={updateTask} /> : <aside className="task-detail-panel"><p className="state-message">Select a task to inspect its event timeline and continuation controls.</p></aside>}
         </section>
 
         <section id="new-task" className="new-task-section" aria-labelledby="new-task-title">
