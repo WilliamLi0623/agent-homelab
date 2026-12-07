@@ -539,8 +539,8 @@ func staticFixture(t *testing.T) string {
 	must(os.WriteFile(filepath.Join(root, "codex.html"), []byte("<title>sessions</title>"), 0o644))
 	must(os.MkdirAll(filepath.Join(root, "assets"), 0o755))
 	must(os.WriteFile(filepath.Join(root, "assets", "app-123.js"), []byte("js"), 0o644))
-	must(os.MkdirAll(filepath.Join(root, "docs"), 0o755))
-	must(os.WriteFile(filepath.Join(root, "docs", "index.html"), []byte("nested index"), 0o644))
+	must(os.MkdirAll(filepath.Join(root, "guide"), 0o755))
+	must(os.WriteFile(filepath.Join(root, "guide", "index.html"), []byte("nested index"), 0o644))
 	must(os.WriteFile(filepath.Join(root, ".env"), []byte("dotfile-content"), 0o644))
 	must(os.MkdirAll(filepath.Join(root, ".git"), 0o755))
 	must(os.WriteFile(filepath.Join(root, ".git", "config"), []byte("dotdir-content"), 0o644))
@@ -572,7 +572,7 @@ func TestUIBFFStaticServerRefusesListingsDotfilesAndEscapes(t *testing.T) {
 			t.Errorf("%s served: %d %q", refused, code, body)
 		}
 	}
-	for path, want := range map[string]string{"/": "<title>console</title>", "/codex.html": "<title>sessions</title>", "/assets/app-123.js": "js", "/docs/": "nested index", "/inside-link.js": "js"} {
+	for path, want := range map[string]string{"/": "<title>console</title>", "/codex.html": "<title>sessions</title>", "/assets/app-123.js": "js", "/guide/": "nested index", "/inside-link.js": "js"} {
 		if code, body := get(path); code != http.StatusOK || body != want {
 			t.Errorf("%s = %d %q, want %q", path, code, body, want)
 		}
