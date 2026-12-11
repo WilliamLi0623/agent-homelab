@@ -121,8 +121,8 @@ function TaskConsole() {
 
         <section className="metric-row" aria-label={t("console.summary.label")}>
           <div><span className="metric-label">{t("console.summary.visible")}</span><strong className="metric-value">{format.number(tasks.length)}</strong></div>
-          <div><span className="metric-label">{t("console.summary.active")}</span><strong className="metric-value">{format.number(active)}</strong></div>
-          <div><span className="metric-label">{t("console.summary.attention")}</span><strong className="metric-value">{format.number(attention)}</strong></div>
+          <div><span className="metric-label">{t("console.summary.active")}</span><strong className="metric-value">{format.number(active)}</strong><span className="metric-hint">{t("console.summary.activeHint")}</span></div>
+          <div><span className="metric-label">{t("console.summary.attention")}</span><strong className="metric-value">{format.number(attention)}</strong><span className="metric-hint">{t("console.summary.attentionHint")}</span></div>
         </section>
 
         <section id="tasks" className="workspace-grid">

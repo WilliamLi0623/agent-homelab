@@ -90,6 +90,7 @@ function settleDeliveredContinuation(taskID: string, intent: ContinuationIntent)
 
 export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
   const { t, format } = useI18n();
+  const localiseNotice = useLocalisedNotice();
   const [task, setTask] = useState<Task>();
   const [attempts, setAttempts] = useState<TaskAttempt[]>([]);
   const [messages, setMessages] = useState<TaskMessage[]>([]);
@@ -283,8 +284,9 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
         setBody((current) => current.trim() === message ? "" : current);
       }
       if (target.id !== currentTaskID.current) return;
-      const shownState = stateKey("continuation", result.state);
-      setNotice(result.state === "UNKNOWN" ? { key: "detail.continuationUnknown" } : { key: "detail.continuationState", params: { state: shownState ? `${t.message({ key: shownState })} (${result.state})` : result.state } });
+      // The state code is stored, not its label, so the notice follows a
+      // later language change.
+      setNotice(result.state === "UNKNOWN" ? { key: "detail.continuationUnknown" } : { key: "detail.continuationState", params: { state: result.state } });
     } catch (cause: unknown) {
       if (target.id === currentTaskID.current) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "error.task.continuationFailed"));
       return;
@@ -301,7 +303,7 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
     <aside className="task-detail-panel" aria-labelledby="detail-title">
       <div className="section-heading"><div><p className="eyebrow">{t("detail.eyebrow")}</p><h2 id="detail-title">{task.objective}</h2></div><StateBadge kind="task" code={task.state} /></div>
       {error && <div className="notice notice-error" role="alert"><span>{t.message({ key: error.messageKey })}</span>{error.status > 0 && <code className="notice-code">{`${error.status} ${error.errorClass}`}</code>}</div>}
-      {notice && <div className="notice notice-success" role="status">{t.message(notice)}</div>}
+      {notice && <div className="notice notice-success" role="status">{t.message(localiseNotice(notice))}</div>}
       <dl className="detail-list"><div><dt>{t("detail.repository")}</dt><dd>{task.repository}</dd></div><div><dt>{t("detail.baseRef")}</dt><dd>{task.base_ref}</dd></div><div><dt>{t("detail.execution")}</dt><dd>{task.execution_class}</dd></div><div><dt>{t("detail.taskId")}</dt><dd className="mono">{task.id}</dd></div></dl>
 
       <section className="detail-section" aria-labelledby="attempts-title"><div className="subsection-heading"><h3 id="attempts-title">{t("detail.attempts")}</h3><span className="muted-label">{format.number(attempts.length)}</span></div>
@@ -319,6 +321,18 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
       <div className="guarded-actions"><button className="button button-quiet" disabled={working || terminalTaskStates.has(task.state)} onClick={() => void cancelCurrentAttempt()}>{t("common.cancel")}</button><button className="button button-quiet" disabled={working || !["FAILED", "BLOCKED", "CANCELLED"].includes(task.state)} onClick={() => void retryShownTask()}>{t("common.retry")}</button></div>
     </aside>
   );
+}
+
+// A continuation-state notice carries the raw state code; it is shown as
+// "label (CODE)" in the active language.
+function useLocalisedNotice() {
+  const { t } = useI18n();
+  return (notice: Message): Message => {
+    if (notice.key !== "detail.continuationState" || typeof notice.params?.state !== "string") return notice;
+    const code = notice.params.state;
+    const key = stateKey("continuation", code);
+    return { key: notice.key, params: { state: key ? `${t.message({ key })} (${code})` : code } };
+  };
 }
 
 // The worker's failure tokens: a translated label when the token is known,

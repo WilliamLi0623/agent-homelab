@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { useI18n, type I18n } from "../i18n/context";
 import type { RoutingStatus } from "./types";
 
@@ -28,7 +29,14 @@ function routeDescription(status: RoutingStatus, { t }: I18n): string {
 
 export default function StatusSummary({ status }: { status: RoutingStatus }) {
   const i18n = useI18n();
-  const { t, format } = i18n;
+  const { t } = i18n;
+  // Re-render once a minute so the relative reading time does not go stale.
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (!status.observed_at) return undefined;
+    const timer = setInterval(() => setTick((tick) => tick + 1), 60_000);
+    return () => clearInterval(timer);
+  }, [status.observed_at]);
   const label = status.mode === "normal" ? t("status.mode.normal") : status.mode === "quota_fallback" ? t("status.mode.fallback") : t("status.mode.unknown");
   return (
     <section className="route-summary" aria-label={t("status.label")}>
@@ -45,7 +53,7 @@ export default function StatusSummary({ status }: { status: RoutingStatus }) {
       </div>
       <div className="route-summary__generation">
         <span className="field-label">{t("status.generation")}</span>
-        <strong>{format.number(status.generation)}</strong>
+        <strong>{status.generation}</strong>
       </div>
     </section>
   );

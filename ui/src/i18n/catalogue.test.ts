@@ -69,6 +69,41 @@ describe("message catalogues", () => {
   });
 });
 
+describe("state labels that must not look alike", () => {
+  // In-progress versus done, and a count of all active states versus the
+  // one RUNNING badge: each group must render as distinct labels.
+  const groups: (keyof typeof en)[][] = [
+    ["session.connection.connected", "session.connection.connecting", "session.connection.reconnecting"],
+    ["console.summary.active", "state.task.RUNNING"],
+    ["session.entry.sending", "session.entry.complete", "session.entry.unknown"],
+    ["state.attempt.STARTING", "state.attempt.RUNNING", "state.attempt.COMPLETED"],
+    ["state.continuation.PENDING", "state.continuation.DELIVERED", "state.continuation.REJECTED", "state.continuation.UNKNOWN"],
+    ["state.task.QUEUED", "state.task.DISPATCHED", "state.task.RUNNING", "state.task.SUCCEEDED", "state.task.BLOCKED", "state.task.FAILED"],
+  ];
+  it.each(SUPPORTED_LOCALES)("%s keeps each group distinct", (locale) => {
+    const t = createTranslator(locale);
+    for (const group of groups) {
+      const labels = group.map((key) => t.message({ key }).replace(/…$/, ""));
+      expect(new Set(labels).size, `${locale}: ${labels.join(" / ")}`).toBe(group.length);
+    }
+  });
+
+  it("never says the Controller schedules: Hermes Kanban schedules, the Controller executes", () => {
+    for (const [key, value] of Object.entries(en)) {
+      for (const [, text] of forms(value as MessageValue)) {
+        if (/schedul/i.test(text)) expect(text, key).toMatch(/Hermes Kanban schedules/);
+        expect(text, key).not.toMatch(/Controller (owns|handles|decides|schedules)/);
+      }
+    }
+  });
+
+  it("uses the agreed Japanese connection labels", () => {
+    const t = createTranslator("ja");
+    expect(t("session.connection.connected")).toBe("接続済み");
+    expect(t("session.connection.connecting")).toBe("接続中…");
+  });
+});
+
 describe("translator", () => {
   it("interpolates named placeholders and formats numbers for the locale", () => {
     expect(createTranslator("en")("detail.attemptNumber", { number: 1234 })).toBe("Attempt 1,234");

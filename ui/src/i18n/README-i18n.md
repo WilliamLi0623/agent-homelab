@@ -50,9 +50,12 @@ Controller. Show a translated label next to the raw code (see `StateBadge`).
    table.
 2. Create `<tag>.ts` that `satisfies Catalogue` and register it in
    `catalogues` in `translate.ts`.
-3. Add a column to `GLOSSARY.md` and a `:lang(<tag>)` font stack in
-   `src/styles.css` (local fonts only; the Content-Security-Policy forbids
-   web-font downloads).
+3. Add a column to `GLOSSARY.md`, a `:lang(<tag>)` font stack in
+   `src/styles.css` (the region's own families first, `system-ui` and
+   `sans-serif` last; local fonts only, because the Content-Security-Policy
+   forbids web-font downloads), and the tag to the tracking reset there.
+   `css-cascade.test.ts` checks the stack order and that the reset outranks
+   the sessions stylesheet, which loads later.
 4. Exclude the new catalogue in `hardcoded-strings.test.ts`.
 
 ## Glossary rule

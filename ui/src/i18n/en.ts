@@ -11,7 +11,6 @@ export const en = {
   "common.cancel": "Cancel",
   "common.retry": "Retry",
   "common.dismiss": "Dismiss",
-  "common.rawCode": "Code",
 
   // Task console page
   "console.documentTitle": "Codex Task Console",
@@ -28,8 +27,10 @@ export const en = {
   "console.error.heading": "Could not complete that request.",
   "console.summary.label": "Task summary",
   "console.summary.visible": "Visible tasks",
-  "console.summary.active": "Active",
+  "console.summary.active": "In progress",
   "console.summary.attention": "Needs attention",
+  "console.summary.attentionHint": "Failed or blocked",
+  "console.summary.activeHint": "Dispatched, running, validating or publishing",
   "console.list.eyebrow": "Durable records",
   "console.list.title": "Recent tasks",
   "console.list.total": { one: "{count} total", other: "{count} total" },
@@ -41,12 +42,12 @@ export const en = {
   "console.form.repositoryPlaceholder": "owner/repository",
   "console.form.baseRef": "Base ref",
   "console.form.workerRole": "Worker role",
-  "console.form.workerRoleAutomatic": "Automatic (Codex quota state)",
+  "console.form.workerRoleAutomatic": "Automatic (set by the Controller)",
   "console.form.objective": "Objective",
   "console.form.objectivePlaceholder": "Describe the change and the evidence you expect.",
   "console.form.submitting": "Submitting…",
   "console.form.submit": "Submit task",
-  "console.form.helper": "The Controller owns scheduling, worker allocation, and provider routing.",
+  "console.form.helper": "Hermes Kanban schedules tasks; the Controller executes them, allocates the worker and applies the configured provider route.",
   "console.created": "Task submitted. Start an attempt from the task detail view.",
 
   // Task detail panel
