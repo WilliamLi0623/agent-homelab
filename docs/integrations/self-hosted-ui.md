@@ -55,9 +55,10 @@ The build writes two pages to `ui/dist`: `index.html` (task console) and
 `codex.html` (Codex Sessions).
 Production deployment can set `TASK_UI_STATIC_DIR` (or `--static-dir`) so the BFF
 serves the generated `ui/dist` directory as static files, or use another private
-static file server. Only `/ui/api` requires the BFF bearer token; static files
-are served to any `GET` or `HEAD` without authentication
-(`cmd/task-ui-bff/main.go:102-109`), so put them behind the same private proxy.
+static file server. Only `/ui/api` requires authentication (the BFF bearer
+token, or a verified Cloudflare Access token in Access mode); static files are
+served to any `GET` or `HEAD` without authentication, so put them behind the
+same private proxy or Access application.
 
 ## BFF configuration
 
@@ -70,6 +71,12 @@ TASK_UI_CONTROLLER_URL=http://127.0.0.1:18080
 TASK_UI_AUTH_TOKEN=<operator token>
 TASK_UI_CONTROLLER_TOKEN=<optional bearer sent to the Controller>
 TASK_UI_STATIC_DIR=/var/lib/codex-task-ui
+# Optional, see "Cloudflare Access mode" below:
+TASK_UI_PUBLIC_ORIGIN=https://console.example.invalid
+TASK_UI_ACCESS_TEAM_DOMAIN=<team-domain>
+TASK_UI_ACCESS_AUD=<64-hex application audience tag>
+TASK_UI_ACCESS_ALLOWED_EMAILS=<optional comma-separated e-mail allowlist>
+TASK_UI_ACCESS_ALLOW_SERVICE_TOKENS=<unset, or 1>
 ```
 
 The flags are `--listen`, `--controller`, `--operator-token`, `--controller-token`
@@ -79,10 +86,141 @@ must be an `http` or `https` URL. `TASK_UI_CONTROLLER_TOKEN` is sent as
 routes do not check it today (finding B17; [security](../security.md)), so it adds
 no protection until Controller request authentication is implemented.
 
-`TASK_UI_AUTH_TOKEN` is required. The browser must not receive this token. A
-private reverse proxy or an authenticated operator gateway should inject the
-BFF `Authorization: Bearer ...` header for an authorized request. The static
-UI itself uses same-origin `/ui/api` requests and embeds no secret (no non-test file under `ui/src` reads a token).
+`TASK_UI_AUTH_TOKEN` is required. The browser must not receive this token, and
+it cannot send it: the static UI uses same-origin `/ui/api` requests, embeds no
+secret and has no token input (no non-test file under `ui/src` reads a token).
+The bearer token is for non-browser clients on the BFF's loopback port. Do not
+make a proxy inject it for browser traffic (audit finding F1): every client
+that reaches that proxy would act as the operator. Browsers authenticate
+through Cloudflare Access mode instead.
+
+### Cross-site request checks
+
+A request authorized by Access, and a bearer request that carries a browser
+marker (`Origin` or `Sec-Fetch-Site`), must have a same-site shape or it is
+refused with `403 {"error":"cross_site_request_refused"}`:
+
+- a state-changing method (`POST` and anything other than `GET`/`HEAD`/`OPTIONS`)
+  needs `Origin` exactly equal to `TASK_UI_PUBLIC_ORIGIN`, `Sec-Fetch-Site`
+  absent or `same-origin`, and `Content-Type: application/json` (parameters such
+  as `charset` allowed). This blocks the `text/plain` "simple request" a
+  third-party page could send without a CORS preflight;
+- a `GET` (including the event stream) needs `Sec-Fetch-Site` absent,
+  `same-origin` or `none`, and any `Origin` it carries must equal
+  `TASK_UI_PUBLIC_ORIGIN`.
+
+A bearer client without browser markers (for example `curl` on the loopback
+port) is unaffected. The BFF sends no CORS headers at all and never reflects
+`Origin`.
+
+## Cloudflare Access mode
+
+Owner decision 2026-12-11 (F1, option B): the browser authenticates with
+Cloudflare Access in front of the tunnel hostname, and the BFF verifies the
+token Access issues. Below, `<team-domain>` is the Access team domain shown in
+Zero Trust settings: your team name followed by Cloudflare's `cloudflareaccess`
+dot `com` suffix (spelled out here because the repository's hygiene check admits
+only example host names). Access mode is on when both `TASK_UI_ACCESS_TEAM_DOMAIN`
+and `TASK_UI_ACCESS_AUD` are set; setting only one refuses start-up.
+
+| Variable | Value |
+| --- | --- |
+| `TASK_UI_ACCESS_TEAM_DOMAIN` | the Access team domain `<team-domain>` (an `https://` prefix is accepted; no other scheme, path, user, port, query or further subdomain) |
+| `TASK_UI_ACCESS_AUD` | the application's Application Audience (AUD) tag, 64 hexadecimal characters |
+| `TASK_UI_PUBLIC_ORIGIN` | the console's exact public origin, for example `https://console.example.invalid`; required in Access mode |
+| `TASK_UI_ACCESS_ALLOWED_EMAILS` | optional comma-separated e-mail allowlist enforced by the BFF in addition to the Access policy; compared case-insensitively |
+| `TASK_UI_ACCESS_ALLOW_SERVICE_TOKENS` | optional; `1` accepts Access service tokens. Refused at start-up together with an allowlist; default refuses them |
+
+None of these values is a secret; they are deployment configuration and belong
+in the BFF's environment file, never in the repository.
+
+### What the BFF checks
+
+Following Cloudflare's Zero Trust documentation (Identity, Authorization
+cookie: "Validate JWTs" and "Application token", read 2026-12-11), a `/ui/api` request without the bearer token is authorized when it carries
+exactly one `Cf-Access-Jwt-Assertion` header holding a token that:
+
+- is a compact JWS of at most 8 KiB with `alg` exactly `RS256` and a `kid`; a
+  `jku`, `x5u`, `jwk`, `x5c`, `x5t` or `crit` header is refused;
+- verifies against the key with that `kid` from
+  `https://<team-domain>/cdn-cgi/access/certs` (its `keys` member, JWKS);
+- has `iss` equal to `https://<team-domain>`, `aud` containing the
+  configured tag, `type` equal to `app`, an `exp` in the future and `iat`/`nbf`
+  (when present) not in the future, each with at most 60 s clock leeway;
+- names a user (`email` present, no `common_name`), on the allowlist when one is
+  set. A service token (`common_name`, no `email`) is refused unless
+  `TASK_UI_ACCESS_ALLOW_SERVICE_TOKENS=1` and no allowlist is set.
+
+The `CF_Authorization` cookie is never read. The header is added by Cloudflare's
+edge to each request it lets through; a cookie is ambient browser state that a
+browser also attaches to requests another site causes, so accepting it would
+reopen the cross-site problem. Every failed check gives the same
+`401 {"error":"access_session_required"}`; the console shows "Your Cloudflare
+Access session expired. Reload the page." for it and for a redirect from the
+edge (`ui/src/api/controller.ts`).
+
+Signing keys are cached in memory. An unknown `kid` (key rotation) causes a
+refresh, but at most one certificate fetch per 30 s however many invented kids
+arrive; concurrent requests wait for the fetch in flight. Keys are refreshed
+hourly; if a refresh fails the last good keys stay in use for at most 24 h, then
+the BFF fails closed. Before keys have ever loaded it fails closed (401). The
+fetch uses its own client: TLS 1.2 or newer, 10 s timeout, 64 KiB response cap,
+no redirects, RSA keys of 2048 to 8192 bits only. Structural and claim checks
+run before any key lookup, so malformed tokens never trigger a fetch.
+
+The BFF forwards no `Cf-Access-*` header, cookie, `Origin` or client
+`Authorization` header to the Controller; the Controller sees only the BFF's own
+`TASK_UI_CONTROLLER_TOKEN`. Each authenticated state-changing request is logged
+once with the method, the quoted route and the verified e-mail (or service-token
+name, or "operator bearer token"); token and cookie values are never logged.
+
+### Deploy
+
+1. In Cloudflare Zero Trust, create a self-hosted Access application for the
+   console hostname (for example `console.example.invalid`) with a policy that
+   allows only the operators. Keep the tunnel route for that hostname pointing
+   at the BFF's loopback listener.
+2. From the application's overview copy the Application Audience (AUD) tag, and
+   note the team domain (`<team-domain>`).
+3. Add to `/etc/codex/task-ui-bff.env`: `TASK_UI_ACCESS_TEAM_DOMAIN`,
+   `TASK_UI_ACCESS_AUD`, `TASK_UI_PUBLIC_ORIGIN` (the console's https origin) and,
+   optionally, `TASK_UI_ACCESS_ALLOWED_EMAILS`. Keep the listener on loopback.
+4. Restart: `systemctl restart codex-task-ui-bff`. A configuration error stops
+   start-up with a message naming the variable (`journalctl -u codex-task-ui-bff`).
+   The unit's outbound network access must reach the team domain over HTTPS.
+
+### Verify without printing tokens
+
+- Open the console in a browser: Access asks for a login, then the task list
+  loads. Creating a task logs one line naming your e-mail and the route.
+- Without a session, `curl -s -o /dev/null -w '%{http_code}\n'
+  https://console.example.invalid/ui/api/tasks` returns the edge's redirect or
+  block, not `200`.
+- On the host, `curl -s -o /dev/null -w '%{http_code}\n'
+  http://127.0.0.1:8081/ui/api/tasks` returns `401`. Do not paste a token from
+  the browser into a command line or log.
+
+### Roll back
+
+Remove `TASK_UI_ACCESS_TEAM_DOMAIN` and `TASK_UI_ACCESS_AUD` (and the allowlist
+and service-token variables) from the environment file and restart. The BFF is
+then bearer-only again; the browser console stops working through the tunnel
+(every API call is `401`), which is safe. Keep the Access application in front
+of the hostname or remove the tunnel route.
+
+### What Access mode does not protect
+
+- Anyone who can reach the BFF's listener directly bypasses the edge. Keep it
+  on loopback (the default `127.0.0.1:8081`) behind the tunnel; a bearer client
+  on the host, and any local process that can read the environment file, is
+  not subject to Access.
+- The bearer token remains valid alongside Access tokens.
+- The BFF trusts Cloudflare's signing keys for the team domain. Whoever can
+  administer the Access application or the Cloudflare account can admit users.
+- An expired Access session makes the event stream reconnect in the background
+  (an `EventSource` cannot report the edge's redirect); the next API call shows
+  the session message.
+- The Controller's own routes still have no per-user authentication (B17).
 
 The systemd unit (`deploy/systemd/codex-task-ui-bff.service`) runs as `codex-ui`
 with `EnvironmentFile=-/etc/codex/task-ui-bff.env`, applies process hardening,

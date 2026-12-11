@@ -3,7 +3,7 @@ import type { ContinuationResult, CreateTaskInput, Task, TaskAttempt, TaskEvent,
 const API_ROOT = "/ui/api";
 const WORKER_MODEL_PROFILE: WorkerModelProfile = "worker";
 
-export type ControllerErrorClass = "auth" | "upstream-auth" | "not-found" | "conflict" | "too-large" | "intake-paused" | "unavailable" | "request";
+export type ControllerErrorClass = "auth" | "access-session" | "upstream-auth" | "not-found" | "conflict" | "too-large" | "intake-paused" | "unavailable" | "request";
 
 export class ControllerError extends Error {
   readonly status: number;
@@ -21,10 +21,13 @@ export class ControllerError extends Error {
 // body is ignored, so no upstream text reaches the page.
 export const INTAKE_PAUSED_REASON = "intake_paused";
 export const CONTROLLER_AUTH_FAILED_REASON = "controller_auth_failed";
+// The BFF's one 401 reason in Cloudflare Access mode.
+export const ACCESS_SESSION_REQUIRED_REASON = "access_session_required";
 
 function classifyStatus(status: number, reason?: string): ControllerErrorClass {
   if (status === 503 && reason === INTAKE_PAUSED_REASON) return "intake-paused";
   if (status === 502 && reason === CONTROLLER_AUTH_FAILED_REASON) return "upstream-auth";
+  if (status === 401 && reason === ACCESS_SESSION_REQUIRED_REASON) return "access-session";
   if (status === 401 || status === 403) return "auth";
   if (status === 404) return "not-found";
   if (status === 409) return "conflict";
@@ -35,6 +38,7 @@ function classifyStatus(status: number, reason?: string): ControllerErrorClass {
 
 const safeMessages: Record<ControllerErrorClass, string> = {
   auth: "This console is not authorized.",
+  "access-session": "Your Cloudflare Access session expired. Reload the page.",
   "upstream-auth": "The console backend is not authorized at the Controller.",
   "not-found": "The requested task was not found.",
   conflict: "The operation conflicts with the current task state.",
@@ -62,6 +66,9 @@ export async function controllerErrorFor(response: Response): Promise<Controller
 async function requestJSONWithStatus<T>(path: string, init?: RequestInit): Promise<{ data: T; status: number }> {
   const response = await fetch(`${API_ROOT}${path}`, {
     credentials: "same-origin",
+    // The BFF never redirects an API call; a redirect comes from the edge
+    // (an expired Cloudflare Access session sends one to the login page).
+    redirect: "manual",
     ...init,
     headers: {
       Accept: "application/json",
@@ -69,6 +76,7 @@ async function requestJSONWithStatus<T>(path: string, init?: RequestInit): Promi
       ...init?.headers,
     },
   });
+  if (response.type === "opaqueredirect") throw new ControllerError(401, safeMessages["access-session"], "access-session");
   if (!response.ok) throw await controllerErrorFor(response);
   return { data: (await response.json()) as T, status: response.status };
 }

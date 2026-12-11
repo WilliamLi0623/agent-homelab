@@ -30,6 +30,17 @@ Required environment (`cmd/controller/config.go:34-48`): `PROXMOX_BASE_URL`, `PR
 
 If the required environment is incomplete, the Controller still starts, with no dispatcher: `GET /v1/ready` returns `503` and attempts cannot be routed; it refuses to start only when `CODEX_SESSION_OPERATOR_TOKEN` or `CODEX_TASK_RECOVERY_OPERATOR_TOKEN` is set while the environment is invalid (`cmd/controller/main.go:103-109`). `CODEX_ROUTING_STATE_TOKEN` is not part of that check: with an invalid environment and a valid routing token the Controller still starts, `ready` is `503` and the routing-state routes answer. `GET /v1/health` is always `200` and `GET /v1/ready` is `200` only when a dispatcher is configured (`internal/api/server.go:1012-1018`). With a valid environment, attempt creation additionally needs a complete route configuration, otherwise `POST /v1/tasks/{id}/attempts` returns `503` (`internal/api/server.go:697-702`, `cmd/controller/config.go:207-233`). The 3000–3899 range, the reserved IDs and the 3900–3902 template range are fixed in code (`cmd/controller/config.go:17-20`, `cmd/controller/main.go:80`).
 
+## Task UI backend
+
+`cmd/task-ui-bff` listens on loopback (`127.0.0.1:8081` by default) and proxies
+an allowlist of `/ui/api` routes to the Controller. Non-browser clients use the
+`TASK_UI_AUTH_TOKEN` bearer token. Browsers reach it through the tunnel hostname
+only with Cloudflare Access mode (`TASK_UI_ACCESS_TEAM_DOMAIN`,
+`TASK_UI_ACCESS_AUD`, `TASK_UI_PUBLIC_ORIGIN`), in which the BFF verifies the
+Access token itself and refuses cross-site request shapes. Never let a proxy
+inject the bearer token for browser traffic. Deployment, verification, rollback
+and limits: [self-hosted task UI](integrations/self-hosted-ui.md#cloudflare-access-mode).
+
 ## Worker runtime gate
 
 `cmd/agentd` is the headless worker entrypoint. It requires non-empty,

@@ -110,6 +110,11 @@ type uiConfig struct {
 	OperatorToken          string
 	ControllerServiceToken string
 	StaticDirectory        string
+	// PublicOrigin is the console's exact public origin; state-changing
+	// browser requests must come from it.
+	PublicOrigin string
+	// Access enables Cloudflare Access verification when non-nil.
+	Access *accessSettings
 	// limits defaults to defaultUILimits() when left zero.
 	limits uiLimits
 	// upstreamClient replaces the dedicated Controller client in tests only.
@@ -187,7 +192,11 @@ func loadUIConfig(getenv func(string) string, flagListen, flagController, flagOp
 	if staticDirectory == "" {
 		staticDirectory = strings.TrimSpace(getenv("TASK_UI_STATIC_DIR"))
 	}
-	return uiConfig{ListenAddress: listen, ControllerURL: controllerURL, OperatorToken: operator, ControllerServiceToken: service, StaticDirectory: staticDirectory, limits: defaultUILimits()}, nil
+	access, publicOrigin, err := loadAccessSettings(getenv)
+	if err != nil {
+		return uiConfig{}, err
+	}
+	return uiConfig{ListenAddress: listen, ControllerURL: controllerURL, OperatorToken: operator, ControllerServiceToken: service, StaticDirectory: staticDirectory, PublicOrigin: publicOrigin, Access: access, limits: defaultUILimits()}, nil
 }
 
 func validatePrivateAddress(address string) error {
@@ -227,6 +236,7 @@ type uiHandler struct {
 	eventStreams  chan struct{}
 	proxiedCalls  chan struct{}
 	staticHandler http.Handler
+	access        *accessVerifier
 }
 
 func newUIHandler(config uiConfig) http.Handler {
@@ -239,6 +249,9 @@ func newUIHandler(config uiConfig) http.Handler {
 		limits:       limits,
 		eventStreams: make(chan struct{}, limits.maxEventStreams),
 		proxiedCalls: make(chan struct{}, limits.maxProxiedRequests),
+	}
+	if config.Access != nil {
+		handler.access = newAccessVerifier(config.Access)
 	}
 	if config.upstreamClient != nil {
 		handler.apiClient = safehttp.NoRedirect(config.upstreamClient)
@@ -259,15 +272,29 @@ func (h *uiHandler) ServeHTTP(writer http.ResponseWriter, request *http.Request)
 		return
 	}
 	writer.Header().Set("Cache-Control", "no-store")
-	if !authorizedUIRequest(request, h.config.OperatorToken) {
+	principal, ok := h.authenticate(request)
+	if !ok {
 		writer.Header().Set("WWW-Authenticate", "Bearer")
+		if h.access != nil {
+			// One fixed body: it never says which check failed.
+			writeUIError(writer, http.StatusUnauthorized, accessSessionRequiredReason)
+			return
+		}
 		writeUIError(writer, http.StatusUnauthorized, "UI authorization required")
+		return
+	}
+	if !h.sameSiteRequest(request, principal) {
+		writeUIError(writer, http.StatusForbidden, crossSiteRefusedReason)
 		return
 	}
 	upstreamPath, ok := allowlistedControllerPath(request.Method, request.URL.Path)
 	if !ok {
 		writeUIError(writer, http.StatusNotFound, "UI route not found")
 		return
+	}
+	if isStateChanging(request.Method) {
+		// Audit: who changed what. Never a token, cookie or header value.
+		log.Printf("task UI BFF: %s %q by %s", request.Method, request.URL.Path, principal)
 	}
 	if request.Method == http.MethodGet && strings.HasSuffix(upstreamPath, "/events/stream") {
 		if !tryAcquire(h.eventStreams) {

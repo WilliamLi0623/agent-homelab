@@ -141,5 +141,16 @@ describe("controller error classes (F4, F9, F12)", () => {
     await expect(listTasks()).rejects.toMatchObject({ errorClass: "upstream-auth", message: "The console backend is not authorized at the Controller." });
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: "UI authorization required" }), { status: 401 })));
     await expect(listTasks()).rejects.toMatchObject({ errorClass: "auth", message: "This console is not authorized." });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: "access_session_required" }), { status: 401 })));
+    await expect(listTasks()).rejects.toMatchObject({ errorClass: "access-session", message: "Your Cloudflare Access session expired. Reload the page." });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: "access_session_required" }), { status: 403 })));
+    await expect(listTasks()).rejects.toMatchObject({ errorClass: "auth", message: "This console is not authorized." });
+  });
+
+  it("treats an edge redirect (expired Access session) as a session error and never follows it", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ type: "opaqueredirect", ok: false, status: 0 } as Response);
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(listTasks()).rejects.toMatchObject({ errorClass: "access-session", message: "Your Cloudflare Access session expired. Reload the page." });
+    expect(fetchMock).toHaveBeenCalledWith("/ui/api/tasks", expect.objectContaining({ redirect: "manual" }));
   });
 });
