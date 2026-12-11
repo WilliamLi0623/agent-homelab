@@ -1,3 +1,4 @@
+import type { MessageKey } from "../i18n/types";
 import type { ContinuationResult, CreateTaskInput, Task, TaskAttempt, TaskEvent, TaskMessage, WorkerModelProfile } from "../types";
 
 const API_ROOT = "/ui/api";
@@ -5,15 +6,19 @@ const WORKER_MODEL_PROFILE: WorkerModelProfile = "worker";
 
 export type ControllerErrorClass = "auth" | "access-session" | "upstream-auth" | "not-found" | "conflict" | "too-large" | "intake-paused" | "unavailable" | "request";
 
+// The error carries a message key, never a sentence: the view translates it
+// into the active language. `message` is the key too, for logs and tests.
 export class ControllerError extends Error {
   readonly status: number;
   readonly errorClass: ControllerErrorClass;
+  readonly messageKey: MessageKey;
 
-  constructor(status: number, message: string, errorClass: ControllerErrorClass = classifyStatus(status)) {
-    super(message);
+  constructor(status: number, messageKey: MessageKey, errorClass: ControllerErrorClass = classifyStatus(status)) {
+    super(messageKey);
     this.name = "ControllerError";
     this.status = status;
     this.errorClass = errorClass;
+    this.messageKey = messageKey;
   }
 }
 
@@ -36,16 +41,16 @@ function classifyStatus(status: number, reason?: string): ControllerErrorClass {
   return "request";
 }
 
-const safeMessages: Record<ControllerErrorClass, string> = {
-  auth: "This console is not authorized.",
-  "access-session": "Your Cloudflare Access session expired. Reload the page.",
-  "upstream-auth": "The console backend is not authorized at the Controller.",
-  "not-found": "The requested task was not found.",
-  conflict: "The operation conflicts with the current task state.",
-  "too-large": "The request is too large to send.",
-  "intake-paused": "Task intake is paused by the operator.",
-  unavailable: "The Controller is temporarily unavailable.",
-  request: "The request could not be completed.",
+export const safeMessages: Readonly<Record<ControllerErrorClass, MessageKey>> = {
+  auth: "error.controller.auth",
+  "access-session": "error.controller.accessSession",
+  "upstream-auth": "error.controller.upstreamAuth",
+  "not-found": "error.controller.notFound",
+  conflict: "error.controller.conflict",
+  "too-large": "error.tooLarge",
+  "intake-paused": "error.intakePaused",
+  unavailable: "error.controller.unavailable",
+  request: "error.request",
 };
 
 async function errorReason(response: Response): Promise<string | undefined> {
@@ -176,7 +181,7 @@ export async function cancelTask(taskID: string, expectedAttemptID?: string, ide
       (expectedAttemptID !== undefined && c.attempt_id !== expectedAttemptID) ||
       !["PENDING", "UNKNOWN", "DONE"].includes(c.cleanup_state) ||
       !((status === 200 && c.state === "SETTLED") || (status === 202 && pendingStates.has(c.state)))) {
-    throw new ControllerError(502, "The Controller returned an unverified cancellation response.");
+    throw new ControllerError(502, "error.controller.unverifiedCancellation");
   }
   // A cold request may race the creation of the first attempt. Retain the same
   // key once the Controller tells us the precise attempt it accepted.

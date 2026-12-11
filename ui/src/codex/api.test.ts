@@ -98,17 +98,17 @@ describe("local Codex session API", () => {
 
   it("does not expose an upstream error body in the UI error", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("secret prompt and token", { status: 503 })));
-    await expect(getRoutingStatus()).rejects.toMatchObject({ message: "The local Codex session service is unavailable." });
+    await expect(getRoutingStatus()).rejects.toMatchObject({ messageKey: "error.session.unavailable" });
   });
 });
 
 describe("session API error classes (F4, F9)", () => {
   it("shows a paused intake and an oversized request as their own messages", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: "intake_paused" }), { status: 503 })));
-    await expect(listSessions()).rejects.toMatchObject({ status: 503, message: "Task intake is paused by the operator." });
+    await expect(listSessions()).rejects.toMatchObject({ status: 503, messageKey: "error.intakePaused" });
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 413 })));
-    await expect(listSessions()).rejects.toMatchObject({ status: 413, message: "The request is too large to send." });
+    await expect(listSessions()).rejects.toMatchObject({ status: 413, messageKey: "error.tooLarge" });
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 503 })));
-    await expect(listSessions()).rejects.toMatchObject({ status: 503, message: "The local Codex session service is unavailable." });
+    await expect(listSessions()).rejects.toMatchObject({ status: 503, messageKey: "error.session.unavailable" });
   });
 });

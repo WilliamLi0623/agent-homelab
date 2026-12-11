@@ -19,6 +19,9 @@ export interface TaskEventHandlers {
   onError?(error: Error): void;
 }
 
+// A fixed code, translated by the view; no sentence is built here.
+export const MALFORMED_EVENT = "malformed_event";
+
 export type EventSourceFactory = (url: string) => EventSourceLike;
 
 const terminalEvents = new Set(["task.succeeded", "task.failed", "task.blocked", "task.cancelled", "attempt.COMPLETED", "attempt.PROVIDER_FAILED", "attempt.EXECUTION_FAILED", "attempt.VALIDATION_FAILED", "attempt.CANCELLED"]);
@@ -37,7 +40,7 @@ export function subscribeToTaskEvents(taskID: string, handlers: TaskEventHandler
     try {
       event = JSON.parse(raw.data) as TaskEvent;
     } catch {
-      handlers.onError?.(new Error("The event stream returned malformed JSON."));
+      handlers.onError?.(new Error(MALFORMED_EVENT));
       return;
     }
     const nextID = event.id || raw.lastEventId || "";

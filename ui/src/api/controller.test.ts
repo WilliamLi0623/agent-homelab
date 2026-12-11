@@ -27,7 +27,7 @@ describe("controller client", () => {
     await expect(createTask({ repository: "owner/repo", base_ref: "main", objective: "test", idempotency_key: "ui-1" })).rejects.toMatchObject({
       status: 503,
       errorClass: "unavailable",
-      message: "The Controller is temporarily unavailable.",
+      messageKey: "error.controller.unavailable",
     } satisfies Partial<ControllerError>);
   });
 
@@ -115,7 +115,7 @@ describe("controller error classes (F4, F9, F12)", () => {
     await expect(createTask({ repository: "owner/repo", base_ref: "main", objective: "test", idempotency_key: "ui-1" })).rejects.toMatchObject({
       status: 503,
       errorClass: "intake-paused",
-      message: "Task intake is paused by the operator.",
+      messageKey: "error.intakePaused",
     });
   });
 
@@ -123,7 +123,7 @@ describe("controller error classes (F4, F9, F12)", () => {
     for (const body of [JSON.stringify({ error: "Controller operation failed" }), "not json", JSON.stringify({ error: "intake_paused" })]) {
       const status = body.includes("intake_paused") ? 500 : 503;
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body, { status })));
-      await expect(listTasks()).rejects.toMatchObject({ errorClass: "unavailable", message: "The Controller is temporarily unavailable." });
+      await expect(listTasks()).rejects.toMatchObject({ errorClass: "unavailable", messageKey: "error.controller.unavailable" });
     }
   });
 
@@ -132,25 +132,25 @@ describe("controller error classes (F4, F9, F12)", () => {
     await expect(createTask({ repository: "owner/repo", base_ref: "main", objective: "x", idempotency_key: "ui-1" })).rejects.toMatchObject({
       status: 413,
       errorClass: "too-large",
-      message: "The request is too large to send.",
+      messageKey: "error.tooLarge",
     });
   });
 
   it("separates the BFF's own Controller credential failure from the operator's", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: "controller_auth_failed" }), { status: 502 })));
-    await expect(listTasks()).rejects.toMatchObject({ errorClass: "upstream-auth", message: "The console backend is not authorized at the Controller." });
+    await expect(listTasks()).rejects.toMatchObject({ errorClass: "upstream-auth", messageKey: "error.controller.upstreamAuth" });
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: "UI authorization required" }), { status: 401 })));
-    await expect(listTasks()).rejects.toMatchObject({ errorClass: "auth", message: "This console is not authorized." });
+    await expect(listTasks()).rejects.toMatchObject({ errorClass: "auth", messageKey: "error.controller.auth" });
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: "access_session_required" }), { status: 401 })));
-    await expect(listTasks()).rejects.toMatchObject({ errorClass: "access-session", message: "Your Cloudflare Access session expired. Reload the page." });
+    await expect(listTasks()).rejects.toMatchObject({ errorClass: "access-session", messageKey: "error.controller.accessSession" });
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: "access_session_required" }), { status: 403 })));
-    await expect(listTasks()).rejects.toMatchObject({ errorClass: "auth", message: "This console is not authorized." });
+    await expect(listTasks()).rejects.toMatchObject({ errorClass: "auth", messageKey: "error.controller.auth" });
   });
 
   it("treats an edge redirect (expired Access session) as a session error and never follows it", async () => {
     const fetchMock = vi.fn().mockResolvedValue({ type: "opaqueredirect", ok: false, status: 0 } as Response);
     vi.stubGlobal("fetch", fetchMock);
-    await expect(listTasks()).rejects.toMatchObject({ errorClass: "access-session", message: "Your Cloudflare Access session expired. Reload the page." });
+    await expect(listTasks()).rejects.toMatchObject({ errorClass: "access-session", messageKey: "error.controller.accessSession" });
     expect(fetchMock).toHaveBeenCalledWith("/ui/api/tasks", expect.objectContaining({ redirect: "manual" }));
   });
 });
