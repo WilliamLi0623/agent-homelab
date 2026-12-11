@@ -1,71 +1,103 @@
+**English** · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
+
 # Agent Homelab
 
-An experimental homelab for isolated, headless coding tasks. Under
-[D40](docs/design/controller-kanban-boundary-owner-decision-20261110.md), Hermes
-Kanban owns the task record, priority and control. The Controller alone
-executes. Hermes reaches it at task level through the existing MCP gateway.
-Each card attempt maps to one Controller task, and Kanban mirrors the
-Controller's execution state. The connection remains undeployed. The D38
-`homelab-ops-mcp`, forced-command `homelab-run-agent` and W12 worker path is
-frozen and preserved.
+Agent Homelab is an experimental, self-hosted control plane for running headless
+coding agents on a single Proxmox VE host. Each coding task runs in its own
+short-lived container: the Controller clones a worker from a template, runs the
+agent there under a narrow, per-attempt protocol, collects the result as a Git
+bundle and releases the worker. Scheduling and prioritization belong to Hermes
+Kanban; execution belongs to the Controller alone.
 
-This repository is a **work in progress and not yet a turnkey reproducible install**.
-The replication plan is being designed. Source code, templates and datasets do
-not establish live deployment acceptance.
+> **Status: work in progress.** This is not a turnkey install, and no release is
+> supported. See [Project status](#project-status) for what works today.
 
-## Implementation and deployment status
+## Architecture
 
-This matrix describes the checked-in tree. Canonical decisions, tasks and gates
-are recorded in [current state](docs/CURRENT_STATE.md).
+```mermaid
+flowchart LR
+    kanban["Hermes Kanban<br/>(scheduling)"] -->|"tasks"| gateway["MCP gateway"]
+    gateway --> controller["Controller<br/>(execution)"]
+    console["Task console<br/>(behind Cloudflare Access)"] --> bff["Task UI backend"]
+    bff --> controller
+    controller -->|"clone / release"| proxmox["Proxmox VE"]
+    controller -->|"Kubernetes Job"| k3s["K3s server"]
+    proxmox --> worker["Worker container<br/>(K3s agent)"]
+    k3s --> worker
+    controller <-->|"worker protocol"| worker
+```
 
-| Status | Component or evidence | What is established |
-| --- | --- | --- |
-| Frozen D38 source | [Ops MCP server](cmd/homelab-ops-mcp/main.go) and [ops package](internal/opsmcp/) | Local stdio MCP transport, worker lifecycle and run tools, journal v3 attempts and historical completion receipts, reconciliation, audit and platform adapters are present with source tests. Worker reconciliation can continue never-submitted config/boot steps after confirmed predecessor readback. Deployed enforcement and end-to-end execution remain unverified. |
-| Frozen D38 templates | [Hermes template files](deploy/hermes/README.md) | Planner, scheduler and runner templates share the checked ops input contract. The VM101 runner template is dormant: no tools, no dispatcher entry and a zero run limit. These are template artifacts, not an installed Hermes service. |
-| Implemented in this repository | [Scheduler evaluation datasets](docs/evals/noncontroller-scheduler/README.md) | Routing, planner decomposition, planner anomaly and injection JSONL datasets and a documented scoring method are present. Datasets do not establish evaluation acceptance. |
-| Frozen D38 source | [Forced-command run agent](cmd/homelab-run-agent/) | The Ops server has a guarded native start path with full request binding, projects versioned native events and verifies independent custody receipts for settlement. Direct calls to the exported `ForcedSSH` adapter refuse execution. Filtered `tail_run` output remains untrusted. Installed enforcement and runtime readiness remain unverified. See the [P3 integration contract](cmd/homelab-ops-mcp/README.md#p3-integration-and-production-custody-x5). |
-| Implemented in this repository | [Scheduler evaluation scorer](cmd/homelab-eval-score/) | Scorer source is present alongside the datasets. Source presence does not establish evaluation acceptance, installation or runtime readiness. |
-| Implemented in this repository | [Offline provisioning preflight](docs/provisioning/prerequisites.md) | Verifies explicit manifests and supplied artifact, recipe and notice bytes without downloading or installing. A `ready` result establishes offline consistency, not provenance authenticity or install readiness; C-07 remains partial. |
-| Frozen D38 recovery contract | [Coordinated recovery](docs/runbooks/noncontroller-recovery.md) | The no-Controller backup/restore boundary and synthetic checks are documented. All RC-1 through RC-7 acceptance cells remain open. |
-| Source controls plus reported live reset deployment and scoped acceptance | [Self-hosted CI](docs/ci-runner-hardening.md) and [runner reset/egress](docs/runbooks/runner-reset-egress.md) | Trusted-actor gates, a hosted status aggregate, supported race/umask/profile checks, witness, egress and host reset are present. The earlier live reset's four-run step 8 exercise was accepted on 2026-10-20 per the supplied task. The newer STUCK-stop policy is source-only pending deployment acceptance. A01/C-01 remains open. |
-| Decided direction; connection undeployed | [Hermes card-to-Controller task mapping](docs/design/hermes-controller-card-task-mapping.md) | Draft for owner review. Connection requires R1–R5 to pass the merge gate, settlement of 18 legacy UNKNOWN rows, and verification of the Controller's Proxmox token scope. |
+Target design: the Hermes connection is not yet in place (see
+[Project status](#project-status)).
 
-The [board's October 19 checkpoint](docs/CURRENT_STATE.md) records live host
-reset, the #82 redeploy and four step 8 runs: successful first/second jobs,
-an intentionally failed job and a cancelled job whose Worker exited before
-reset. The supplied DOCSREF task records acceptance on **2026-10-20**.
-These are reported observations on one runner, not fresh live probes here or
-proof of required-check enforcement, strict per-job isolation or whole-main
-approval.
+- **Hermes Kanban** keeps what is to be done, its priority and its record. It
+  reaches the Controller at task level through the MCP gateway: one card
+  attempt corresponds to one Controller task, and the card mirrors the
+  Controller's execution state.
+- **The Controller** ([`cmd/controller`](cmd/controller/)) owns execution
+  state. It alone creates and releases workers, starts and cancels runs and
+  collects results. It does not push branches or open pull requests.
+- **Workers** are short-lived Proxmox LXC containers cloned from a template.
+  Each runs a nested K3s agent that joins the cluster; the Controller then
+  starts one Kubernetes Job on that node for the attempt. Workers use VMIDs in
+  the range 3000–3899, and templates use 3900–3902.
+- **The worker protocol** ([`internal/workerprotocol`](internal/workerprotocol/))
+  binds each attempt to a versioned execution specification (repository, base
+  commit, branch, validation command). Control requests are authenticated per
+  attempt, and the result comes back as a size-limited Git bundle that the
+  Controller verifies and keeps.
+- **The task console** ([`ui/`](ui/)) is an operator and diagnostic UI served
+  through the task UI backend ([`cmd/task-ui-bff`](cmd/task-ui-bff/)). In the
+  supported design the console sits behind an identity-aware proxy (Cloudflare
+  Access). The backend listens on loopback by default and, in Access mode,
+  verifies the Access token itself.
 
-In the current source, reaching the dirty/busy deferral limit durably latches
-**STUCK** and attempts one graceful stop of the managed runner. After confirmed
-stop, automation leaves it stopped and refuses further reset/restart work until
-owner recovery; an uncertain stop retains pending state and is never retried
-automatically. The latch alone does not prove the runner stopped and cannot
-prevent an external restart or reboot. See the
-[STUCK policy and recovery limits](docs/runbooks/runner-reset-egress.md#stuck-one-managed-service-stop-then-owner-recovery).
-Deployment of this newer policy remains unverified; broader admission while
-DIRTY and **A01/C-01 remain OPEN**.
+The boundary between scheduling and execution is recorded in the
+[owner decision](docs/design/controller-kanban-boundary-owner-decision-20261110.md)
+and the [card-to-task mapping](docs/design/hermes-controller-card-task-mapping.md).
+[docs/architecture.md](docs/architecture.md) has more detail and lists the
+superseded documents of earlier designs.
 
-Current work and gates:
+## Project status
 
-- Review the D40 mapping and gateway gaps, and satisfy the revival,
-  reconciliation and token-scope gates before connecting Hermes.
-- Verify Hermes credential and network isolation, the restricted toolsets,
-  and end-to-end read-back and settlement on the D40 path before acceptance.
-- Obtain owner-authorized STUCK-stop deployment evidence and close the remaining
-  admission, required-check enforcement, lost-contact and isolation acceptance
-  gaps. The four-run reset exercise does not close those gates.
-- Publication, visibility changes and release tags require owner authorization and
-  applicable identity, signature, hygiene, review and acceptance checks.
+What exists today:
 
-## Build and source checks
+- The Controller, MCP gateway, task UI backend, worker agent and task console
+  are implemented in this repository with source tests.
+- A build from `main` runs in the maintainer's homelab and is being brought
+  into service step by step.
 
-Start with [CONTRIBUTING.md](CONTRIBUTING.md) and the
-[source bootstrap guide](docs/development/bootstrap.md). No model login or
-private infrastructure is needed for the synthetic source checks. From the
-repository root, run the merge gate required by [AGENTS.md](AGENTS.md):
+What is not yet connected or proven:
+
+- The Controller has not yet completed an end-to-end task on the current build.
+- Hermes Kanban is not yet connected to the Controller.
+
+Earlier designs are frozen and kept for reference: a worker path without a
+Controller (`homelab-ops-mcp`, `homelab-run-agent`) and older Session tooling.
+The project's canonical status, decisions and open gates are in
+[docs/CURRENT_STATE.md](docs/CURRENT_STATE.md).
+
+## Requirements
+
+To build and test the source you need no homelab, provider login or credential:
+
+- Go (`go.mod` declares 1.22; CI uses 1.24)
+- Git, Bash and standard Unix utilities
+- Python 3; some contract tests also need `PyYAML` from
+  [`tests/requirements.txt`](tests/requirements.txt)
+- OpenSSH `ssh-keygen` (used by local test fixtures)
+- Node.js 22 and npm, for the task console
+
+Linux-only behavior needs a Linux run. Running the system itself additionally
+needs a Proxmox VE host, a K3s cluster, a worker template and private
+deployment configuration; this repository does not yet provide a reproducible
+install for them.
+
+## Quick start
+
+### Build and test
+
+From the repository root, run the merge gate:
 
 ```sh
 go build ./...
@@ -75,73 +107,75 @@ git diff --check
 bash scripts/check-public-hygiene.sh
 ```
 
-UI changes also require `npm --prefix ui ci --no-audit --no-fund`,
-`npm --prefix ui test -- --run` and `npm --prefix ui run build`.
-Changes under `scripts/` also require `bash scripts/test-check-scripts.sh`.
-The bootstrap guide lists tool prerequisites and cache/temp settings; Linux-only
-behavior needs a Linux run. Source checks do not prove deployment acceptance.
+Run the Python contract tests (install
+[`tests/requirements.txt`](tests/requirements.txt) first; a full run takes
+several minutes):
 
-## Source map
+```sh
+python3 -B scripts/run-python-contracts.py
+```
 
-| Area | Entry points |
+Changes under `scripts/` also run `bash scripts/test-check-scripts.sh`. The
+[source bootstrap guide](docs/development/bootstrap.md) covers prerequisites,
+offline module caches and temporary-directory settings.
+
+### Task console
+
+```sh
+npm --prefix ui ci --no-audit --no-fund
+npm --prefix ui test -- --run
+npm --prefix ui run build
+npm --prefix ui run dev
+```
+
+The development server listens on port 4173 and proxies `/ui/api` to a task UI
+backend on `127.0.0.1:8081`. The backend's Cloudflare Access settings are in
+the [Cloudflare Access mode](docs/integrations/self-hosted-ui.md#cloudflare-access-mode)
+section of the self-hosted UI guide.
+
+## Repository layout
+
+| Path | Contents |
 | --- | --- |
-| Controller execution and task gateway | `cmd/controller`, `internal/api`, `cmd/mcp-gateway`, `internal/mcp` |
-| Frozen D38 worker operations and native execution | `cmd/homelab-ops-mcp`, `internal/opsmcp`, `cmd/homelab-run-agent` |
-| Hermes integration | [D40 mapping design](docs/design/hermes-controller-card-task-mapping.md) and [architecture](docs/architecture.md) |
-| Offline evaluation | `cmd/homelab-eval-score`, `internal/evalscore`, [datasets and scorer contract](docs/evals/noncontroller-scheduler/SCORING.md) |
-| Authenticated standalone Responses bridge | `cmd/responses-bridge`, `internal/responsesbridge`, [caller and upstream contract](cmd/responses-bridge/README.md) |
-| Provisioning and recovery contracts | `tools/provisioning`, `tests/contracts`, [prerequisites](docs/provisioning/prerequisites.md), [recovery](docs/runbooks/noncontroller-recovery.md) |
-| CI policy and runner hardening | `.github/workflows/ci.yml`, `scripts/check-ci-runner-policy.sh`, `deploy/runner`, `tests/ci` |
+| `cmd/controller`, `internal/api`, `internal/orchestrator` | Controller: task API, execution state, observation loop |
+| `internal/capacity`, `internal/executor` | Worker creation on Proxmox and Kubernetes Jobs on K3s |
+| `cmd/agentd`, `internal/workerprotocol`, `internal/workercontrol` | Worker agent and the Controller–worker protocol |
+| `cmd/mcp-gateway`, `internal/mcp` | MCP gateway (task-level tools) |
+| `cmd/task-ui-bff`, `ui/` | Task UI backend and the React task console |
+| `cmd/responses-bridge` | Authenticated standalone Responses API bridge |
+| `cmd/homelab-ops-mcp`, `cmd/homelab-run-agent` | Frozen worker path without a Controller (preserved) |
+| `deploy/` | Service units, K3s, Hermes and runner material |
+| `tools/`, `tests/` | Offline provisioning tools and Python contract tests |
+| `docs/` | Architecture, design records, runbooks and the [project board](docs/CURRENT_STATE.md) |
 
-[W12 operator runbook](docs/runbooks/w12-operator-runbook.md), [receipt templates](docs/runbooks/w12-receipt-templates.md) and [gates and OPEN items](docs/runbooks/w12-gates-and-open-items.md) preserve the frozen D38 procedure. W12 live steps are on hold.
+Component READMEs under `cmd/`, `deploy/`, `tools/`, `tests/` and `docs/` hold
+the operator reference.
 
-For independent review, immutable artifacts and installation evidence, use the
-[release checklist](docs/release-checklist.md). No release or production use is
-established by this overview.
+## Security model
 
-## Responsibility boundaries
+These are design rules; their enforcement on a running deployment has not yet
+been verified.
 
-- **Hermes Kanban and its profiles** decompose and prioritize cards, control
-  admission and retry, and record mirrored execution state.
-- **The Controller** owns execution state and alone provisions workers, starts
-  and cancels runs, collects results, and releases workers.
-- **The D40 platform boundary** relies on the gateway principal and tool
-  allowlist, the Controller's scoped Proxmox token, worker VMID range, per-run
-  isolation and deployment-configured limits. Hermes holds only the gateway
-  credential for execution.
+- The platform, not an agent prompt, limits what an agent can touch: a
+  restricted Proxmox token and resource pool, the fixed worker VMID range,
+  per-attempt credentials and isolation, and deployment-configured limits.
+- Workers must not receive a Proxmox credential, hypervisor SSH key, host
+  mount or Docker socket. For execution, Hermes holds only the gateway
+  credential: no Proxmox token, Kubernetes credential or worker SSH key.
+- An operation whose outcome is unknown (`UNKNOWN`) is settled by reading back
+  the authoritative record, never by repeating it.
+- Credentials and real hostnames or addresses never enter the repository.
+  Examples use documentation values such as `192.0.2.0/24` and
+  `example.invalid`.
 
-An `UNKNOWN` outcome requires read-back from the authoritative record and
-reconciliation before any further mutation. Configuration examples use
-documentation placeholders. Deployment values and credentials belong in
-private runtime configuration.
+Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md),
+which also lists what must never be committed.
 
-## Preserved deployment material
+## Contributing
 
-The historical Controller and Session instructions describe the earlier
-deployment. D39 lifted the Controller freeze for the designated revival lane.
-The checked-in `cmd/controller` and `cmd/agentd` now refuse
-startup by default, before flags, configuration, stores or listeners. The
-[frozen audit disposition](docs/migration/frozen-audit-disposition-2026-10-14.md#legacy-go-executable-guard-n02)
-documents the owner's explicit break-glass opt-in, retained defects and reuse
-prohibitions. This source guard does not stop already-running or older binaries;
-a binary rebuilt with modified source can bypass it. LXC210 and its database
-are preserved.
-
-The preserved material includes the [Controller source](cmd/controller/), the old
-[MCP gateway](cmd/mcp-gateway/), [task UI BFF](cmd/task-ui-bff/) and
-[routing agent](cmd/codex-routing-agent/), the [Session UI](cmd/codex-session-ui/)
-and [Session artifact installer](cmd/codex-artifact-install/), the [legacy service units](deploy/systemd/)
-and [bootstrap scripts](deploy/bootstrap/), including the V2 rebuild and V3
-migration entry points.
-
-The [security guide](docs/security.md), [deployment guide](docs/deployment.md),
-[operations guide](docs/operations.md), [recovery guide](docs/recovery.md),
-[Hermes integration's legacy section](docs/integrations/hermes.md#superseded-hermes-to-controller-integration-notes),
-[ChatGPT MCP app integration](docs/integrations/chatgpt-mcp-app.md) and
-[self-hosted UI integration](docs/integrations/self-hosted-ui.md) describe the
-earlier deployment. The architecture and Hermes integration guides also
-preserve the superseded D38 worker design.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before you
+start. Every change passes the merge gate above, and commits are signed.
 
 ## License
 
-See [LICENSE](LICENSE).
+[MIT](LICENSE)

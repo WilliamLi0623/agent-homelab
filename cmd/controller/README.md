@@ -100,6 +100,13 @@ lines that name the variables only.
 
 ## Start and stop
 
+Before anything else, `main` exits 1 unless `HOMELAB_LEGACY_EXECUTABLE_UNFREEZE`
+holds the owner's break-glass value; `cmd/agentd` has the same guard. The value,
+the owner's opt-in and the retained defects are in the
+[frozen audit disposition](../../docs/migration/frozen-audit-disposition-2026-10-14.md#legacy-go-executable-guard-n02).
+The guard is a source check: it does not stop an already-running or older
+binary, and a binary rebuilt from modified source bypasses it.
+
 The Controller binds its listen address first and logs `controller listening`
 only after the bind succeeds; a bind failure refuses startup before SQLite,
 Session startup reconciliation or the observation loop. On `SIGTERM` or
