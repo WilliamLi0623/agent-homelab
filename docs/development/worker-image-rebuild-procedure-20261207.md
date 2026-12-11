@@ -1,6 +1,12 @@
 # Worker image rebuild and activation procedure (2026-12-07)
 
-Status: **procedure only. Nothing in this document has been executed.** It
+Status: **revision 2026-12-11 (section 0).** The 2026-12-07 version was
+executed on 2026-12-07/08 (B1-B8, A1-A6) and its image failed every task at
+the first execution proof (S9) on 2026-12-11. Section 0 records the cause,
+the chosen fix and the new mandatory in-image gate; the sections below are
+changed in place where steps change (marked "rev. 2026-12-11"). Nothing of
+revision 2026-12-11 has been executed, and none of its owner decisions
+(D7-D12) is approved. The original status follows. It
 closes open question Q2 of
 `docs/development/controller-redeploy-from-main-plan-20261204.md` ("the plan")
 by recording how the current worker image was built and made available to the
@@ -45,6 +51,285 @@ Placeholders (in addition to those of the plan):
 `<new-commit>` is the deployed commit `0332343` (tree `be16ebb8…`), unless the
 owner names a later reviewed `main` commit; section 3 explains why the worker
 must match the deployed Controller.
+
+## 0. Revision 2026-12-11: the image's Git is too old
+
+### 0.1 Incident note
+
+The image built on 2026-12-07/08 with this procedure (`<new-commit>` =
+`40be8b4`, agentd `6815db4c…`, mirror pin `74ae5a3`) passed every check of
+sections 4-6 and worked at platform level in S9 (clone, first-boot import,
+Pod start, release), but the task failed in setup (`setup_failed`).
+
+- **Cause.** The image's only Git is Debian bookworm's
+  `1:2.39.5-0+deb12u3` (base layer 3). Since the changes after `b5fe833`
+  (included in `40be8b4`), the worker's source
+  acquisition (`internal/repositorysource`, `verifyCheckoutBudget` and the
+  checkout) runs `git --attr-source=<commit> …` whenever the pinned tree has a
+  `.gitattributes` file. `--attr-source` needs **Git >= 2.41**; Git 2.39
+  exits 129 ("unknown option"), which the code maps to a resource error and
+  then to `setup_failed`. The pinned commit has a `.gitattributes` file, so
+  every task fails. Reproduced offline in a rootfs assembled from the image's
+  own layers (read-only investigation of 2026-12-11).
+- **Why the checks missed it.** B2-B8 and A1b check archive structure,
+  hashes and the helper's own tests. The only Git they ran was the build
+  guest's (2.53), never the image's. No step executed a binary of the image.
+  Gate G (0.4) closes this gap: from now on the image's own `git` and
+  `codex-agentd` run before any live step.
+- Config cannot fix it: the worker's repository policy names one Git binary
+  (`GitBinary`, today `/usr/bin/git`), and that path holds the old Git in the
+  image.
+
+### 0.2 Git usage of the worker (what the new Git must support)
+
+Worker code at `40be8b4` (`cmd/agentd`, `internal/repositorysource`,
+`internal/workspace`, `internal/workerartifact`):
+
+| Use | Commands and options | Minimum Git |
+| --- | --- | --- |
+| Source fetch from the image's bare mirror (`file` transport, `protocol.allow=never` except `file`) | `init --bare --template= --object-format=`, `fetch --no-tags --no-write-fetch-head -- <mirror> <sha>`, `index-pack --verify --strict --max-input-size=`, `fsck --full --strict --no-reflogs`, `cat-file -t`, `rev-parse --verify` | 2.29 (`--object-format`) |
+| Checkout budget | `ls-tree -r -t -l -z --full-tree`, then per blob `--attr-source=<sha> cat-file --filters --path=<p> <oid>` | **2.41** (`--attr-source`) |
+| Checkout | `clone --template= --no-checkout --no-hardlinks`, `[--attr-source=<sha>] checkout --detach <sha> --`, `rev-parse --verify HEAD` | **2.41** |
+| Process environment | `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM`=`/dev/null`, `GIT_ATTR_NOSYSTEM`, `GIT_CONFIG_COUNT`/`KEY_n`/`VALUE_n`, `-c fetch.writeCommitGraph=false`, `pack.writeReverseIndex=false` | 2.32 (`GIT_CONFIG_GLOBAL`/`SYSTEM`) |
+| Result commit and export | `rev-parse --show-toplevel`, `add --all`, `diff --cached --quiet --exit-code`, `commit -m`, `rev-parse --verify HEAD^{commit}`; export into a new bare store with `protocol.allow=never` | old |
+
+- **Network transports are not used** by the worker: the only source is the
+  local mirror (`file`), every repository command sets `protocol.allow=never`
+  except the configured transport, and the export writes a local store. No
+  HTTP(S), SSH or credential helper is needed.
+- **A fetch from the local mirror runs `git-upload-pack` through `PATH`**
+  (Git prepends its exec path). Measured: with `git-upload-pack` absent from
+  `/usr/bin`, the checkout fails at once. The Git installation must therefore
+  provide `/usr/bin/git-upload-pack` (and, for consistency,
+  `git-receive-pack` and `git-upload-archive`).
+- **Path contract.** `GitBinary` must be an absolute, clean path to a regular
+  executable file (`trustedExecutable`). The Controller sends the worker
+  policy as a Secret byte-identical to its own worker policy file, which names
+  `/usr/bin/git`. The commit step, the export and every model tool that runs
+  `git` through `PATH=/usr/local/bin:/usr/bin:/bin` also find `/usr/bin/git`.
+  The new Git therefore **replaces `/usr/bin/git`** in the image; the policy
+  is not changed. No other Git (2.39 or any helper of it) may stay reachable
+  on `PATH` or in the exec path.
+- The Pod runs as the image's default user (root; the Job sets no security
+  context) and the mirror is owned by 0:0, so ownership checks
+  (`safe.directory`) do not apply; gate G runs with the same uid relation.
+- Other external programs on the configured (tool-loop) route: `/usr/bin/prlimit`
+  (util-linux 2.38.1, in the base) and `/bin/sh` (validation command). The
+  `codex` CLI is used only on the native route and for an optional version
+  probe at start.
+
+### 0.3 Options for Git >= 2.41 and the choice
+
+| Option | Finding (2026-12-11) | Verdict |
+| --- | --- | --- |
+| (a) Debian bookworm-backports `git` `.deb`s | The signed bookworm-backports index (InRelease verified with the base image's own Debian archive keyring) has **no `git` package**, and the snapshot archive lists no `~bpo12` Git ever. Trixie's `git` (`1:2.47.3-0+deb13u1`) depends on `libc6 >= 2.38`; the base has glibc 2.36. | Not available. Unpacking trixie `.deb`s would need trixie's glibc, that is a new base. |
+| (b) **Git built from the signed upstream tarball inside the image's own base rootfs** | Built offline (no network, `bwrap`) with the base's own compiler and headers, so it links only against libraries the image already has: `libc.so.6` (2.36), `libz.so.1` (1.2.13), `libpcre2-8.so.0` (10.42). Two builds in different directories gave identical files; the installed tree is 27 MB (40 MB raw layer, 20 MB gzip). In a rootfs assembled from the image's layers plus this layer, the real source checkout of `74ae5a3` passed in 5.3-6.6 s and of current `main` in 6.4-7.9 s on one CPU. | **Chosen.** |
+| (c) Newer base (Debian trixie variant of the base image) | Changes glibc, Python, Perl, every library and probably Node and the vendored `codex` tree of later layers; needs a new base image pulled from a registry (new supply-chain input, not offline) and re-validation of the codex CLI, the tool loop, nested runtime and all 12 base layers. | Rejected for this fix; a later, separate base refresh. |
+
+**Why (b).** It changes only Git, keeps the 12 base layers and the worker
+layer byte-identical, reuses the image's own toolchain (no ABI risk, no new
+library), verifies its input by the upstream maintainer's signature, builds
+without network and is reproducible. A static Git was considered and not
+chosen: static glibc programs warn on NSS lookups and gain nothing here,
+because the image already holds the exact libraries the dynamic build links
+against. `RUNTIME_PREFIX` is not needed, because the build uses the image's
+own prefix `/usr`.
+
+**Inputs (rev. 2026-12-11; the private facts file has the values measured
+on 2026-12-11).**
+
+| Input | Expected |
+| --- | --- |
+| Upstream tarball | `git-<git-version>.tar.xz` from the upstream Git release directory of the kernel archive (exact URL in the private facts file); `<git-version>` = the newest maintenance release on the day, **2.56.1** on 2026-12-11 (tarball sha256 `f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f`, decompressed tar sha256 `8e444d00f44965089dacdbac48a3768a8bf19850d198270f46559dc0309fc9ce`) |
+| Signature | `git-<git-version>.tar.sign` (detached signature over the **decompressed** tar) verifies with `gpgv` against the release manager's key, primary fingerprint `96E07AF25771955980DAD10020D04E5A713660A7` (Junio C Hamano), key file taken from the kernel archive's `pgpkeys` repository and its fingerprint compared before use. "Good signature" from that key is required; any other result stops. |
+| Build root | the rootfs assembled (G0) from the first 12 layers of the base archive (manifest `d2c1eecd…`): it holds `gcc-12`, `make`, the zlib and pcre2 headers. Layers 5-12 do not touch `/usr/bin` or `/usr/lib` (checked). |
+
+**Build (step BG, on `<build-guest>`, as the build user, in a tmpfs
+directory; no network inside the build):**
+
+```sh
+xz -dc git-<git-version>.tar.xz | gpgv --keyring ./release-key.gpg git-<git-version>.tar.sign -
+mkdir -m 0755 <bg>/src <bg>/out
+tar -xJf git-<git-version>.tar.xz -C <bg>/src --strip-components=1 --no-same-owner
+bwrap --ro-bind <build-root> / --bind <bg>/src /build --bind <bg>/out /out \
+  --dev /dev --proc /proc --tmpfs /tmp --unshare-all --die-with-parent --clearenv \
+  --setenv PATH /usr/bin:/bin --setenv LANG C --setenv LC_ALL C --setenv TZ UTC \
+  --setenv SOURCE_DATE_EPOCH 0 --setenv HOME /tmp --chdir /build \
+  /bin/sh -c 'make -j4 "$@" all strip && make "$@" DESTDIR=/out install' sh \
+  prefix=/usr gitexecdir=/usr/lib/git-core sysconfdir=/etc \
+  template_dir=/usr/share/git-core/templates \
+  NO_RUST=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 NO_TCLTK=1 NO_CURL=1 NO_EXPAT=1 \
+  NO_OPENSSL=1 USE_LIBPCRE2=1 SKIP_DASHED_BUILT_INS=1 NO_INSTALL_HARDLINKS=1 \
+  'CFLAGS=-O2 -g0 -ffile-prefix-map=/build=.' 'LDFLAGS=-Wl,--build-id=none'
+```
+
+(`<build-root>` needs empty `/build` and `/out` directories as mount points.)
+`NO_RUST` is required (Rust is on by default since 2.52 and the base has no
+Cargo); `NO_CURL`/`NO_EXPAT`/`NO_OPENSSL` leave out HTTP(S), which the worker
+does not use (0.2), so a task cannot reach a network remote with this Git;
+`SKIP_DASHED_BUILT_INS` keeps the installation small (no 150 copies of the
+binary). The build is run **twice** in two new directories; the tree
+manifests (one line per entry: type, mode, size, sha256, path; sorted) must
+be byte-identical, and `git --version` inside the build root must print
+`git version <git-version>`. The result: `usr/bin/git` (also as the regular
+file `usr/lib/git-core/git`), `git-shell`, `scalar`, the stubs that `NO_PERL`
+installs, `usr/lib/git-core/*` helpers and mergetools, templates and the
+bash completion; the three dashed `usr/bin/git-{receive-pack,upload-archive,upload-pack}`
+are symlinks to `git` in the install tree.
+
+**Git layer (step BL).** A new raw tar layer made from the install tree by
+the proposed helper `make_git_layer.py` (0.5): every entry 0:0, mtime 0,
+mode 0755/0644, sorted, PAX format; the three dashed symlinks become regular
+copies of `usr/bin/git`; directories `usr/lib/git-core` and
+`usr/share/git-core/templates` each carry the OCI opaque marker
+`.wh..wh..opq`, so **every file of the old Git's exec path and templates is
+hidden**; the four old `usr/bin/git*` files are replaced by name. Nothing
+else of the base changes (Debian's `dpkg` status still lists `git
+1:2.39.5`; that record is stale by design and is noted in the layer's
+receipt). Two runs must give the same layer sha256 (`<git-layer>`).
+
+The image then has **14 layers**: the 12 base layers, the Git layer
+(`<git-layer>`), and the worker layer. With `<new-commit>`, agentd and the
+mirror pin unchanged, B4's worker layer is byte-identical to the 2026-12-07
+worker layer (private facts file), which B5 checks by equality.
+
+### 0.4 Gate G: the image's own binaries, offline, before any live step
+
+Gate G runs on `<build-guest>` after B8 (or after B7 for the rootfs), with
+the derived archive, as the build user, in a tmpfs directory, **without a
+container runtime and without network**. It fails closed: any non-zero exit,
+missing output, unexpected output or exception stops the procedure, and no
+step of section 6 may start until every G step has passed on the exact
+archive (by sha256) that A1 transfers.
+
+| Step | What | Pass only if |
+| --- | --- | --- |
+| G0 | Assemble the rootfs from the **derived** archive: apply all 14 layers in manifest order, each layer blob re-hashed against its digest, OCI whiteouts and opaque markers applied, device nodes skipped (proposed `assemble_rootfs.py`, 0.5) | exit 0; the number of layers applied is 14; the rootfs's `/usr/local/bin/codex-agentd` sha256 = `<new-agentd>` |
+| G1 | `bwrap --ro-bind <rootfs> / --dev /dev --proc /proc --tmpfs /tmp --unshare-all --uid 0 --gid 0 --clearenv --setenv PATH /usr/bin:/bin /usr/bin/git --version` | prints exactly `git version <git-version>` and the parsed version is >= 2.41 |
+| G2 | Same sandbox: `/usr/bin/git --attr-source=<pin> --git-dir=<mirror> cat-file --filters --path=.gitattributes <pin>:.gitattributes` | exit 0, non-empty output (the old Git fails here with exit 129) |
+| G3 | Same sandbox: `ldd /usr/bin/git` | only `linux-vdso`, `libpcre2-8.so.0`, `libz.so.1`, `libc.so.6`, `ld-linux-x86-64.so.2`, each resolved inside the rootfs; no "not found" |
+| G4 | **No old Git reachable.** For every regular file named `git*` or `scalar` in `/usr/local/go/bin`, `/usr/local/sbin`, `/usr/local/bin`, `/usr/sbin`, `/usr/bin`, `/sbin`, `/bin`, `/usr/lib/git-core` and its subdirectories: its sha256 is one of the Git layer's file hashes | every such file passes; `/usr/bin/git-upload-pack` exists and equals `/usr/bin/git`; `/usr/lib/git-core` holds only the Git layer's files |
+| G5 | **Real source checkout through the worker's own code path.** With the self-test of 0.6 (preferred): `codex-agentd` self-test in the same sandbox with the policy fixture (a copy of the Controller guest's worker policy file, sha256 equal to the Secret's recorded value) and the image's pinned commit, `taskset -c 0` (one CPU, as the Pod's `KUBERNETES_CPU_LIMIT=1`), the policy's scratch root and a workspace parent as private tmpfs mounts | the one output line is `self-test: pass source_checkout <seconds>`, exit 0, and `<seconds>` <= 15 (half the policy's 30 s timeout). Run three times; record each time. |
+| G6 | Same as G5 with the **old** image (the rootfs of the 2026-12-07 image) | must fail with the reason `checkout_budget` (or, before the self-test exists, the harness's resource error): proves that G5 can fail |
+| G7 | Tools of the configured route, same sandbox: `/usr/bin/prlimit --version`, `/bin/sh -c 'test -f /etc/os-release'` | exit 0 each |
+
+Until the self-test of 0.6 exists in the shipped binary, G5/G6 may use an
+interim harness (D8): a small Go program compiled from the **same commit's**
+`internal/repositorysource` and `internal/workspace` packages that builds the
+same policy (`/usr/bin/git`, `/usr/bin/prlimit`, the scratch root, `file`
+transport, 30 s) and calls `repositorysource.New` and
+`workspace.PreparePinned`, printing only pass/fail and seconds. This was
+the method of the 2026-12-11 measurements. It proves the code path, not the
+shipped binary's entry point, so it is second best.
+
+What G cannot prove offline, and S9 still observes: containerd's own unpack
+of the opaque markers (overlayfs snapshotter on the worker node), the Pod's
+CPU quota as opposed to one pinned CPU, and the clone/import/release path.
+An optional live check after A2a (D10): `k3s ctr -n k8s.io images mount`
+of the new image on the K3s guest, read-only listing of
+`/usr/lib/git-core` and `chroot <mnt> /usr/bin/git --version`, then
+`images unmount --rm`; it needs its own intent and read-back and is not
+required.
+
+### 0.5 Helper change (v5) for review
+
+The reviewed helpers (1.2) cannot carry a Git layer: `check_layer` refuses
+every member outside the worker scope, and `derive_image.py` appends exactly
+one layer (B8's check expects 13). Proposed patch, to be reviewed like v4 (the
+helpers stay on `<build-guest>` until D11):
+
+1. **New `make_git_layer.py`** (standard library): `--tree <dir>
+   --git-version <v> --output <tar>`; refuses an existing output; walks the
+   install tree in sorted order; allows only directories, regular files and
+   exactly the three dashed `usr/bin` symlinks whose target is `git` (written
+   as regular copies of `usr/bin/git`); writes the two opaque markers as empty
+   0644 regular files right after their directory entry; normalises owner,
+   mtime and mode as `make_worker_layer.py`; then validates the result with
+   `check_git_layer` and writes `<tar>.json` (sha256, bytes, Git version,
+   tree manifest sha256, note "dpkg status still lists the base Git").
+2. **`derive_image.py`**: new `check_git_layer(path, expected_sha256)`:
+   raw sha256 equals the pin; members only under `usr/bin/{git,git-receive-pack,git-shell,git-upload-archive,git-upload-pack,git-cvsserver,scalar}`,
+   `usr/lib/git-core/`, `usr/share/git-core/`,
+   `usr/share/bash-completion/completions/git` and their parent
+   directories; both opaque markers present and empty; no other `.wh.`
+   name; regular files and directories only, 0:0, no set-id bits;
+   `usr/bin/git` and `usr/bin/git-upload-pack` present and byte-equal.
+   `derive()` and the CLI gain `--git-layer <tar> --git-layer-sha256 <hex>`
+   (both or neither): the Git layer is gzipped like the worker layer and
+   inserted **before** the worker layer, with its own history entry
+   (`install pinned Git <version>`); the output JSON adds `git_layer`,
+   `git_diff_id`. Without the options the behaviour and output stay exactly
+   as v4 (B6 still reproduces `ac71b2fc…`).
+3. **`check_image.py` `image` mode** (section 5): an optional sixth argument,
+   the raw Git layer: then 14 layers, `[:12]` equal to the control's, layer
+   13's `diff_id` = the Git layer's sha256 and its blob gunzips to it,
+   layer 14 as today; the config equals the control's except the two last
+   `diff_ids` and the one extra history entry.
+4. **New `assemble_rootfs.py`** for G0 (standard library, read-only on its
+   inputs, refuses an existing output): verifies every blob against its
+   digest, applies layers in order with whiteout and opaque-marker semantics,
+   skips device nodes, refuses absolute or `..` names and links that leave
+   the rootfs.
+5. **Tests** (`test_derive_image.py` plus new cases): Git layer accepted;
+   rejected for a symlink other than the three, a path out of scope, a set-id
+   bit, a missing or non-empty opaque marker, a sha mismatch; derive with the
+   Git layer gives 14 layers in the stated order and is deterministic (two
+   runs equal); derive without it is unchanged (v4 test vectors);
+   `assemble_rootfs` applies a whiteout and an opaque marker and refuses an
+   escaping link.
+
+**Proposal (D11):** bring the helpers into this repository so that they are
+reviewed and versioned with the code: modules under `tools/provisioning/`
+(`worker_image_derive.py`, `worker_image_layers.py`,
+`worker_image_check.py`), tests as
+`tests/provisioning/test_worker_image.py`, registered in the `provisioning`
+suite of `scripts/run-python-contracts.py` and in its policy pin, following
+the existing modules. That is a separate change (four files of about 30 KB
+plus tests), not part of this revision.
+
+### 0.6 Self-test wanted from the Go implementer (specification only)
+
+A `codex-agentd` self-test (flag `--self-test-source <policy-file>` with
+`--self-test-repository <name>` and `--self-test-commit <sha>`), behind the
+same unfreeze gate as every other mode:
+
+- decodes the policy file with exactly `loadControlConfig`'s strict decoder;
+  checks that `GitBinary --version` is >= a constant minimum exported by
+  `internal/repositorysource` (2.41), else fails `git_version`;
+- runs `repositorysource.New` and `workspace.PreparePinned` with that policy,
+  the repository's identity from the policy and the given commit into a new
+  attempt directory under a fresh 0700 temporary parent, then removes it;
+- prints exactly one line, `self-test: pass source_checkout <seconds>` or
+  `self-test: fail <reason>` with `<reason>` from a fixed enumeration
+  (`policy`, `git_version`, `source_new`, `source_fetch`, `source_verify`,
+  `checkout_budget`, `checkout`, `timeout`, `cleanup_unknown`), exits 0 or 1,
+  and never prints paths, URLs or Git output.
+
+The same version check at control start (failing readiness with a fixed
+reason) and the typed setup stage in the turn receipt are the diagnosis's
+product fixes; they are separate changes.
+
+### 0.7 Corrected read-backs from the 2026-12-07/08 execution and S9
+
+- **A5:** Proxmox VE 9.3 writes a `meta: rtime=…` line on `pct set`. The A5
+  read-back is: "only the `rootfs` line changed, apart from the platform's
+  own `meta:` line" (changed in the A5 row below).
+- **Clone task:** Proxmox files the `vzclone` task under the **template's**
+  ID (the source), not the new worker's. Read-backs find the clone in the
+  task list by task type `vzclone`, the template's ID and the time window,
+  and confirm the target by the new guest's configuration; they never expect
+  a task under the worker's ID (section 7).
+- **Kubelet pull before import:** on the first Pod of a fresh worker the
+  kubelet tried twice to pull the image from `localhost` (connection refused)
+  before the K3s agent had finished importing the preloaded archive, then
+  found it ("already present on machine"); about 24 s plus back-off were
+  lost. Known behaviour until fixed (the Job sets no `imagePullPolicy`); S9
+  read-backs treat these two events as expected when they are followed by
+  the import and "already present". A `ImagePullBackOff` that persists after
+  the import line is still a failure.
+- K3s logs "failed to retag images … NamedTagged" for the digest-only name
+  of the preload archive; both names were present at the right digest.
+  Cosmetic; not changed without a test.
 
 ## 1. What runs today (established)
 
@@ -299,6 +584,52 @@ or derived writes:
 A shortfall found early lets the owner add or free space before anything is
 written; this procedure deletes nothing to make room.
 
+### 2.1 Space on 2026-12-11 (rev. 2026-12-11; supersedes the numbers above)
+
+Read-only measurements of 2026-12-11 (exact bytes in the private facts
+file):
+
+- The filesystem of `<storage>` has **12.4 GB free (98% used)**. The
+  2026-12-07 execution used about 9.5 GB of it (the copy `disk-5` and the
+  build writes). S9's clone took about 2.6 GB more for the worker's lifetime
+  (low point 7.4 GB while the worker unpacked the image), returned at release.
+- `<storage>` holds two volumes of the template: **`disk-5`** (referenced by
+  the template, 5.92 GB allocated, the failed image) and **`disk-4`** (no
+  longer referenced since A5 on 2026-12-07, 5.91 GB allocated, the previous
+  image `ac71b2fc…`; its sha256 was recorded in A4a).
+- The K3s guest has 10.9 GB free, the build guest 24 GB; the build guest's
+  `/tmp` is a tmpfs (33 GB, RAM), where BG, BL and gate G run without
+  writing to `<storage>`.
+- **Need for a new copy** (A4 unchanged): `allocated(disk-5)` 5.92 GB + the
+  new pinned archive about 0.91 GB + 10 GiB reserve = **about 17.6 GB at
+  A4a**, and before that the build writes on the K3s guest (B6 0.9 GB, B7
+  0.93 GB, A1 0.33 GB, A2a about 0.4 GB, A2c 0.91 GB; the build guest's
+  layers are made in its tmpfs): about **21.0 GB at the start of B1**. The
+  shortfall is about 8.6 GB. Not even a run without B6 and with the reserve halved fits.
+
+Options for the owner (**none is approved; D9 decides**):
+
+| Option | What | Space effect on `<storage>` | Safety and rollback |
+| --- | --- | --- | --- |
+| S1 **Relocate, then copy** (recommended) | Move (not delete) `disk-4` to `<pool-record-dir>` on the ZFS pool (copy, sha256 equal on both ends, then remove the source file; this is the lane's own 2026-11-11 method), and move enough superseded build scratch from the host's temporary and root directories to the pool (candidates below); then run the procedure unchanged with a new `disk-<n+1>` copied from `disk-5` | +5.9 GB from `disk-4`, plus what is moved; at least about 8.6 GB must be gained in total | Nothing is lost, and every moved file can be moved back; but a move removes the file from its place, so each move is an owner decision like a deletion. `disk-4` is no longer a rollback target (the rollback target of the next A5 is `disk-5`). The usual A4-A5 safety holds: the referenced disk is never written. |
+| S2 Reuse `disk-4` in place | First copy `disk-4` to the pool (sha256 equal), then mount **`disk-4`** (unreferenced) and replace its preload file with the new archive (A4d-A4h on `disk-4` instead of a fresh copy), then A5 points the template to `disk-4` | No 6 GB copy; up to 0.9 GB for the archive; still needs about 15.1 GB at B1 (2.7 GB short), so some relocation is needed as well | The referenced `disk-5` is never written; rollback = pointer back to `disk-5`. Costs: the volume name `disk-4` then holds new content (the old content exists only as the pool copy and in the archived pinned archives), and an ext4 filesystem that has been rewritten twice. Acceptable if S1's relocation is refused. |
+| S3 In place on the referenced `disk-5` | Replace the preload file inside the disk the template points to | none | **Not recommended.** A clone during the write would copy a half-written filesystem; the intake pause stops the Controller's clones but not the Session and frozen W12 principals' clone rights (D4); rollback is a second in-place write of the old archive. Pointing back to `disk-4` first turns this into S2 on `disk-5` with no advantage. |
+| S4 Template disk on another storage | The ZFS pool storage allows container root disks | none on `<storage>` | A different change: the disk becomes a ZFS volume type instead of a raw file, clone behaviour and target storage change, and the Controller's token has space rights only on `<storage>`. Not for this fix. |
+| S5 Owner deletes something | Owner decision only; this procedure never deletes | as chosen | Backups are never candidates. |
+
+Candidates that look superseded (read-only listing; sizes rounded; **for
+relocation or an owner decision, none is recommended for deletion**): the
+host's temporary directory holds about 12.5 GB of build and rehearsal
+scratch from 2026-09 and 2026-10 (the largest: a rehearsal tree 3.0 GB, a
+sanitize directory 2.7 GB that contains an archive of inherited sensitive
+state and must only be handled by the owner, several earlier worker-image
+repack and deploy directories 0.7-0.9 GB each, and an exported 2026-09
+worker image archive 0.8 GB); the host's root home holds about 13.8 GB, of
+which a 2025 third-party build tree is 6.9 GB and a runner archive, Go and
+tool caches 0.2-0.8 GB each; the storage's template cache holds 1.6 GB of
+cloud images and container templates; the old template volume `disk-4`
+5.9 GB. The journal is 0.5 GB.
+
 ## 3. Decisions before any live step (OWNER)
 
 | # | Decision | Recommendation |
@@ -309,6 +640,12 @@ written; this procedure deletes nothing to make room.
 | D4 | **Pointer switch.** Every later clone of `<template-id>` gets the new disk. A new Session runtime (same template, 1.1) then gets a root filesystem identical to today's except the one preload file. Besides the Controller's principals, the Session principal and the frozen W12 ops principal hold clone rights on the template; the W12 path is outside the intake pause (it is frozen and runs nothing). | Approve A5 while intake is paused (no Controller or Session clone can start). |
 | D5 | **Controller environment change and one restart** while intake is paused. | Approve A6. |
 | D6 | **Token clone rights** (S5). | Owner-only; before S8. |
+| D7 (rev. 2026-12-11) | **How Git >= 2.41 enters the image.** Options of 0.3. | (b): upstream `<git-version>` (2.56.1 on 2026-12-11), signature-verified, built offline in the base's own rootfs, as a separate 13th layer before the worker layer. |
+| D8 (rev. 2026-12-11) | **Gate G5/G6 method and `<new-commit>`.** Wait for the agentd self-test (0.6) in a reviewed `main` commit (then `<new-commit>` changes and the worker must again match the deployed Controller, section 3), or rebuild now with `<new-commit>` = `40be8b4` and the interim harness. | The self-test, if the Controller is redeployed from the same commit anyway; otherwise the interim harness now and the self-test in the next rebuild. Orchestrator or owner. |
+| D9 (rev. 2026-12-11) | **Space** (section 2.1). | S1 (relocate `disk-4` and superseded scratch to the pool, then the unchanged copy path). Owner. |
+| D10 (rev. 2026-12-11) | **Optional live containerd check** after A2a (0.4). | Run it: it is read-only for the image and settles the one unpack property G cannot prove offline. |
+| D11 (rev. 2026-12-11) | **Helpers** (0.5): approve the v5 change for review; bring the helpers into the repository in a separate change. | Yes to both; review v5 before BL. |
+| D12 (rev. 2026-12-11) | **Mirror pin** (D1 again). Current `main` has 1,191 blobs (the pin 937); its checkout took 6.4-7.9 s on one CPU with the new Git in the image rootfs, so the 30 s limit is not the obstacle. | Keep `74ae5a3` in this rebuild: one change at a time, and B4 then reproduces the 2026-12-07 worker layer byte for byte. Advance both mirrors (image first, then the Controller guest's) in the next rebuild after S9 has passed. If space (D9) allows only one more template cycle, advancing now is technically possible but makes B5 a full review of the mirror difference. |
 
 Nothing in this procedure deletes, overwrites or unregisters an existing
 volume, archive, image or configuration file. A step that would need to
@@ -325,6 +662,8 @@ volume, archive, image or configuration file. A step that would need to
 | Old pinned archive | `<k3s-build-dir>` and the lane's archived host build directory | `e6d6e2bd…` |
 | Go toolchain | `/usr/local/go` on `<build-guest>` | `go1.24.11`, and every `usr/local/go/…` member of a fresh layer equal (name, size, sha256) to the same member of the old layer (B5) |
 | Template | host | `pct config` as in 1.4; preload file sha256 in the current disk = `e6d6e2bd…` (`debugfs -c -R "cat /var/lib/rancher/k3s/agent/images/<preload-file>" <disk> \| sha256sum`); its `debugfs -c -R "stat …"` (owner 0:0, mode 0600, `File ACL: 0`, the expected size) and `ea_list` (no attribute lines) recorded as the reference for A4h, each under the debugfs rule of section 6 |
+| Git inputs (rev. 2026-12-11) | `<build-guest>` | the tarball, its signature and the release key as in 0.3; the key's fingerprint compared before use; the signature verified before extraction |
+| Worker policy fixture (rev. 2026-12-11) | Controller guest's worker policy file, copied read-only to `<work>` | sha256 equal to the recorded Secret value (private facts file); used only by gate G5/G6 |
 | Controller | Controller guest | exactly one `KUBERNETES_WORKER_IMAGE` line in `controller-live.env`, naming `ac71b2fc…`; the running process's environment holds that value (A6 method); intake paused (`GET /v1/health` `"intake":"paused"`); plan P7 zero work in flight |
 
 Any mismatch stops the procedure.
@@ -367,6 +706,14 @@ On `<build-guest>`, as the build user, in a new private work directory
 
   It refuses an existing output, checks the pin and fsck, validates the
   result and writes `worker-layer.json`.
+- **BG, BL (rev. 2026-12-11).** Build Git twice and make the Git layer
+  twice as in 0.3, in `<work>` on the build guest's tmpfs; both tree
+  manifests and both layer hashes must be equal. Record `<git-layer>`.
+- **B4/B5 (rev. 2026-12-11).** With `<new-commit>` = `40be8b4` and the pin
+  unchanged (D8, D12), B4's output must be **byte-identical** to the
+  2026-12-07 worker layer (sha256 in the private facts file); B5 then is
+  `cmp`. With a later `<new-commit>`, B5 compares against that layer as
+  below.
 - **B5 Layer comparison.** `python3 -I check_image.py layers
   <helper-dir>/candidate-b5fe/worker-v4-layer.tar <work>/worker-layer.tar`
   (script below). With D1's recommendation the only difference must be the
@@ -399,13 +746,21 @@ transferred in A1. On the K3s guest `k3s` is not on the `PATH` under
 - **B7 Derive.** The same command with `--layer worker-layer.tar`,
   `--agentd-sha256 <new-agentd>`, `--output worker-image.tar` and
   `--reference localhost/codex-worker:<tag>` (`<tag>` =
-  `main-<short-commit>-<short-agentd>`). Record the printed JSON:
+  `main-<short-commit>-<short-agentd>`; rev. 2026-12-11: with the v5 helper
+  also `--git-layer git-layer.tar --git-layer-sha256 <git-layer>`, and
+  `<tag>` = `main-<short-commit>-<short-agentd>-git<git-version without dots>`). Record the printed JSON:
   `<new-manifest>`, config, layer digest, diff_id.
 - **B8 Offline verification.** `python3 -I check_image.py image control.tar
   worker-image.tar worker-layer.tar <new-agentd>` exits 0 (script below);
   when B6 reproduced the recorded image, add the fifth argument
   `sha256:ac71b2fc3645f962141ba588fdd06301e08b02b072eaebb65c6076b7197a9bbc`
-  so the control manifest is checked too.
+  so the control manifest is checked too. (rev. 2026-12-11: add the raw
+  Git layer as the sixth argument; the v5 check expects 14 layers.)
+- **G (rev. 2026-12-11).** Gate G of section 0.4 on the derived archive,
+  on the build guest (the derived archive is pulled back from the K3s guest
+  through the pool directory, sha256 equal on arrival). Every G step must
+  pass before A1's transfer of anything that a live step uses; the archive
+  that A2a imports must have the same sha256 as the one G checked.
 
 The A1b dry run was run on 2026-12-07 against copies of those lane
 archives streamed read-only to the author's machine (not on a guest); all
@@ -573,7 +928,7 @@ storage's image directory; `<mnt>` is a new empty directory under
 
 | Step | What (one submission) | Read-back | Interrupted or UNKNOWN | Rollback |
 | --- | --- | --- | --- | --- |
-| A1 | Stage: `install -d -m 0700 <pool-record-dir>`; `pct pull <build-guest-ctid> <work>/<file> <pool-record-dir>/<file>` for `worker-layer.tar`, `derive_image.py` and `check_image.py` (one per file; sha256 on arrival equals the build guest's); then `pct exec <k3s-ctid> -- install -d -m 0700 <k3s-record-dir>` and `pct push <k3s-ctid> <pool-record-dir>/<file> <k3s-record-dir>/<file>` for each | sha256 of each file on arrival (pool and K3s guest) equals the source; guest and host free space | re-hash what arrived; pull or push only a missing or differing file, to a new name | none needed; files stay as evidence |
+| A1 | Stage: `install -d -m 0700 <pool-record-dir>`; `pct pull <build-guest-ctid> <work>/<file> <pool-record-dir>/<file>` for `worker-layer.tar`, `git-layer.tar` (rev. 2026-12-11), `derive_image.py` and `check_image.py` (one per file; sha256 on arrival equals the build guest's); then `pct exec <k3s-ctid> -- install -d -m 0700 <k3s-record-dir>` and `pct push <k3s-ctid> <pool-record-dir>/<file> <k3s-record-dir>/<file>` for each | sha256 of each file on arrival (pool and K3s guest) equals the source; guest and host free space | re-hash what arrived; pull or push only a missing or differing file, to a new name | none needed; files stay as evidence |
 | A1b | Dry run of the checks on the **existing** lane archives (read-only, K3s guest, `cd <k3s-build-dir>`, `C=<k3s-record-dir>/check_image.py`): (1) `python3 -I $C layers worker-v4-layer.tar worker-v4-layer.tar` must **fail** (no `codex-agentd` difference; B5 requires exactly one); (2) `python3 -I $C layers worker-v4-layer.tar r4-worker-layer.tar` must fail (mirror and other members differ); (3) `python3 -I $C image worker-v4-image.tar worker-v4-image.tar worker-v4-layer.tar 479949288259ce5deb3804976b821373e90b17f88a8f80be7f20087bc1dd17ac sha256:ac71b2fc3645f962141ba588fdd06301e08b02b072eaebb65c6076b7197a9bbc` must **pass**; (4) the same with `<new-agentd>` in place of the old agentd hash must fail; (5) `python3 -I $C pinned worker-v4-image-pinned.tar sha256:ac71b2fc… localhost/codex-worker:controller-revival-packbound-v4 worker-v4-image.tar` must **pass**; (6) `python3 -I $C pinned e125-worker-image.tar sha256:d3a659c38102e3c913283a0cf7b91cc5ba1d8f8d4ade35aaac9f05fb764dc618 localhost/codex-worker:controller-revival-e125-57fc57bf` must fail (tag-only); (7) case 5 with `e125-worker-image.tar` as the derived archive must fail (different layers) | exit status of each case as stated (0 for pass, non-zero for fail, with the script's own message) | repeat (read-only) | — |
 | A2a | Import: `pct exec <k3s-ctid> -- /usr/local/bin/k3s ctr -n k8s.io images import <k3s-record-dir>/worker-image.tar` | `/usr/local/bin/k3s ctr -n k8s.io images ls name==localhost/codex-worker:<tag>` lists exactly `<new-manifest>` (byte-equal to B7's printed value); `du -sh` of the guest's containerd directory before and after | read back by that listing; an import that is present is complete (its digest is content-addressed); if absent, record and ask before a second import | none needed (names added, nothing removed) |
 | A2b | Digest name: `pct exec <k3s-ctid> -- /usr/local/bin/k3s ctr -n k8s.io images tag localhost/codex-worker:<tag> localhost/codex-worker@<new-manifest>` | `images ls name==localhost/codex-worker@<new-manifest>` lists `<new-manifest>` | read back by that listing | none needed |
@@ -587,7 +942,7 @@ storage's image directory; `<mnt>` is a new empty directory under
 | A4f | Sync and unmount: `sync -f <mnt>`; `umount <mnt>`; `losetup -d <loop>` if `losetup -a` still lists it | `stat <mnt>` exit 0, then `findmnt <mnt>` exit 1 (not mounted); `stat <disk-n1>` exit 0, then `losetup -j <disk-n1>` exit 0 with no output | read `findmnt` and `losetup -a`; act only on the copy's own mount and loop | — |
 | A4g | Check again: `e2fsck -fn <disk-n1>` | exit 0 | repeat (read-only) | — |
 | A4h | Read back the copy without mounting: `debugfs -c -R "ls -l /var/lib/rancher/k3s/agent/images" <disk-n1>`; `debugfs -c -R "cat …/<preload-file>" <disk-n1> \| sha256sum`; `debugfs -c -R "stat …/<preload-file>"` and `ea_list`; the drop-in's sha256; `ls -l /etc/rancher/node`; `ls -l /var/lib/rancher/k3s/agent` | each under the debugfs rule: the images listing shows `.`, `..` and exactly `<preload-file>`; its sha256 `<pinned>`; `stat` shows owner 0:0, mode 0600, `File ACL: 0` and the expected size, and `ea_list` prints no attribute line, as the old file (section 4); drop-in sha256 `186f82d3…`; the `/etc/rancher/node` listing shows exactly `.` and `..`; the `agent` listing shows exactly `.`, `..`, `images` and `etc`. `<disk-n>`: inode, size, mtime and sha256 unchanged from A4a; `pct config` unchanged; free space ≥ 10 GiB | repeat (read-only) | — |
-| A5 | Pointer switch: `pct set <template-id> --rootfs <storage>:<template-id>/vm-<template-id>-disk-<n+1>.raw,size=16G` (intake paused; no clone in flight: plan 4.4 shows no running guest in the worker range and no `vzclone` task) | `pct config`: only the `rootfs` line changed, `template: 1` still set; `<disk-n>` still present (no `unused` entry expected, as the lane observed); `pvesm list` shows both volumes | read `pct config`: the pointer is either the old or the new volume; never submit again without reading it | `pct set <template-id> --rootfs <storage>:<template-id>/vm-<template-id>-disk-<n>.raw,size=16G` (one submission, same read-back) |
+| A5 | Pointer switch: `pct set <template-id> --rootfs <storage>:<template-id>/vm-<template-id>-disk-<n+1>.raw,size=16G` (intake paused; no clone in flight: plan 4.4 shows no running guest in the worker range and no `vzclone` task) | `pct config`: only the `rootfs` line changed, apart from the platform's own `meta:` line (rev. 2026-12-11: Proxmox VE 9.3 writes `meta: rtime=…` on `pct set`), `template: 1` still set; `<disk-n>` still present (no `unused` entry expected, as the lane observed); `pvesm list` shows both volumes | read `pct config`: the pointer is either the old or the new volume; never submit again without reading it | `pct set <template-id> --rootfs <storage>:<template-id>/vm-<template-id>-disk-<n>.raw,size=16G` (one submission, same read-back) |
 | A6a | Save: `cp -p <config-dir>/controller-live.env <config-dir>/controller-live.env.before-<short-manifest>` | `cmp` of the two files exit 0; mode 0600 root | read back by `cmp` | — |
 | A6b | Edit one line: `sed -i 's#^KUBERNETES_WORKER_IMAGE=.*#KUBERNETES_WORKER_IMAGE="localhost/codex-worker@<new-manifest>"#' <config-dir>/controller-live.env` (the file holds credentials: never print it) | key-name lists of both files (plan P3 method) are non-empty, have the recorded number of names and equal sha256; `cmp -s <saved> <file>` exits 1 (changed); `python3 -I -c 'import sys; a=open(sys.argv[1],"rb").read().split(b"\n"); b=open(sys.argv[2],"rb").read().split(b"\n"); d=sum(x!=y for x,y in zip(a,b))+abs(len(a)-len(b)); n=b.count(sys.argv[3].encode()); o=sum(sys.argv[4].encode() in l for l in b); print(d,n,o); sys.exit(0 if (d,n,o)==(1,1,0) else 1)' <saved> <file> 'KUBERNETES_WORKER_IMAGE="localhost/codex-worker@<new-manifest>"' ac71b2fc` exits 0 and prints `1 1 0` (counts only) | read back by those counts | `cp -p <saved> <config-dir>/controller-live.env` |
 | A6c | One `systemctl restart codex-controller-v3` | new `MainPID`; **effective value**: `python3 -I -c 'import sys; e=open(sys.argv[1],"rb").read().split(b"\0"); n=e.count(sys.argv[2].encode()); o=sum(sys.argv[3].encode() in x for x in e); print(n,o); sys.exit(0 if (n,o)==(1,0) else 1)' /proc/<pid>/environ 'KUBERNETES_WORKER_IMAGE=localhost/codex-worker@<new-manifest>' ac71b2fc` exits 0 and prints `1 0` (an unreadable file exits non-zero; counts only, the environment is never printed; `systemctl show -p Environment` does not list environment-file values); then plan section 8's L12 read-back: binary hash, `GET /v1/health` `"intake":"paused"`, exactly one `controller intake PAUSED` journal line for this start, no row change (plan S0 snapshot) | read `systemctl show -p MainPID -p ActiveState -p NRestarts` and the journal; never restart again without that read-back | restore the saved file (A6b rollback) and one restart, same read-back with the old digest |
@@ -611,7 +966,9 @@ the Controller's image line and its effective value (A6b and A6c methods);
 mirror; plan P14 (cluster DNS); S5's result. They must name the same image.
 
 What this procedure cannot prove offline, and S9 must observe: the clone of
-the new template disk by the Controller's token; the worker's K3s agent
+the new template disk by the Controller's token (rev. 2026-12-11: the
+`vzclone` task is filed under the template's ID; find it by type, template ID
+and time, and confirm the target by the new guest's configuration); the worker's K3s agent
 importing the archive at first boot (the image listed by digest in that
 node's containerd before the Job's Pod starts, readable from the K3s guest as
 the node's image list); the Pod starting with `<new-manifest>` (the Pod's
@@ -619,6 +976,10 @@ the node's image list); the Pod starting with `<new-manifest>` (the Pod's
 new Controller; and release of the worker. Any failure before the Job is
 created leaves no Job; a Pod in `ImagePullBackOff` means the image or its
 digest name is missing on the node (check A2c's index and A4h's file).
+Rev. 2026-12-11: up to two refused pulls from `localhost` before the K3s
+agent's import line, followed by "already present on machine", are known
+behaviour (0.7), not a failure. S9 now also requires the first turn's
+receipt not to be `setup_failed`; gate G makes that the expected outcome.
 
 ## 8. Rollback summary
 
@@ -634,6 +995,12 @@ digest name is missing on the node (check A2c's index and A4h's file).
   already created keeps the image it imported.
 
 ## 9. Open items
+
+Rev. 2026-12-11: D7-D12 (section 3) are open; the helper v5 change (0.5) and
+the agentd self-test (0.6) need implementation and review; containerd's
+unpack of the opaque markers is proven only by D10's check or by S9; gate G
+pins one CPU, which approximates but is not the Pod's CPU quota. The earlier
+items follow.
 
 - **S5**: whether the Controller's configured token is the token with
   `VM.Clone` on the template, and whether a clone with it succeeds. Only a
