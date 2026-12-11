@@ -461,10 +461,10 @@ func (r *Resolver) run(ctx context.Context, scratch string, source Source, dir s
 }
 
 func (r *Resolver) runTo(ctx context.Context, scratch string, source Source, dir string, sink io.Writer, args ...string) (string, error) {
-	return r.runToLimit(ctx, scratch, source, dir, sink, 64<<20, args...)
+	return r.runToLimit(ctx, scratch, source, dir, sink, 64<<20, nil, args...)
 }
 
-func (r *Resolver) runToLimit(ctx context.Context, scratch string, source Source, dir string, sink io.Writer, streamLimit int64, args ...string) (string, error) {
+func (r *Resolver) runToLimit(ctx context.Context, scratch string, source Source, dir string, sink io.Writer, streamLimit int64, stdin io.Reader, args ...string) (string, error) {
 	parent := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -492,6 +492,7 @@ func (r *Resolver) runToLimit(ctx context.Context, scratch string, source Source
 		cmd.Stdout = &resourceSink{writer: sink, cancel: cancel, limit: streamLimit}
 	}
 	cmd.Stderr = diagnostic
+	cmd.Stdin = stdin
 	configureProcess(cmd)
 	cmd.WaitDelay = 500 * time.Millisecond
 	err := cmd.Run()
