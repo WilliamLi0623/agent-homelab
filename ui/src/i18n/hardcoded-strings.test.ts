@@ -4,6 +4,9 @@
 //   - JSX text with a word in it,
 //   - a literal in a user-visible JSX attribute (aria-label, title, alt,
 //     placeholder, ...) with a word in it,
+//   - any string literal, of any length, that reaches JSX children or a
+//     visible attribute directly or through a conditional (`a ? "x" : "y"`)
+//     or logical (`a && "x"`, `a ?? "x"`) expression,
 //   - any other string literal that reads like an English sentence or label:
 //     two or more words and a capitalised word or sentence punctuation.
 // Identifiers, codes, class names and URLs do not match. A deliberate
@@ -22,6 +25,8 @@ const ALLOWED = new Set([
   "Spark · muse-spark-1.3-contributor · xhigh",
   // An example path in a path field, not prose.
   "C:\\\\src\\\\project",
+  // Product name shown as the author of assistant messages.
+  "Codex",
 ]);
 
 const VISIBLE_ATTRIBUTES = new Set(["aria-label", "aria-description", "aria-placeholder", "aria-roledescription", "aria-valuetext", "title", "alt", "placeholder", "label"]);
@@ -51,12 +56,28 @@ function attributeLiteral(value: unknown): { node: AstNode; text: string } | und
   return undefined;
 }
 
+// Literals that a JSX expression renders: the expression itself, both
+// branches of a conditional, and the value side of a logical expression.
+function renderedLiterals(expression: unknown): { node: AstNode; text: string }[] {
+  if (!isNode(expression)) return [];
+  if (expression.type === "Literal" && typeof expression.value === "string") return [{ node: expression, text: expression.value }];
+  if (expression.type === "TemplateLiteral") {
+    return (expression.quasis as AstNode[]).map((quasi) => ({ node: quasi, text: (quasi.value as { cooked?: string }).cooked ?? "" }));
+  }
+  if (expression.type === "ConditionalExpression") return [...renderedLiterals(expression.consequent), ...renderedLiterals(expression.alternate)];
+  if (expression.type === "LogicalExpression") return [...(expression.operator === "&&" ? [] : renderedLiterals(expression.left)), ...renderedLiterals(expression.right)];
+  if (expression.type === "ParenthesizedExpression" || expression.type === "TSAsExpression") return renderedLiterals(expression.expression);
+  return [];
+}
+
 export function findHardcodedStrings(file: string, source: string): Finding[] {
   const program = parseAst(source, { lang: file.endsWith(".tsx") ? "tsx" : "ts" }, file) as unknown as AstNode;
   const lineOf = (offset: number) => source.slice(0, offset).split("\n").length;
   const findings: Finding[] = [];
+  const reported = new Set<AstNode>();
   const report = (node: AstNode, text: string) => {
-    if (ALLOWED.has(text.trim())) return;
+    if (ALLOWED.has(text.trim()) || reported.has(node)) return;
+    reported.add(node);
     findings.push({ file, line: lineOf(node.start), text: text.trim() });
   };
   const visit = (node: AstNode, parent?: AstNode) => {
@@ -65,12 +86,19 @@ export function findHardcodedStrings(file: string, source: string): Finding[] {
       if (word.test(String(node.value))) report(node, String(node.value));
       return;
     }
+    if (node.type === "JSXExpressionContainer" && parent && (parent.type === "JSXElement" || parent.type === "JSXFragment")) {
+      for (const literal of renderedLiterals(node.expression)) {
+        if (word.test(literal.text)) report(literal.node, literal.text);
+      }
+    }
     if (node.type === "JSXAttribute") {
       const name = isNode(node.name) && typeof node.name.name === "string" ? node.name.name : "";
-      const literal = VISIBLE_ATTRIBUTES.has(name) ? attributeLiteral(node.value) : undefined;
-      if (literal && word.test(literal.text)) {
-        report(literal.node, literal.text);
-        return;
+      if (VISIBLE_ATTRIBUTES.has(name)) {
+        const value = isNode(node.value) && node.value.type === "JSXExpressionContainer" ? node.value.expression : node.value;
+        const literals = attributeLiteral(node.value) ? [attributeLiteral(node.value)!] : renderedLiterals(value);
+        const visible = literals.filter((literal) => word.test(literal.text));
+        for (const literal of visible) report(literal.node, literal.text);
+        if (visible.length) return;
       }
     }
     if (node.type === "Literal" && typeof node.value === "string") {
@@ -111,10 +139,15 @@ describe("no hard-coded user-visible text", () => {
       throw new Error("The request failed.");
       const d = { label: "Turn started" };
       const ok = <div className="button button-primary" title={t("x.y")}>{t("a.b")}</div>;
+      const e = <span>{"Cancel"}</span>;
+      const f = <span>{live ? "Live" : "Connecting"}</span>;
+      const g = <span>{busy && "Wait"}{name ?? "Anonymous"}</span>;
+      const h = <button title={open ? "Hide" : t("k.v")}>{label}</button>;
+      const i = <span className={on ? "is-on" : "is-off"}>{on ? t("a.on") : null}</span>;
       const code = "setup_failed";
       const url = \`/ui/api/tasks/\${id}\`;
     `;
-    expect(findHardcodedStrings("sample.tsx", sample).map((finding) => finding.text)).toEqual(["Loading tasks", "Close", "Search here", "The request failed.", "Turn started"]);
+    expect(findHardcodedStrings("sample.tsx", sample).map((finding) => finding.text)).toEqual(["Loading tasks", "Close", "Search here", "The request failed.", "Turn started", "Cancel", "Live", "Connecting", "Wait", "Anonymous", "Hide"]);
   });
 
   it("finds none in ui/src", () => {
