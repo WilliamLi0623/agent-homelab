@@ -34,21 +34,8 @@ func loadControlConfig(codex string, environment []string) (controlConfig, error
 	if !filepath.IsAbs(work) || filepath.Clean(work) != work || filepath.Base(work) != id.AttemptID {
 		return controlConfig{}, errControl
 	}
-	raw, e := workerartifact.ReadOwnedFile(values["CODEX_REPOSITORY_POLICY_FILE"], 0, wp.MaxControlBody)
+	policy, e := readRepositoryPolicy(values["CODEX_REPOSITORY_POLICY_FILE"], 0)
 	if e != nil {
-		return controlConfig{}, errControl
-	}
-	var policy repositorysource.SourcePolicy
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&policy) != nil {
-		return controlConfig{}, errControl
-	}
-	var extra any
-	if decoder.Decode(&extra) != io.EOF {
-		return controlConfig{}, errControl
-	}
-	if !filepath.IsAbs(policy.GitBinary) || filepath.Clean(policy.GitBinary) != policy.GitBinary || !filepath.IsAbs(policy.ScratchRoot) || len(policy.Repositories) == 0 {
 		return controlConfig{}, errControl
 	}
 	cfg := controlConfig{identity: id, verifier: values["CODEX_WORKER_VERIFIER"], podUID: values["CODEX_POD_UID"], root: values["CODEX_CONTROL_ROOT"], workspace: work, gitBinary: policy.GitBinary}
@@ -56,6 +43,30 @@ func loadControlConfig(codex string, environment []string) (controlConfig, error
 	cfg.toolCheck = productionToolCheck(codex, environment, policy)
 	cfg.quiesce = quiesceWorkerDomain
 	return cfg, nil
+}
+
+// readRepositoryPolicy is the one reader and strict decoder of the worker
+// repository policy, shared by start-up and the source self-test. Production
+// passes owner UID 0: the mounted policy must be a root-owned 0600 file.
+func readRepositoryPolicy(path string, owner uint32) (repositorysource.SourcePolicy, error) {
+	var policy repositorysource.SourcePolicy
+	raw, e := workerartifact.ReadOwnedFile(path, owner, wp.MaxControlBody)
+	if e != nil {
+		return policy, errControl
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&policy) != nil {
+		return repositorysource.SourcePolicy{}, errControl
+	}
+	var extra any
+	if decoder.Decode(&extra) != io.EOF {
+		return repositorysource.SourcePolicy{}, errControl
+	}
+	if !filepath.IsAbs(policy.GitBinary) || filepath.Clean(policy.GitBinary) != policy.GitBinary || !filepath.IsAbs(policy.ScratchRoot) || len(policy.Repositories) == 0 {
+		return repositorysource.SourcePolicy{}, errControl
+	}
+	return policy, nil
 }
 
 func productionFactory(codex string, environment []string, policy repositorysource.SourcePolicy) backendFactory {

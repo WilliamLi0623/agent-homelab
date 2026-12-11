@@ -210,6 +210,26 @@ func (r *Resolver) ValidatePin(pin Pin) error {
 	return nil
 }
 
+// CommitPin builds the durable pin for a full commit object ID of an allowed
+// repository, as approving that exact commit would. It performs no I/O.
+func (r *Resolver) CommitPin(repository, commit string) (Pin, error) {
+	if r == nil {
+		return Pin{}, staged("source.policy", "invalid", errors.New("repository source is not configured"))
+	}
+	source, allowed := r.policy.Repositories[repository]
+	if !allowed {
+		return Pin{}, staged("source.policy", "denied", errors.New("repository is not allowed"))
+	}
+	if !fullSHA(commit) || commit != strings.ToLower(commit) {
+		return Pin{}, staged("source.policy", "invalid", errors.New("invalid source commit"))
+	}
+	pin := Pin{Repository: repository, RepositoryIdentity: identity(source), CanonicalRef: commit, CommitSHA: commit, ObjectFormat: objectFormat(commit)}
+	if err := r.ValidatePin(pin); err != nil {
+		return Pin{}, staged("source.policy", "invalid", err)
+	}
+	return pin, nil
+}
+
 func canonicalRef(ref string) (string, error) {
 	if fullSHA(ref) {
 		return strings.ToLower(ref), nil
