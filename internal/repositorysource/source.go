@@ -68,6 +68,14 @@ type Resolver struct {
 }
 
 func New(policy SourcePolicy) (*Resolver, error) {
+	resolver, err := newResolver(policy)
+	if err != nil {
+		return nil, staged("source.policy", "invalid", err)
+	}
+	return resolver, nil
+}
+
+func newResolver(policy SourcePolicy) (*Resolver, error) {
 	if !supportsProcessGroups || !supportsResourceLimits {
 		return nil, errors.New("isolated repository commands are unsupported on this platform")
 	}
@@ -202,6 +210,26 @@ func (r *Resolver) ValidatePin(pin Pin) error {
 	return nil
 }
 
+// CommitPin builds the durable pin for a full commit object ID of an allowed
+// repository, as approving that exact commit would. It performs no I/O.
+func (r *Resolver) CommitPin(repository, commit string) (Pin, error) {
+	if r == nil {
+		return Pin{}, staged("source.policy", "invalid", errors.New("repository source is not configured"))
+	}
+	source, allowed := r.policy.Repositories[repository]
+	if !allowed {
+		return Pin{}, staged("source.policy", "denied", errors.New("repository is not allowed"))
+	}
+	if !fullSHA(commit) || commit != strings.ToLower(commit) {
+		return Pin{}, staged("source.policy", "invalid", errors.New("invalid source commit"))
+	}
+	pin := Pin{Repository: repository, RepositoryIdentity: identity(source), CanonicalRef: commit, CommitSHA: commit, ObjectFormat: objectFormat(commit)}
+	if err := r.ValidatePin(pin); err != nil {
+		return Pin{}, staged("source.policy", "invalid", err)
+	}
+	return pin, nil
+}
+
 func canonicalRef(ref string) (string, error) {
 	if fullSHA(ref) {
 		return strings.ToLower(ref), nil
@@ -322,49 +350,51 @@ func (r *Resolver) scratch(ctx context.Context) (string, error) {
 func (r *Resolver) fetch(ctx context.Context, scratch string, source Source, pin Pin) (string, error) {
 	repo := filepath.Join(scratch, "objects.git")
 	if _, err := r.run(ctx, scratch, source, scratch, "init", "--bare", "--template=", "--object-format="+pin.ObjectFormat, repo); err != nil {
-		return "", err
+		return "", staged("source.fetch", "", err)
 	}
 	if _, err := r.run(ctx, scratch, source, repo, "fetch", "--no-tags", "--no-write-fetch-head", "--", source.Location, pin.CommitSHA); err != nil {
-		return "", err
+		return "", staged("source.fetch", "", err)
 	}
 	if err := r.verifyResourcePack(ctx, scratch, source, repo, pin); err != nil {
-		return "", err
+		return "", staged("source.verify", "", err)
 	}
 	kind, err := r.run(ctx, scratch, source, repo, "cat-file", "-t", pin.CommitSHA)
 	if err != nil || strings.TrimSpace(kind) != "commit" {
-		return "", errors.New("source pin does not identify a commit")
+		return "", staged("source.resolve", "not_found", resolveCause(err, "source pin does not identify a commit"))
 	}
 	actual, err := r.run(ctx, scratch, source, repo, "rev-parse", "--verify", pin.CommitSHA+"^{commit}")
 	if err != nil || strings.TrimSpace(actual) != pin.CommitSHA {
-		return "", errors.New("source commit verification failed")
+		return "", staged("source.resolve", "not_found", resolveCause(err, "source commit verification failed"))
 	}
 	return repo, nil
 }
 
 // Checkout fetches and verifies the approved pin in private scratch, then creates
 // a new destination and checks out detached HEAD. Existing paths are never reused.
+//
+// Every error is classified for DescribeFailure; its message stays generic.
 func (r *Resolver) Checkout(ctx context.Context, pin Pin, destination string) error {
 	if err := r.ValidatePin(pin); err != nil {
-		return err
+		return staged("source.policy", "denied", err)
 	}
 	source, err := r.source(pin.Repository)
 	if err != nil {
-		return err
+		return staged("source.policy", "denied", err)
 	}
 	if ctx == nil || !filepath.IsAbs(destination) || filepath.Clean(destination) != destination {
-		return errors.New("invalid checkout destination")
+		return staged("workspace", "invalid", errors.New("invalid checkout destination"))
 	}
 	if err := noSymlinkPath(filepath.Dir(destination)); err != nil {
-		return errors.New("unsafe checkout destination")
+		return staged("workspace", "invalid", errors.New("unsafe checkout destination"))
 	}
 	if _, err := os.Lstat(destination); !errors.Is(err, os.ErrNotExist) {
-		return errors.New("checkout destination already exists or cannot be inspected")
+		return staged("workspace", "invalid", errors.New("checkout destination already exists or cannot be inspected"))
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.policy.Timeout)
 	defer cancel()
 	scratch, err := r.scratch(ctx)
 	if err != nil {
-		return err
+		return staged("source.scratch", "", err)
 	}
 	defer r.releaseScratch(scratch)
 	repo, err := r.fetch(ctx, scratch, source, pin)
@@ -373,28 +403,38 @@ func (r *Resolver) Checkout(ctx context.Context, pin Pin, destination string) er
 	}
 	attributes, err := r.verifyCheckoutBudget(ctx, scratch, source, repo, pin)
 	if err != nil {
-		return err
+		return staged("source.budget", "", err)
 	}
 	// Reserve only after verification; mkdir is exclusive even if another caller races.
 	if err := os.Mkdir(destination, 0700); err != nil {
-		return errors.New("checkout destination cannot be created")
+		return staged("workspace", "invalid", errors.New("checkout destination cannot be created"))
 	}
 	local := Source{Transport: "file", Location: repo, AllowFile: true}
 	if _, err := r.run(ctx, scratch, local, scratch, "clone", "--template=", "--no-checkout", "--no-hardlinks", "--", repo, destination); err != nil {
-		return err
+		return staged("source.checkout", "", err)
 	}
 	checkout := []string{"checkout", "--detach", pin.CommitSHA, "--"}
 	if attributes {
 		checkout = append([]string{"--attr-source=" + pin.CommitSHA}, checkout...)
 	}
 	if _, err := r.run(ctx, scratch, local, destination, checkout...); err != nil {
-		return err
+		return staged("source.checkout", "", err)
 	}
 	actual, err := r.run(ctx, scratch, local, destination, "rev-parse", "--verify", "HEAD")
 	if err != nil || strings.TrimSpace(actual) != pin.CommitSHA {
-		return errors.New("checkout HEAD does not match approved source pin")
+		return staged("source.checkout", "invalid", resolveCause(err, "checkout HEAD does not match approved source pin"))
 	}
 	return nil
+}
+
+// resolveCause keeps a command's classification (for example a timeout) but
+// always reports the fixed message of the failed check.
+func resolveCause(err error, message string) error {
+	var f *sourceFailure
+	if errors.As(err, &f) && f.class != "" && f.class != "git_exit" {
+		return classified(f.class, f.code, errors.New(message))
+	}
+	return errors.New(message)
 }
 
 func noSymlinkPath(path string) error {
@@ -441,10 +481,11 @@ func (r *Resolver) run(ctx context.Context, scratch string, source Source, dir s
 }
 
 func (r *Resolver) runTo(ctx context.Context, scratch string, source Source, dir string, sink io.Writer, args ...string) (string, error) {
-	return r.runToLimit(ctx, scratch, source, dir, sink, 64<<20, args...)
+	return r.runToLimit(ctx, scratch, source, dir, sink, 64<<20, nil, args...)
 }
 
-func (r *Resolver) runToLimit(ctx context.Context, scratch string, source Source, dir string, sink io.Writer, streamLimit int64, args ...string) (string, error) {
+func (r *Resolver) runToLimit(ctx context.Context, scratch string, source Source, dir string, sink io.Writer, streamLimit int64, stdin io.Reader, args ...string) (string, error) {
+	parent := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	options := []string{"-c", "protocol.allow=never", "-c", "protocol." + source.Transport + ".allow=always", "-c", "credential.helper=", "-c", "core.hooksPath=" + filepath.Join(scratch, "no-hooks"), "-c", "http.followRedirects=false", "-c", "core.askPass=", "-c", "submodule.recurse=false", "-c", "fetch.unpackLimit=1", "-c", "transfer.unpackLimit=1", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "fetch.writeCommitGraph=false", "-c", "pack.writeReverseIndex=false", "-c", "pack.threads=1", "-c", "pack.windowMemory=16m", "-c", "core.deltaBaseCacheLimit=16m", "-c", "core.packedGitLimit=64m", "-c", "fetch.fsckObjects=true"}
@@ -471,6 +512,7 @@ func (r *Resolver) runToLimit(ctx context.Context, scratch string, source Source
 		cmd.Stdout = &resourceSink{writer: sink, cancel: cancel, limit: streamLimit}
 	}
 	cmd.Stderr = diagnostic
+	cmd.Stdin = stdin
 	configureProcess(cmd)
 	cmd.WaitDelay = 500 * time.Millisecond
 	err := cmd.Run()
@@ -478,17 +520,30 @@ func (r *Resolver) runToLimit(ctx context.Context, scratch string, source Source
 	if cmd.Process != nil && !confirmResourceCleanup(cmd.Process.Pid) {
 		r.uncertainScratch.Store(scratch, struct{}{})
 		_ = os.WriteFile(filepath.Join(scratch, "process-cleanup-unknown"), []byte("unsettled process group\n"), 0600)
-		return "", errResource
+		return "", classified("cleanup_unknown", 0, errResource)
 	}
 	if output.exceeded || diagnostic.exceeded {
-		return "", errors.New("repository command output exceeded limit")
+		return "", classified("output_limit", 0, errors.New("repository command output exceeded limit"))
 	}
 	if err != nil {
+		var exit *exec.ExitError
+		exitCode := -1
+		if errors.As(err, &exit) {
+			exitCode = exit.ExitCode()
+		} else if cmd.Process == nil {
+			// The limiter itself could not be started.
+			return "", classified("tool_unsupported:prlimit", 0, errors.New("repository command failed"))
+		}
+		// Only a fixed token is matched; diagnostics are never returned.
+		diagnostic.mu.Lock()
+		unknownOption := bytes.Contains(diagnostic.buffer.Bytes(), []byte("unknown option")) || bytes.Contains(diagnostic.buffer.Bytes(), []byte("unknown switch"))
+		diagnostic.mu.Unlock()
 		if ctx.Err() != nil {
-			return "", fmt.Errorf("repository command cancelled: %w", ctx.Err())
+			// A local cancellation (stream or output budget) is a resource refusal.
+			return "", commandFailure(parent, fmt.Errorf("repository command cancelled: %w", ctx.Err()), -1, false)
 		}
 		// Command error and diagnostics can contain source URLs or credentials.
-		return "", errors.New("repository command failed")
+		return "", commandFailure(parent, errors.New("repository command failed"), exitCode, unknownOption)
 	}
 	return output.buffer.String(), nil
 }

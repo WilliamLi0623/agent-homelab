@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,6 +37,11 @@ type controlConfig struct {
 	export                                       func(context.Context, wp.Artifact) (wp.Artifact, error)
 	quiesce                                      func(context.Context, <-chan struct{}) error
 	stopTimeout                                  time.Duration
+	// toolCheck runs once before the control server accepts a turn. A
+	// failure keeps the server up and refuses every turn as setup_failed with
+	// its enumerated detail, so the Controller records it durably.
+	toolCheck   func(context.Context) error
+	diagnostics io.Writer
 }
 type turnIntent struct {
 	Version     int        `json:"version"`
@@ -76,6 +82,7 @@ type controlServer struct {
 	recovered   bool
 	sealRequest *wp.SealRequest
 	sealed      *wp.SealedResult
+	toolFailure string
 }
 
 func newControlServer(ctx context.Context, cfg controlConfig) (*controlServer, error) {
@@ -94,7 +101,38 @@ func newControlServer(ctx context.Context, cfg controlConfig) (*controlServer, e
 		store.Close()
 		return nil, errControl
 	}
+	if cfg.toolCheck != nil {
+		if e := cfg.toolCheck(ctx); e != nil {
+			c.toolFailure = setupDetailFor(e)
+			c.diagnostic("agentd: tool preflight failed detail=%s\n", c.toolFailure)
+		}
+	}
 	return c, nil
+}
+
+// diagnostic writes one fixed-format line; arguments are enumerated tokens
+// and integers only, never paths, URLs, Git output or credentials.
+func (c *controlServer) diagnostic(format string, args ...any) {
+	w := c.cfg.diagnostics
+	if w == nil {
+		w = os.Stderr
+	}
+	_, _ = fmt.Fprintf(w, format, args...)
+}
+
+// detailPeer reports whether the caller declared that it decodes
+// TurnReceipt.ErrorDetail. Absent or unrecognized means an older Controller.
+func detailPeer(h http.Header) bool {
+	found := false
+	for key, values := range h {
+		if strings.EqualFold(key, wp.HeaderReceiptDetail) {
+			if found || len(values) != 1 || values[0] != wp.ReceiptDetailVersion {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
 }
 func (c *controlServer) Close() error {
 	c.cancelWork()
@@ -259,7 +297,7 @@ func (c *controlServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeHTTPError(w, http.StatusBadRequest, "invalid request")
 			return
 		}
-		c.turn(w, req)
+		c.turn(w, req, detailPeer(r.Header))
 	case path == "/v1/result" && r.Method == http.MethodGet:
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -271,7 +309,7 @@ func (c *controlServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeHTTPError(w, http.StatusNotFound, "result not found")
 			return
 		}
-		writeJSON(w, http.StatusOK, c.latest.receipt)
+		writeJSON(w, http.StatusOK, c.latest.receipt.ForPeer(detailPeer(r.Header)))
 	case strings.HasPrefix(path, "/v1/operations/") && r.Method == http.MethodGet:
 		op := strings.TrimPrefix(path, "/v1/operations/")
 		c.mu.Lock()
@@ -281,7 +319,7 @@ func (c *controlServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeHTTPError(w, http.StatusNotFound, "operation not found")
 			return
 		}
-		writeJSON(w, http.StatusOK, turn.receipt)
+		writeJSON(w, http.StatusOK, turn.receipt.ForPeer(detailPeer(r.Header)))
 	case path == "/v1/seal" && r.Method == http.MethodPost:
 		var req wp.SealRequest
 		if !decodeControlBody(w, r, &req) || req.Validate() != nil || !c.bindingOK(req.Binding) || req.Binding.JobUID != job {
@@ -312,7 +350,7 @@ func decodeControlBody(w http.ResponseWriter, r *http.Request, out any) bool {
 	raw, e := io.ReadAll(http.MaxBytesReader(w, r.Body, wp.MaxControlBody))
 	return e == nil && wp.DecodeCanonical(raw, out) == nil
 }
-func (c *controlServer) turn(w http.ResponseWriter, req wp.TurnRequest) {
+func (c *controlServer) turn(w http.ResponseWriter, req wp.TurnRequest, peerDetail bool) {
 	hash, e := req.Digest()
 	if e != nil {
 		writeHTTPError(w, 400, "invalid request")
@@ -332,7 +370,7 @@ func (c *controlServer) turn(w http.ResponseWriter, req wp.TurnRequest) {
 		}
 		receipt := existing.receipt
 		c.mu.Unlock()
-		writeJSON(w, 200, receipt)
+		writeJSON(w, 200, receipt.ForPeer(peerDetail))
 		return
 	}
 	revision := int64(len(c.turns) + 1)
@@ -357,11 +395,13 @@ func (c *controlServer) turn(w http.ResponseWriter, req wp.TurnRequest) {
 	c.active.Add(1)
 	defer c.active.Done()
 	c.mu.Unlock()
-	code := ""
-	if backend == nil {
+	code, detail := "", ""
+	if c.toolFailure != "" {
+		code, detail = "setup_failed", c.toolFailure
+	} else if backend == nil {
 		backend, e = c.cfg.factory(c.workCtx, req)
 		if e != nil || backend == nil {
-			code = "setup_failed"
+			code, detail = "setup_failed", setupDetailFor(e)
 		} else {
 			c.mu.Lock()
 			c.backend = backend
@@ -388,6 +428,10 @@ func (c *controlServer) turn(w http.ResponseWriter, req wp.TurnRequest) {
 		receipt.ErrorCode = code
 		receipt.CommitSHA = ""
 		receipt.ThreadID = ""
+		if code == "setup_failed" {
+			receipt.ErrorDetail = detail
+			c.diagnostic("agentd: setup failed revision=%d detail=%s\n", req.Revision, detail)
+		}
 	} else {
 		receipt.State = wp.Succeeded
 		zero := 0
@@ -406,13 +450,14 @@ func (c *controlServer) turn(w http.ResponseWriter, req wp.TurnRequest) {
 	if c.store.Create(turnName(req.Revision, "receipt"), encodeControl(receipt)) != nil {
 		receipt.State = wp.Unknown
 		receipt.ErrorCode = "outcome_unknown"
+		receipt.ErrorDetail = ""
 		receipt.CommitSHA = ""
 		receipt.ValidationExitCode = nil
 		c.recovered = true
 	}
 	turn.receipt = receipt
 	c.mu.Unlock()
-	writeJSON(w, 200, receipt)
+	writeJSON(w, 200, receipt.ForPeer(peerDetail))
 }
 func (c *controlServer) seal(w http.ResponseWriter, req wp.SealRequest) {
 	c.mu.Lock()

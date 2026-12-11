@@ -290,11 +290,20 @@ func main() {
 		os.Exit(1)
 	}
 
-	codex := flag.String("codex", "codex", "Codex executable")
-	listen := flag.String("listen", "", "HTTP listen address")
-	flag.Parse()
+	opts, selfTest, flagErr := parseFlags(os.Args[1:])
+	if errors.Is(flagErr, flag.ErrHelp) {
+		os.Exit(0)
+	}
+	if flagErr != nil {
+		fmt.Fprintln(os.Stderr, "agentd:", flagErr)
+		os.Exit(2)
+	}
+	codex, listen := &opts.codex, &opts.listen
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if selfTest {
+		os.Exit(sourceSelfTest(ctx, os.Stdout, opts.selfTest))
+	}
 	environment := os.Environ()
 	if strings.TrimSpace(*listen) != "" {
 		if err := serveControl(ctx, *listen, *codex, environment); err != nil {
