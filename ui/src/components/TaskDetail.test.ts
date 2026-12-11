@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { continuationIntentFor, formatCancellationNotice, formatHistoricalAttemptProfile } from "./TaskDetail";
 import type { ContinuationIntent } from "./TaskDetail";
 import { continueTask } from "../api/controller";
+import { createTranslator } from "../i18n/translate";
+const t = createTranslator("en");
 afterEach(() => vi.unstubAllGlobals());
 
 describe("historical attempt profile", () => {
@@ -14,12 +16,18 @@ describe("historical attempt profile", () => {
 describe("cancellation status", () => {
   const cancellation = { id: "cancel-old", task_id: "task-one", attempt_id: "attempt-old", outcome: "CANCELLED" as const, state: "SETTLED" as const, cleanup_state: "PENDING" as const };
   it("identifies the original attempt instead of claiming the current task stopped", () => {
-    const notice = formatCancellationNotice(cancellation, false);
+    const notice = t.message(formatCancellationNotice(cancellation, false));
     expect(notice).toContain("Attempt attempt-old");
     expect(notice).toContain("cleanup is pending");
   });
   it("does not describe accepted cancellation as a stopped worker", () => {
-    expect(formatCancellationNotice({ ...cancellation, state: "REQUESTED" }, true)).toContain("not yet confirmed stopped");
+    expect(t.message(formatCancellationNotice({ ...cancellation, state: "REQUESTED" }, true))).toContain("not yet confirmed stopped");
+  });
+  it("names a cold request and keeps the raw attempt id in every locale", () => {
+    expect(formatCancellationNotice({ ...cancellation, attempt_id: undefined, cleanup_state: "DONE" }, false)).toEqual({ key: "cancel.cold.cleaned" });
+    for (const locale of ["zh-CN", "zh-TW", "ja", "ko"] as const) {
+      expect(createTranslator(locale).message(formatCancellationNotice(cancellation, true))).toContain("attempt-old");
+    }
   });
 });
 

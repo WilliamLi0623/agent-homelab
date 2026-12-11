@@ -94,7 +94,8 @@ describe("task detail selection race (F2)", () => {
     await flush();
     replyDetail(queue, { ...taskB, state: "RUNNING" }, [attemptB]);
     await flush();
-    expect(screen.getAllByText("validating").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Validating").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("VALIDATING").length).toBeGreaterThan(0);
   });
 
   it("starts an attempt for the shown task only", async () => {

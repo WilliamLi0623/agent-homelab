@@ -3,6 +3,10 @@ import { cancelTask, cancellationIntentFor, continueTask, ControllerError, getTa
 import { subscribeToTaskEvents } from "../api/events";
 import type { Task, TaskAttempt, TaskEvent, TaskMessage } from "../types";
 import type { CancellationIdentity } from "../api/controller";
+import { useI18n } from "../i18n/context";
+import type { Message } from "../i18n/types";
+import { failureCodeKey, failureDetailMessages, stateKey } from "./labels";
+import StateBadge from "./StateBadge";
 
 interface TaskDetailProps {
   taskID: string;
@@ -16,16 +20,12 @@ export function formatHistoricalAttemptProfile(profile: string): string {
   return profile;
 }
 
-export function formatCancellationNotice(cancellation: CancellationIdentity, pending: boolean): string {
-  const target = cancellation.attempt_id ? `Attempt ${cancellation.attempt_id}` : "The request made before an attempt existed";
-  if (pending) return `${target}: cancellation is pending; work is not yet confirmed stopped.`;
-  return cancellation.cleanup_state === "DONE"
-    ? `${target}: cancellation completed and resources were cleaned up.`
-    : `${target}: cancellation completed. Resource cleanup is pending.`;
-}
-
-function stateLabel(state: string): string {
-  return state.replaceAll("_", " ").toLowerCase();
+// Names the attempt the cancellation was made for instead of claiming the
+// current task stopped. Returned as a message so the view translates it.
+export function formatCancellationNotice(cancellation: CancellationIdentity, pending: boolean): Message {
+  const outcome = pending ? "pending" : cancellation.cleanup_state === "DONE" ? "cleaned" : "cleanupPending";
+  if (cancellation.attempt_id) return { key: `cancel.attempt.${outcome}`, params: { id: cancellation.attempt_id } };
+  return { key: `cancel.cold.${outcome}` };
 }
 
 function makeIdempotencyKey(): string {
@@ -89,6 +89,7 @@ function settleDeliveredContinuation(taskID: string, intent: ContinuationIntent)
 }
 
 export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
+  const { t, format } = useI18n();
   const [task, setTask] = useState<Task>();
   const [attempts, setAttempts] = useState<TaskAttempt[]>([]);
   const [messages, setMessages] = useState<TaskMessage[]>([]);
@@ -97,7 +98,7 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
   const [loading, setLoading] = useState(true);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<ControllerError>();
-  const [notice, setNotice] = useState<string>();
+  const [notice, setNotice] = useState<Message>();
   const continuationIntent = useRef<ContinuationIntent | undefined>(pendingContinuations.get(taskID)?.intent);
   function setBody(update: string | ((current: string) => string)) {
     setBodyState((current) => {
@@ -163,7 +164,7 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
     setNotice(undefined);
     void refresh(taskID)
       .catch((cause: unknown) => {
-        if (active) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "Could not load task details."));
+        if (active) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "error.task.loadDetail"));
       })
       .finally(() => active && setLoading(false));
     const subscription = subscribeToTaskEvents(taskID, {
@@ -172,8 +173,8 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
         setEvents((current) => current.some((item) => item.id === event.id) ? current : [...current, event]);
         void refresh(taskID).catch(() => undefined);
       },
-      onError(cause) {
-        if (active) setError(new ControllerError(0, cause.message));
+      onError() {
+        if (active) setError(new ControllerError(0, "error.events.malformed"));
       },
     });
     return () => {
@@ -186,7 +187,7 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
   // still the selected task.
   function shownTarget(): Task | undefined {
     if (task && task.id === taskID && task.id === currentTaskID.current) return task;
-    setError(new ControllerError(409, "The shown task changed; review it before acting."));
+    setError(new ControllerError(409, "error.task.shownChanged"));
     return undefined;
   }
 
@@ -199,7 +200,7 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
     try {
       await refresh(requestedID);
     } catch {
-      if (requestedID === currentTaskID.current) setError(new ControllerError(0, "The operation was accepted, but the task view could not be refreshed. Reload the task to see its current state."));
+      if (requestedID === currentTaskID.current) setError(new ControllerError(0, "error.task.refreshFailed"));
     }
   }
 
@@ -212,9 +213,9 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
     try {
       const result = await retryTask(target.id);
       if (!showTask(target.id, result.task, claim(target.id))) return;
-      setNotice("Retry attempt created.");
+      setNotice({ key: "detail.retryCreated" });
     } catch (cause: unknown) {
-      if (target.id === currentTaskID.current) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "The operation could not be completed."));
+      if (target.id === currentTaskID.current) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "error.task.operationFailed"));
       return;
     } finally {
       setWorking(false);
@@ -236,7 +237,7 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
       if (!showTask(target.id, result.task, claim(target.id))) return;
       setNotice(formatCancellationNotice(result.cancellation, result.pending));
     } catch (cause: unknown) {
-      if (target.id === currentTaskID.current) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "Cancellation could not be confirmed. Retry uses the same request identity."));
+      if (target.id === currentTaskID.current) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "error.task.cancelUnconfirmed"));
       return;
     } finally {
       setWorking(false);
@@ -254,9 +255,9 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
       const result = await startTaskAttempt(target.id);
       if (!showTask(target.id, result.task, claim(target.id))) return;
       setAttempts((current) => [...current, result.attempt]);
-      setNotice(`Attempt ${result.attempt.number} created.`);
+      setNotice({ key: "detail.attemptCreated", params: { number: result.attempt.number } });
     } catch (cause: unknown) {
-      if (target.id === currentTaskID.current) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "The attempt could not be started."));
+      if (target.id === currentTaskID.current) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "error.task.attemptStartFailed"));
     } finally {
       setWorking(false);
     }
@@ -282,9 +283,10 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
         setBody((current) => current.trim() === message ? "" : current);
       }
       if (target.id !== currentTaskID.current) return;
-      setNotice(result.state === "UNKNOWN" ? "Continuation outcome is unknown. Retry checks the same request." : `Continuation ${stateLabel(result.state)}.`);
+      const shownState = stateKey("continuation", result.state);
+      setNotice(result.state === "UNKNOWN" ? { key: "detail.continuationUnknown" } : { key: "detail.continuationState", params: { state: shownState ? `${t.message({ key: shownState })} (${result.state})` : result.state } });
     } catch (cause: unknown) {
-      if (target.id === currentTaskID.current) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "The continuation could not be delivered."));
+      if (target.id === currentTaskID.current) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "error.task.continuationFailed"));
       return;
     } finally {
       setWorking(false);
@@ -292,29 +294,44 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
     await refreshAfterMutation(target.id);
   }
 
-  if (loading) return <aside className="task-detail-panel"><p className="state-message">Loading task detail…</p></aside>;
-  if (!task) return <aside className="task-detail-panel"><p className="state-message">Task detail is unavailable.</p></aside>;
+  if (loading) return <aside className="task-detail-panel"><p className="state-message">{t("detail.loading")}</p></aside>;
+  if (!task) return <aside className="task-detail-panel"><p className="state-message">{t("detail.unavailable")}</p></aside>;
 
   return (
     <aside className="task-detail-panel" aria-labelledby="detail-title">
-      <div className="section-heading"><div><p className="eyebrow">Selected task</p><h2 id="detail-title">{task.objective}</h2></div><span className={`state state-${task.state.toLowerCase()}`}>{stateLabel(task.state)}</span></div>
-      {error && <div className="notice notice-error" role="alert">{error.message}</div>}
-      {notice && <div className="notice notice-success" role="status">{notice}</div>}
-      <dl className="detail-list"><div><dt>Repository</dt><dd>{task.repository}</dd></div><div><dt>Base ref</dt><dd>{task.base_ref}</dd></div><div><dt>Execution</dt><dd>{task.execution_class}</dd></div><div><dt>Task ID</dt><dd className="mono">{task.id}</dd></div></dl>
+      <div className="section-heading"><div><p className="eyebrow">{t("detail.eyebrow")}</p><h2 id="detail-title">{task.objective}</h2></div><StateBadge kind="task" code={task.state} /></div>
+      {error && <div className="notice notice-error" role="alert"><span>{t.message({ key: error.messageKey })}</span>{error.status > 0 && <code className="notice-code">{`${error.status} ${error.errorClass}`}</code>}</div>}
+      {notice && <div className="notice notice-success" role="status">{t.message(notice)}</div>}
+      <dl className="detail-list"><div><dt>{t("detail.repository")}</dt><dd>{task.repository}</dd></div><div><dt>{t("detail.baseRef")}</dt><dd>{task.base_ref}</dd></div><div><dt>{t("detail.execution")}</dt><dd>{task.execution_class}</dd></div><div><dt>{t("detail.taskId")}</dt><dd className="mono">{task.id}</dd></div></dl>
 
-      <section className="detail-section" aria-labelledby="attempts-title"><div className="subsection-heading"><h3 id="attempts-title">Attempts</h3><span className="muted-label">{attempts.length}</span></div>
-        {attempts.length === 0 && <form className="inline-form" onSubmit={submitAttempt}><label htmlFor="attempt-profile">Worker role<output id="attempt-profile" aria-readonly="true">Automatic (Codex quota state)</output></label><button className="button button-primary" disabled={working}>Start attempt</button></form>}
-        {attempts.length > 0 && <ol className="attempt-list">{attempts.map((attempt) => <li key={attempt.id}><span><strong>Attempt {attempt.number}</strong><small className="mono">Historical profile: {formatHistoricalAttemptProfile(attempt.model_profile)}</small></span><span className={`state state-${attempt.state.toLowerCase()}`}>{stateLabel(attempt.state)}</span></li>)}</ol>}
+      <section className="detail-section" aria-labelledby="attempts-title"><div className="subsection-heading"><h3 id="attempts-title">{t("detail.attempts")}</h3><span className="muted-label">{format.number(attempts.length)}</span></div>
+        {attempts.length === 0 && <form className="inline-form" onSubmit={submitAttempt}><label htmlFor="attempt-profile">{t("console.form.workerRole")}<output id="attempt-profile" aria-readonly="true">{t("console.form.workerRoleAutomatic")}</output></label><button className="button button-primary" disabled={working}>{t("detail.startAttempt")}</button></form>}
+        {attempts.length > 0 && <ol className="attempt-list">{attempts.map((attempt) => <li key={attempt.id}><span><strong>{t("detail.attemptNumber", { number: attempt.number })}</strong><small className="mono">{t("detail.historicalProfile", { profile: formatHistoricalAttemptProfile(attempt.model_profile) })}</small><AttemptFailure code={attempt.failure_code} detail={attempt.failure_detail} /></span><StateBadge kind="attempt" code={attempt.state} /></li>)}</ol>}
       </section>
 
-      <section className="detail-section" aria-labelledby="messages-title"><div className="subsection-heading"><h3 id="messages-title">Conversation</h3><span className="muted-label">{messages.length} messages</span></div>
-        <div className="message-list">{messages.length === 0 ? <p className="state-message">No operator messages yet.</p> : messages.map((message) => <article className={`message message-${message.role}`} key={message.id}><div className="message-meta">{message.role} · {new Date(message.created_at).toLocaleString()}</div><p>{message.body}</p></article>)}</div>
-        {latestAttempt && !terminalAttemptStates.has(latestAttempt.state) && <form className="continuation-form" onSubmit={submitContinuation}><label htmlFor="continuation-body">Continue this attempt<textarea id="continuation-body" rows={3} value={body} onChange={(event) => setBody(event.target.value)} placeholder="Send a bounded instruction to the running attempt." /></label><button className="button button-primary" disabled={!canContinue || working}>{working ? "Sending…" : "Send continuation"}</button></form>}
+      <section className="detail-section" aria-labelledby="messages-title"><div className="subsection-heading"><h3 id="messages-title">{t("detail.conversation")}</h3><span className="muted-label">{t("detail.messageCount", { count: messages.length })}</span></div>
+        <div className="message-list">{messages.length === 0 ? <p className="state-message">{t("detail.noMessages")}</p> : messages.map((message) => <article className={`message message-${message.role}`} key={message.id}><div className="message-meta">{message.role} · <time dateTime={message.created_at} title={format.relativeTime(message.created_at)}>{format.dateTime(message.created_at)}</time></div><p>{message.body}</p></article>)}</div>
+        {latestAttempt && !terminalAttemptStates.has(latestAttempt.state) && <form className="continuation-form" onSubmit={submitContinuation}><label htmlFor="continuation-body">{t("detail.continueLabel")}<textarea id="continuation-body" rows={3} value={body} onChange={(event) => setBody(event.target.value)} placeholder={t("detail.continuePlaceholder")} /></label><button className="button button-primary" disabled={!canContinue || working}>{working ? t("common.sending") : t("detail.sendContinuation")}</button></form>}
       </section>
 
-      <section className="detail-section" aria-labelledby="events-title"><div className="subsection-heading"><h3 id="events-title">Event timeline</h3><span className="muted-label">live cursor</span></div><ol className="event-list">{events.length === 0 ? <li className="state-message">No events recorded.</li> : events.slice().reverse().map((event) => <li key={event.id}><span className="event-dot" aria-hidden="true" /><span><strong>{event.type}</strong><small>{new Date(event.created_at).toLocaleString()}</small></span></li>)}</ol></section>
+      <section className="detail-section" aria-labelledby="events-title"><div className="subsection-heading"><h3 id="events-title">{t("detail.events")}</h3><span className="muted-label">{t("detail.liveCursor")}</span></div><ol className="event-list">{events.length === 0 ? <li className="state-message">{t("detail.noEvents")}</li> : events.slice().reverse().map((event) => <li key={event.id}><span className="event-dot" aria-hidden="true" /><span><strong className="mono">{event.type}</strong><small><time dateTime={event.created_at} title={format.relativeTime(event.created_at)}>{format.dateTime(event.created_at)}</time></small></span></li>)}</ol></section>
 
-      <div className="guarded-actions"><button className="button button-quiet" disabled={working || terminalTaskStates.has(task.state)} onClick={() => void cancelCurrentAttempt()}>Cancel</button><button className="button button-quiet" disabled={working || !["FAILED", "BLOCKED", "CANCELLED"].includes(task.state)} onClick={() => void retryShownTask()}>Retry</button></div>
+      <div className="guarded-actions"><button className="button button-quiet" disabled={working || terminalTaskStates.has(task.state)} onClick={() => void cancelCurrentAttempt()}>{t("common.cancel")}</button><button className="button button-quiet" disabled={working || !["FAILED", "BLOCKED", "CANCELLED"].includes(task.state)} onClick={() => void retryShownTask()}>{t("common.retry")}</button></div>
     </aside>
+  );
+}
+
+// The worker's failure tokens: a translated label when the token is known,
+// and always the raw token, which operators search for.
+function AttemptFailure({ code, detail }: { code?: string; detail?: string }) {
+  const { t } = useI18n();
+  if (!code) return null;
+  const codeKey = failureCodeKey(code);
+  const parts = detail ? failureDetailMessages(detail) : undefined;
+  return (
+    <>
+      <small className="attempt-failure">{codeKey && <span>{t("detail.failure", { label: t.message({ key: codeKey }) })} </span>}<code className="mono">{code}</code></small>
+      {detail && <small className="attempt-failure">{parts && <span>{t("detail.failureDetail", { stage: t.message(parts.stage), cause: t.message(parts.cause) })} </span>}<code className="mono">{detail}</code></small>}
+    </>
   );
 }

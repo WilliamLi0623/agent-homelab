@@ -2,12 +2,12 @@ import { FormEvent, useEffect, useRef, useState } from "react";
 import { ControllerError, createTask, listTasks } from "./api/controller";
 import type { Task } from "./types";
 import TaskDetail from "./components/TaskDetail";
+import StateBadge from "./components/StateBadge";
+import { I18nProvider, useI18n } from "./i18n/context";
+import LanguageSwitcher from "./i18n/LanguageSwitcher";
+import type { Message } from "./i18n/types";
 
 const initialForm = { repository: "", base_ref: "main", objective: "" };
-
-function stateLabel(state: Task["state"]): string {
-  return state.replaceAll("_", " ").toLowerCase();
-}
 
 function makeIdempotencyKey(): string {
   return `ui-${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -28,9 +28,12 @@ export function submissionIntentFor(current: SubmissionIntent | undefined, form:
   return { form: { ...form }, key: makeIdempotencyKey() };
 }
 
-const unknownOutcomeMessage = "The outcome is unknown: the task may have been created. Submitting the same form again checks the same request.";
-
 export default function App() {
+  return <I18nProvider titleKey="console.documentTitle"><TaskConsole /></I18nProvider>;
+}
+
+function TaskConsole() {
+  const { t, format } = useI18n();
   const [tasks, setTasks] = useState<Task[]>([]);
   const [selectedID, setSelectedID] = useState<string>();
   const [loading, setLoading] = useState(true);
@@ -38,7 +41,7 @@ export default function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [form, setForm] = useState(initialForm);
   const [creating, setCreating] = useState(false);
-  const [createdMessage, setCreatedMessage] = useState<string>();
+  const [createdMessage, setCreatedMessage] = useState<Message>();
   const submission = useRef<SubmissionIntent | undefined>(undefined);
 
   useEffect(() => {
@@ -51,7 +54,7 @@ export default function App() {
         }
       })
       .catch((cause: unknown) => {
-        if (active) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "Could not load tasks."));
+        if (active) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "error.task.loadList"));
       })
       .finally(() => active && setLoading(false));
     return () => {
@@ -72,10 +75,10 @@ export default function App() {
       setTasks((current) => [task, ...current.filter((item) => item.id !== task.id)]);
       setSelectedID(task.id);
       setForm(initialForm);
-      setCreatedMessage("Task submitted. Start an attempt from the task detail view.");
+      setCreatedMessage({ key: "console.created" });
     } catch (cause: unknown) {
-      if (!(cause instanceof ControllerError)) setError(new ControllerError(0, unknownOutcomeMessage, "unavailable"));
-      else if (cause.errorClass === "unavailable") setError(new ControllerError(cause.status, unknownOutcomeMessage, cause.errorClass));
+      if (!(cause instanceof ControllerError)) setError(new ControllerError(0, "error.task.unknownOutcome", "unavailable"));
+      else if (cause.errorClass === "unavailable") setError(new ControllerError(cause.status, "error.task.unknownOutcome", cause.errorClass));
       else setError(cause);
     } finally {
       setCreating(false);
@@ -86,57 +89,61 @@ export default function App() {
     setTasks((current) => current.map((task) => task.id === updated.id ? updated : task));
   }
 
+  const active = tasks.filter((task) => ["RUNNING", "DISPATCHED", "VALIDATING", "PUBLISHING"].includes(task.state)).length;
+  const attention = tasks.filter((task) => ["FAILED", "BLOCKED"].includes(task.state)).length;
+
   return (
     <div className="app-shell">
       <header className="topbar">
-        <div className="brand"><span className="brand-mark" aria-hidden="true" /> <span>Codex task console</span></div>
-        <button type="button" className="menu-button" aria-expanded={mobileNavOpen} aria-controls="main-nav" onClick={() => setMobileNavOpen((open) => !open)}>Menu</button>
-        <nav id="main-nav" className={mobileNavOpen ? "main-nav is-open" : "main-nav"} aria-label="Primary navigation">
-          <a href="#tasks" onClick={() => setMobileNavOpen(false)}>Tasks</a>
-          <a href="#new-task" onClick={() => setMobileNavOpen(false)}>New task</a>
-          <a href="#operations" onClick={() => setMobileNavOpen(false)}>Operations</a>
+        <div className="brand"><span className="brand-mark" aria-hidden="true" /> <span>{t("console.brand")}</span></div>
+        <button type="button" className="menu-button" aria-expanded={mobileNavOpen} aria-controls="main-nav" onClick={() => setMobileNavOpen((open) => !open)}>{t("console.menu")}</button>
+        <nav id="main-nav" className={mobileNavOpen ? "main-nav is-open" : "main-nav"} aria-label={t("common.primaryNavigation")}>
+          <a href="#tasks" onClick={() => setMobileNavOpen(false)}>{t("console.nav.tasks")}</a>
+          <a href="#new-task" onClick={() => setMobileNavOpen(false)}>{t("console.newTask")}</a>
+          <a href="#operations" onClick={() => setMobileNavOpen(false)}>{t("console.nav.operations")}</a>
         </nav>
-        <span className="connection-status" aria-label="Controller connection status">Private console</span>
+        <span className="connection-status" aria-label={t("console.connection.label")}>{t("console.connection.private")}</span>
+        <LanguageSwitcher />
       </header>
 
       <main className="main-content">
         <section className="page-intro" aria-labelledby="page-title">
           <div>
-            <p className="eyebrow">Controller / operator view</p>
-            <h1 id="page-title">Tasks</h1>
-            <p className="intro-copy">Create work, follow durable state, and continue an existing attempt without exposing infrastructure credentials.</p>
+            <p className="eyebrow">{t("console.intro.eyebrow")}</p>
+            <h1 id="page-title">{t("console.intro.title")}</h1>
+            <p className="intro-copy">{t("console.intro.copy")}</p>
           </div>
-          <a className="button button-primary" href="#new-task">New task</a>
+          <a className="button button-primary" href="#new-task">{t("console.newTask")}</a>
         </section>
 
-        {error && <div className="notice notice-error" role="alert"><strong>Could not complete that request.</strong><span>{error.message}</span></div>}
-        {createdMessage && <div className="notice notice-success" role="status">{createdMessage}</div>}
+        {error && <div className="notice notice-error" role="alert"><strong>{t("console.error.heading")}</strong><span>{t.message({ key: error.messageKey })}</span>{error.status > 0 && <code className="notice-code">{`${error.status} ${error.errorClass}`}</code>}</div>}
+        {createdMessage && <div className="notice notice-success" role="status">{t.message(createdMessage)}</div>}
 
-        <section className="metric-row" aria-label="Task summary">
-          <div><span className="metric-label">Visible tasks</span><strong className="metric-value">{tasks.length}</strong></div>
-          <div><span className="metric-label">Active</span><strong className="metric-value">{tasks.filter((task) => ["RUNNING", "DISPATCHED", "VALIDATING", "PUBLISHING"].includes(task.state)).length}</strong></div>
-          <div><span className="metric-label">Needs attention</span><strong className="metric-value">{tasks.filter((task) => ["FAILED", "BLOCKED"].includes(task.state)).length}</strong></div>
+        <section className="metric-row" aria-label={t("console.summary.label")}>
+          <div><span className="metric-label">{t("console.summary.visible")}</span><strong className="metric-value">{format.number(tasks.length)}</strong></div>
+          <div><span className="metric-label">{t("console.summary.active")}</span><strong className="metric-value">{format.number(active)}</strong></div>
+          <div><span className="metric-label">{t("console.summary.attention")}</span><strong className="metric-value">{format.number(attention)}</strong></div>
         </section>
 
         <section id="tasks" className="workspace-grid">
           <div className="task-list-panel" aria-labelledby="task-list-title">
-            <div className="section-heading"><div><p className="eyebrow">Durable records</p><h2 id="task-list-title">Recent tasks</h2></div><span className="muted-label">{loading ? "Loading" : `${tasks.length} total`}</span></div>
-            {loading && <p className="state-message" role="status">Loading tasks…</p>}
-            {!loading && tasks.length === 0 && <p className="state-message">No tasks yet. Create one to begin.</p>}
-            {!loading && tasks.length > 0 && <ul className="task-list" role="list">{tasks.map((task) => <li key={task.id}><button type="button" className={task.id === selectedID ? "task-row is-selected" : "task-row"} onClick={() => setSelectedID(task.id)}><span className="task-row-main"><strong>{task.objective}</strong><span>{task.repository} · {task.base_ref}</span></span><span className={`state state-${task.state.toLowerCase()}`}>{stateLabel(task.state)}</span></button></li>)}</ul>}
+            <div className="section-heading"><div><p className="eyebrow">{t("console.list.eyebrow")}</p><h2 id="task-list-title">{t("console.list.title")}</h2></div><span className="muted-label">{loading ? t("common.loading") : t("console.list.total", { count: tasks.length })}</span></div>
+            {loading && <p className="state-message" role="status">{t("console.list.loading")}</p>}
+            {!loading && tasks.length === 0 && <p className="state-message">{t("console.list.empty")}</p>}
+            {!loading && tasks.length > 0 && <ul className="task-list" role="list">{tasks.map((task) => <li key={task.id}><button type="button" className={task.id === selectedID ? "task-row is-selected" : "task-row"} onClick={() => setSelectedID(task.id)}><span className="task-row-main"><strong>{task.objective}</strong><span>{task.repository} · {task.base_ref}</span></span><StateBadge kind="task" code={task.state} /></button></li>)}</ul>}
           </div>
 
-          {selectedID ? <TaskDetail key={selectedID} taskID={selectedID} onTaskChanged={updateTask} /> : <aside className="task-detail-panel"><p className="state-message">Select a task to inspect its event timeline and continuation controls.</p></aside>}
+          {selectedID ? <TaskDetail key={selectedID} taskID={selectedID} onTaskChanged={updateTask} /> : <aside className="task-detail-panel"><p className="state-message">{t("console.detail.placeholder")}</p></aside>}
         </section>
 
         <section id="new-task" className="new-task-section" aria-labelledby="new-task-title">
-          <div className="section-heading"><div><p className="eyebrow">Create work</p><h2 id="new-task-title">New task</h2></div></div>
+          <div className="section-heading"><div><p className="eyebrow">{t("console.form.eyebrow")}</p><h2 id="new-task-title">{t("console.newTask")}</h2></div></div>
           <form className="task-form" onSubmit={submitTask}>
-            <label htmlFor="repository">Repository<input id="repository" name="repository" required value={form.repository} onChange={(event) => setForm({ ...form, repository: event.target.value })} placeholder="owner/repository" /></label>
-            <label htmlFor="base-ref">Base ref<input id="base-ref" name="base_ref" required value={form.base_ref} onChange={(event) => setForm({ ...form, base_ref: event.target.value })} /></label>
-            <label htmlFor="worker-role">Worker role<output id="worker-role" aria-readonly="true">Automatic (Codex quota state)</output></label>
-            <label className="field-wide" htmlFor="objective">Objective<textarea id="objective" name="objective" required rows={4} value={form.objective} onChange={(event) => setForm({ ...form, objective: event.target.value })} placeholder="Describe the change and the evidence you expect." /></label>
-            <div className="form-actions"><button type="submit" className="button button-primary" disabled={creating}>{creating ? "Submitting…" : "Submit task"}</button><span className="helper-text">The Controller owns scheduling, worker allocation, and provider routing.</span></div>
+            <label htmlFor="repository">{t("console.form.repository")}<input id="repository" name="repository" required value={form.repository} onChange={(event) => setForm({ ...form, repository: event.target.value })} placeholder={t("console.form.repositoryPlaceholder")} /></label>
+            <label htmlFor="base-ref">{t("console.form.baseRef")}<input id="base-ref" name="base_ref" required value={form.base_ref} onChange={(event) => setForm({ ...form, base_ref: event.target.value })} /></label>
+            <label htmlFor="worker-role">{t("console.form.workerRole")}<output id="worker-role" aria-readonly="true">{t("console.form.workerRoleAutomatic")}</output></label>
+            <label className="field-wide" htmlFor="objective">{t("console.form.objective")}<textarea id="objective" name="objective" required rows={4} value={form.objective} onChange={(event) => setForm({ ...form, objective: event.target.value })} placeholder={t("console.form.objectivePlaceholder")} /></label>
+            <div className="form-actions"><button type="submit" className="button button-primary" disabled={creating}>{creating ? t("console.form.submitting") : t("console.form.submit")}</button><span className="helper-text">{t("console.form.helper")}</span></div>
           </form>
         </section>
       </main>

@@ -1,9 +1,15 @@
+import type { MessageKey } from "../i18n/types";
 import type { ApprovalRequest, RoutingStatus, SessionHistory, SessionNotice, SessionSummary } from "./types";
 
+// The error carries a message key that the view translates; `message` is the
+// key too. No upstream body text is ever kept.
 export class SessionUIError extends Error {
+  readonly messageKey: MessageKey;
   constructor(readonly status: number, reason?: string) {
-    super(safeMessage(status, reason));
+    const key = safeMessage(status, reason);
+    super(key);
     this.name = "SessionUIError";
+    this.messageKey = key;
   }
 }
 
@@ -21,14 +27,14 @@ export interface EventSourceLike {
 
 export type SessionConnection = "connecting" | "connected" | "reconnecting";
 
-function safeMessage(status: number, reason?: string): string {
-  if (status === 503 && reason === "intake_paused") return "Task intake is paused by the operator.";
-  if (status === 413) return "The request is too large to send.";
-  if (status === 401 || status === 403) return "The local session UI authorization expired. Reload this page.";
-  if (status === 404) return "This local session is no longer available.";
-  if (status === 409) return "That approval is no longer pending or is not supported.";
-  if (status >= 500) return "The local Codex session service is unavailable.";
-  return "The request could not be completed.";
+export function safeMessage(status: number, reason?: string): MessageKey {
+  if (status === 503 && reason === "intake_paused") return "error.intakePaused";
+  if (status === 413) return "error.tooLarge";
+  if (status === 401 || status === 403) return "error.session.auth";
+  if (status === 404) return "error.session.notFound";
+  if (status === 409) return "error.session.conflict";
+  if (status >= 500) return "error.session.unavailable";
+  return "error.request";
 }
 
 async function errorReason(response: Response): Promise<string | undefined> {

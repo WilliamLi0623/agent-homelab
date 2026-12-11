@@ -32,6 +32,10 @@ export interface TaskAttempt {
   number: number;
   model_profile: string;
   state: string;
+  // Read-only worker failure tokens of the attempt's failed turn, for example
+  // setup_failed and source.budget/tool_unsupported:git.
+  failure_code?: string;
+  failure_detail?: string;
 }
 
 export type WorkerModelProfile = "worker";

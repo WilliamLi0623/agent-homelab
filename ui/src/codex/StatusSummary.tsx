@@ -1,44 +1,51 @@
+import { useI18n, type I18n } from "../i18n/context";
 import type { RoutingStatus } from "./types";
 
-function observedLabel(status: RoutingStatus): string {
-  if (!status.observed_at) return "No quota observation available";
-  if (!status.fresh) return `Last known reading · ${new Date(status.observed_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}`;
-  return `Fresh reading · ${new Date(status.observed_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}`;
+// Provider, model and effort names are identifiers and are not translated.
+const NORMAL_ROUTE = "OpenAI · gpt-6-luna · high";
+const FALLBACK_ROUTE = "Spark · muse-spark-1.3-contributor · xhigh";
+const FALLBACK_PROVIDER = "Spark";
+
+function observedLabel(status: RoutingStatus, { t, format }: I18n): string {
+  if (!status.observed_at) return t("status.observed.none");
+  const params = {
+    time: format.dateTime(status.observed_at, { dateStyle: "medium", timeStyle: "short" }),
+    relative: format.relativeTime(status.observed_at),
+  };
+  return status.fresh ? t("status.observed.fresh", params) : t("status.observed.stale", params);
 }
 
-function routeDescription(status: RoutingStatus): string {
+function routeDescription(status: RoutingStatus, { t }: I18n): string {
   if (status.mode === "normal") {
-    if (!status.can_start || !status.published) return "OpenAI · gpt-6-luna · high — publication is not ready";
-    return status.fresh
-      ? "OpenAI · gpt-6-luna · high"
-      : "Last published route · OpenAI · gpt-6-luna · high; refreshed before session creation.";
+    if (!status.can_start || !status.published) return t("status.route.notReady", { route: NORMAL_ROUTE });
+    return status.fresh ? NORMAL_ROUTE : t("status.route.lastPublished", { route: NORMAL_ROUTE });
   }
   if (status.mode === "quota_fallback") {
-    return status.fallback_enabled
-      ? "Spark · muse-spark-1.3-contributor · xhigh"
-      : "Spark route detected · disabled pending subagent route verification";
+    return status.fallback_enabled ? FALLBACK_ROUTE : t("status.route.fallbackDisabled", { provider: FALLBACK_PROVIDER });
   }
-  return "No route from the current snapshot; creating a session will re-check quota.";
+  return t("status.route.none");
 }
 
 export default function StatusSummary({ status }: { status: RoutingStatus }) {
-  const label = status.mode === "normal" ? "Normal route" : status.mode === "quota_fallback" ? "Quota exhausted" : "Quota state unknown";
+  const i18n = useI18n();
+  const { t, format } = i18n;
+  const label = status.mode === "normal" ? t("status.mode.normal") : status.mode === "quota_fallback" ? t("status.mode.fallback") : t("status.mode.unknown");
   return (
-    <section className="route-summary" aria-label="Quota and next route">
+    <section className="route-summary" aria-label={t("status.label")}>
       <div className="route-summary__state">
         <span className={`route-indicator route-indicator--${status.mode}`} aria-hidden="true" />
         <div>
           <h2>{label}</h2>
-          <p>{observedLabel(status)}</p>
+          <p>{observedLabel(status, i18n)}</p>
         </div>
       </div>
       <div className="route-summary__selection">
-        <span className="field-label">Next new session</span>
-        <p>{routeDescription(status)}</p>
+        <span className="field-label">{t("status.nextSession")}</span>
+        <p>{routeDescription(status, i18n)}</p>
       </div>
       <div className="route-summary__generation">
-        <span className="field-label">Route generation</span>
-        <strong>{status.generation}</strong>
+        <span className="field-label">{t("status.generation")}</span>
+        <strong>{format.number(status.generation)}</strong>
       </div>
     </section>
   );
