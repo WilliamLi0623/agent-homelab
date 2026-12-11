@@ -67,6 +67,9 @@ type TurnReceipt struct {
 	CommitSHA          string  `json:"commit_sha,omitempty"`
 	ValidationExitCode *int    `json:"validation_exit_code,omitempty"`
 	ErrorCode          string  `json:"error_code,omitempty"`
+	// ErrorDetail is optional: receipts from an agentd without it remain valid.
+	// When present it must be an enumerated setup detail (see setup_detail.go).
+	ErrorDetail string `json:"error_detail,omitempty"`
 }
 type SealRequest struct {
 	Version     int     `json:"version"`
@@ -257,6 +260,9 @@ func (r TurnReceipt) ValidateFor(b Binding, revision int64, op string) error {
 		return ErrProtocol
 	}
 	if len(r.ThreadID) > 256 || strings.ContainsAny(r.ThreadID, "\x00\r\n") || len(r.ErrorCode) > 64 || strings.ContainsAny(r.ErrorCode, "\x00\r\n") {
+		return ErrProtocol
+	}
+	if r.ErrorDetail != "" && (r.State != Failed || r.ErrorCode != "setup_failed" || !ValidSetupDetail(r.ErrorDetail)) {
 		return ErrProtocol
 	}
 	return nil
