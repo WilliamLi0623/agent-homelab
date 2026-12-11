@@ -20,19 +20,24 @@
 }
 
 * { box-sizing: border-box; }
-:root:lang(zh-CN) { font-family: var(--font-latin), "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", sans-serif; }
-:root:lang(zh-TW) { font-family: var(--font-latin), "PingFang TC", "Microsoft JhengHei", "Noto Sans CJK TC", "Noto Sans TC", "Source Han Sans TC", sans-serif; }
-:root:lang(ja) { font-family: var(--font-latin), "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Yu Gothic", "YuGothic", Meiryo, "Noto Sans CJK JP", "Noto Sans JP", sans-serif; }
-:root:lang(ko) { font-family: var(--font-latin), "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", sans-serif; }
+/* CJK stacks name the region's own families first, so Han characters take
+   that region's glyph forms; system-ui (which may carry another region's Han
+   cascade) and the generic family come last. English keeps system-ui first. */
+:root:lang(zh-CN) { font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "Segoe UI", Roboto, "Helvetica Neue", Arial, system-ui, sans-serif; }
+:root:lang(zh-TW) { font-family: "PingFang TC", "Microsoft JhengHei UI", "Microsoft JhengHei", "Noto Sans CJK TC", "Noto Sans TC", "Source Han Sans TC", "Segoe UI", Roboto, "Helvetica Neue", Arial, system-ui, sans-serif; }
+:root:lang(ja) { font-family: "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Yu Gothic UI", "Yu Gothic", YuGothic, Meiryo, "Noto Sans CJK JP", "Noto Sans JP", "Segoe UI", Roboto, "Helvetica Neue", Arial, system-ui, sans-serif; }
+:root:lang(ko) { font-family: "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", "Segoe UI", Roboto, "Helvetica Neue", Arial, system-ui, sans-serif; }
 /* Options are tagged with their own language and use its glyphs too. */
 option:lang(zh-CN) { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
 option:lang(zh-TW) { font-family: "PingFang TC", "Microsoft JhengHei", "Noto Sans CJK TC", sans-serif; }
 option:lang(ja) { font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", "Noto Sans CJK JP", sans-serif; }
 option:lang(ko) { font-family: "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", sans-serif; }
-/* Tight Latin tracking and uppercase eyebrows do not suit CJK text. */
-:lang(zh-CN) h1, :lang(zh-TW) h1, :lang(ja) h1, :lang(ko) h1,
-:lang(zh-CN) h2, :lang(zh-TW) h2, :lang(ja) h2, :lang(ko) h2,
-:lang(zh-CN) .eyebrow, :lang(zh-TW) .eyebrow, :lang(ja) .eyebrow, :lang(ko) .eyebrow { letter-spacing: 0; }
+/* Tight Latin tracking and uppercase eyebrows do not suit CJK text. One rule
+   for both pages: its specificity (0,3,0) is above every tracking rule in
+   this file and in codex/styles.css (at most (0,2,0)), so it wins although
+   the sessions stylesheet loads later. css-cascade.test.ts checks this. */
+:root:is(:lang(zh-CN), :lang(zh-TW), :lang(ja), :lang(ko)) :is(h1, h2, h3, .eyebrow, .brand, .session-brand, .metric-value) { letter-spacing: 0; text-transform: none; }
+:root:is(:lang(zh-CN), :lang(zh-TW), :lang(ja), :lang(ko)) :is(h1, .session-sidebar h1) { line-height: 1.2; }
 :lang(ko) { word-break: keep-all; overflow-wrap: anywhere; }
 body { margin: 0; min-width: 320px; min-height: 100dvh; background: #f4f2ed; }
 button, input, select, textarea { font: inherit; }
@@ -70,6 +75,7 @@ h2 { margin-bottom: 0; font-size: 1.2rem; line-height: 1.25; letter-spacing: -.0
 .metric-row > div { display: grid; gap: 4px; padding: 16px 20px; border-left: 1px solid var(--line); }
 .metric-row > div:first-child { padding-left: 0; border-left: 0; }
 .metric-label, .muted-label { color: var(--muted); font-size: 13px; }
+.metric-hint { color: var(--muted); font-size: 12px; line-height: 1.35; }
 .metric-value { font-size: 1.6rem; font-weight: 500; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
 .workspace-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(280px, .8fr); gap: 32px; margin-bottom: 64px; }
 .task-list-panel, .task-detail-panel, .new-task-section { background: var(--surface); border: 1px solid var(--line); }
