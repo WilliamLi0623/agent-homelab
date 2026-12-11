@@ -10,6 +10,27 @@ execution state. The connection is undeployed. See the
 [D40 decision](design/controller-kanban-boundary-owner-decision-20261110.md)
 and [draft mapping](design/hermes-controller-card-task-mapping.md).
 
+## Superseded documents
+
+These pages describe the earlier Controller and Session deployment or its
+security posture. They are kept for reference, each opens with a status banner,
+and none is a guide for a new setup:
+
+- the [deployment](deployment.md), [operations](operations.md) and
+  [recovery](recovery.md) guides, the [security snapshot](security.md) and the
+  [threat model](threat-model.md);
+- the [ChatGPT MCP app integration](integrations/chatgpt-mcp-app.md), the
+  [legacy section of the Hermes integration](integrations/hermes.md#superseded-hermes-to-controller-integration-notes)
+  and the [self-hosted task UI](integrations/self-hosted-ui.md) apart from its
+  [Cloudflare Access mode](integrations/self-hosted-ui.md#cloudflare-access-mode)
+  section.
+
+Preserved material from that deployment includes the Session UI
+(`cmd/codex-session-ui`), the Session artifact installer
+(`cmd/codex-artifact-install`), the service units in `deploy/systemd` and the
+bootstrap scripts in `deploy/bootstrap`, including the V2 rebuild and V3
+migration entry points.
+
 ## Frozen D38 worker path
 
 The 2026-10-12/13 D38 decision assigned the responsibilities below. D40

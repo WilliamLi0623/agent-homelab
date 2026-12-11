@@ -27,6 +27,9 @@ flowchart LR
     controller <-->|"worker protocol"| worker
 ```
 
+Target design: the Hermes connection is not yet in place (see
+[Project status](#project-status)).
+
 - **Hermes Kanban** keeps what is to be done, its priority and its record. It
   reaches the Controller at task level through the MCP gateway: one card
   attempt corresponds to one Controller task, and the card mirrors the
@@ -44,15 +47,16 @@ flowchart LR
   attempt, and the result comes back as a size-limited Git bundle that the
   Controller verifies and keeps.
 - **The task console** ([`ui/`](ui/)) is an operator and diagnostic UI served
-  through the task UI backend ([`cmd/task-ui-bff`](cmd/task-ui-bff/)). Browsers
-  reach it only through Cloudflare Access, and the backend verifies the Access
-  token itself.
+  through the task UI backend ([`cmd/task-ui-bff`](cmd/task-ui-bff/)). In the
+  supported design the console sits behind an identity-aware proxy (Cloudflare
+  Access). The backend listens on loopback by default and, in Access mode,
+  verifies the Access token itself.
 
 The boundary between scheduling and execution is recorded in the
 [owner decision](docs/design/controller-kanban-boundary-owner-decision-20261110.md)
 and the [card-to-task mapping](docs/design/hermes-controller-card-task-mapping.md).
-[docs/architecture.md](docs/architecture.md) has more detail, including the
-history of earlier designs.
+[docs/architecture.md](docs/architecture.md) has more detail and lists the
+superseded documents of earlier designs.
 
 ## Project status
 
@@ -60,14 +64,13 @@ What exists today:
 
 - The Controller, MCP gateway, task UI backend, worker agent and task console
   are implemented in this repository with source tests.
-- The Controller has been redeployed from `main` in the maintainer's homelab
-  and is being brought into service step by step.
+- A build from `main` runs in the maintainer's homelab and is being brought
+  into service step by step.
 
 What is not yet connected or proven:
 
 - The Controller has not yet completed an end-to-end task on the current build.
 - Hermes Kanban is not yet connected to the Controller.
-- The task console is not yet reachable remotely.
 
 Earlier designs are frozen and kept for reference: a worker path without a
 Controller (`homelab-ops-mcp`, `homelab-run-agent`) and older Session tooling.
@@ -104,7 +107,9 @@ git diff --check
 bash scripts/check-public-hygiene.sh
 ```
 
-Run the Python contract tests:
+Run the Python contract tests (install
+[`tests/requirements.txt`](tests/requirements.txt) first; a full run takes
+several minutes):
 
 ```sh
 python3 -B scripts/run-python-contracts.py
@@ -124,9 +129,9 @@ npm --prefix ui run dev
 ```
 
 The development server listens on port 4173 and proxies `/ui/api` to a task UI
-backend on `127.0.0.1:8081`. See the
-[self-hosted UI guide](docs/integrations/self-hosted-ui.md) for the backend and
-Cloudflare Access settings.
+backend on `127.0.0.1:8081`. The backend's Cloudflare Access settings are in
+the [Cloudflare Access mode](docs/integrations/self-hosted-ui.md#cloudflare-access-mode)
+section of the self-hosted UI guide.
 
 ## Repository layout
 
@@ -143,25 +148,28 @@ Cloudflare Access settings.
 | `tools/`, `tests/` | Offline provisioning tools and Python contract tests |
 | `docs/` | Architecture, design records, runbooks and the [project board](docs/CURRENT_STATE.md) |
 
-Component READMEs under `cmd/`, `deploy/` and `docs/` hold the operator
-reference.
+Component READMEs under `cmd/`, `deploy/`, `tools/`, `tests/` and `docs/` hold
+the operator reference.
 
 ## Security model
+
+These are design rules; their enforcement on a running deployment has not yet
+been verified.
 
 - The platform, not an agent prompt, limits what an agent can touch: a
   restricted Proxmox token and resource pool, the fixed worker VMID range,
   per-attempt credentials and isolation, and deployment-configured limits.
-- Workers receive no Proxmox credential, hypervisor SSH key, host mount or
-  Docker socket. Hermes holds only the gateway credential.
+- Workers must not receive a Proxmox credential, hypervisor SSH key, host
+  mount or Docker socket. For execution, Hermes holds only the gateway
+  credential: no Proxmox token, Kubernetes credential or worker SSH key.
 - An operation whose outcome is unknown (`UNKNOWN`) is settled by reading back
   the authoritative record, never by repeating it.
 - Credentials and real hostnames or addresses never enter the repository.
   Examples use documentation values such as `192.0.2.0/24` and
   `example.invalid`.
 
-Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
-The [security guide](docs/security.md) and
-[threat model](docs/threat-model.md) give more detail.
+Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md),
+which also lists what must never be committed.
 
 ## Contributing
 
