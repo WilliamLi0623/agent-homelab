@@ -64,10 +64,10 @@ func (r *Resolver) verifyResourcePack(ctx context.Context, scratch string, sourc
 		return errResource
 	}
 	if _, err := r.run(ctx, scratch, source, repo, "index-pack", "--verify", "--strict", "--max-input-size="+strconv.FormatInt(r.policy.Limits.MaxPackBytes, 10), pack); err != nil {
-		return errResource
+		return resourceCause(err)
 	}
 	if _, err := r.run(ctx, scratch, source, repo, "fsck", "--full", "--strict", "--no-reflogs", pin.CommitSHA); err != nil {
-		return errResource
+		return resourceCause(err)
 	}
 	return nil
 }
@@ -167,7 +167,10 @@ func (w *checkoutBudget) record(record []byte) error {
 }
 func (r *Resolver) verifyCheckoutBudget(ctx context.Context, scratch string, source Source, repo string, pin Pin) (bool, error) {
 	output := &checkoutBudget{limits: r.policy.Limits}
-	if _, err := r.runTo(ctx, scratch, source, repo, output, "ls-tree", "-r", "-t", "-l", "-z", "--full-tree", pin.CommitSHA); err != nil || len(output.pending) != 0 {
+	if _, err := r.runTo(ctx, scratch, source, repo, output, "ls-tree", "-r", "-t", "-l", "-z", "--full-tree", pin.CommitSHA); err != nil {
+		return false, resourceCause(err)
+	}
+	if len(output.pending) != 0 {
 		return false, errResource
 	}
 	if !output.attributes {
@@ -189,7 +192,7 @@ func (r *Resolver) verifyCheckoutBudget(ctx context.Context, scratch string, sou
 			continue
 		}
 		if _, err := r.runToLimit(ctx, scratch, source, repo, materialized, r.policy.Limits.MaxCheckoutBytes, "--attr-source="+pin.CommitSHA, "cat-file", "--filters", "--path="+blob.path, blob.oid); err != nil {
-			return false, errResource
+			return false, resourceCause(err)
 		}
 	}
 	return output.attributes, nil
