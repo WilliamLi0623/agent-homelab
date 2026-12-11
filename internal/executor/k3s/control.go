@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -276,6 +277,9 @@ func (c *WorkerCoordinator) buildWorkerRequest(ctx context.Context, in store.Exe
 	request.Header.Set(headerWorkerPodUID, in.Binding.PodUID)
 	request.Header.Set(headerWorkerJobUID, in.Binding.JobUID)
 	request.Header.Set("Accept", "application/json")
+	// This Controller decodes and validates TurnReceipt.ErrorDetail; a worker
+	// returns the field only when asked, so older Controllers never see it.
+	request.Header.Set(wp.HeaderReceiptDetail, wp.ReceiptDetailVersion)
 	if input != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
@@ -331,6 +335,21 @@ func (c *WorkerCoordinator) submitWorkerJSON(ctx context.Context, in store.Execu
 	}
 	return decodeWorkerJSON(response, output)
 }
+
+// logTurnFailure writes one line for a settled setup failure. Every field is
+// a validated identifier or an enumerated token; "none" marks an older worker
+// that sent no detail.
+func logTurnFailure(r wp.TurnReceipt) {
+	if r.State != wp.Failed || r.ErrorCode != "setup_failed" {
+		return
+	}
+	detail := r.ErrorDetail
+	if detail == "" {
+		detail = "none"
+	}
+	log.Printf("worker setup failed task=%s attempt=%s revision=%d code=%s detail=%s", r.Binding.TaskID, r.Binding.AttemptID, r.Revision, r.ErrorCode, detail)
+}
+
 func decodeWorkerJSON(response *http.Response, output any) error {
 	defer response.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(response.Body, wp.MaxMetadata+1))
@@ -438,6 +457,7 @@ func (c *WorkerCoordinator) ensureStarted(ctx context.Context, task, attempt str
 		if err = c.database.SettleExecutionTurn(ctx, receipt); err != nil {
 			return in, ErrUnknown
 		}
+		logTurnFailure(receipt)
 	}
 	return c.database.GetExecutionInput(ctx, task, attempt)
 }
@@ -459,6 +479,7 @@ func (c *WorkerCoordinator) readTurn(ctx context.Context, in store.ExecutionInpu
 	if err = c.database.SettleExecutionTurn(ctx, receipt); err != nil {
 		return receipt, err
 	}
+	logTurnFailure(receipt)
 	return receipt, nil
 }
 func (c *WorkerCoordinator) Observe(ctx context.Context, task, attempt string) (Job, error) {
@@ -533,6 +554,7 @@ func (c *WorkerCoordinator) SendMessage(ctx context.Context, task, attempt, mess
 	if err = c.database.SettleExecutionTurn(ctx, receipt); err != nil {
 		return ErrUnknown
 	}
+	logTurnFailure(receipt)
 	if receipt.State == wp.Unknown {
 		return ErrUnknown
 	}

@@ -167,6 +167,10 @@ type attemptResponse struct {
 	Number       int    `json:"number"`
 	ModelProfile string `json:"model_profile"`
 	State        string `json:"state"`
+	// Read-only, enumerated worker failure tokens from the attempt's failed
+	// turn receipt (for example setup_failed and source.budget/tool_unsupported:git).
+	FailureCode   string `json:"failure_code,omitempty"`
+	FailureDetail string `json:"failure_detail,omitempty"`
 }
 
 type retryTaskResponse struct {
@@ -867,9 +871,15 @@ func (s *Server) listAttempts(writer http.ResponseWriter, request *http.Request)
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "list attempts failed"})
 		return
 	}
+	failures, err := s.store.ListAttemptTurnFailures(request.Context(), request.PathValue("id"))
+	if err != nil {
+		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "list attempts failed"})
+		return
+	}
 	response := listAttemptsResponse{Attempts: make([]attemptResponse, 0, len(attempts))}
 	for _, attempt := range attempts {
-		response.Attempts = append(response.Attempts, attemptResponse{ID: attempt.ID, Number: attempt.Number, ModelProfile: attempt.ModelProfile, State: string(attempt.State)})
+		failure := failures[attempt.ID]
+		response.Attempts = append(response.Attempts, attemptResponse{ID: attempt.ID, Number: attempt.Number, ModelProfile: attempt.ModelProfile, State: string(attempt.State), FailureCode: failure.Code, FailureDetail: failure.Detail})
 	}
 	writeJSON(writer, http.StatusOK, response)
 }
