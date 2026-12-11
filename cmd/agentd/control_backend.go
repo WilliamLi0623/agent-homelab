@@ -53,6 +53,7 @@ func loadControlConfig(codex string, environment []string) (controlConfig, error
 	}
 	cfg := controlConfig{identity: id, verifier: values["CODEX_WORKER_VERIFIER"], podUID: values["CODEX_POD_UID"], root: values["CODEX_CONTROL_ROOT"], workspace: work, gitBinary: policy.GitBinary}
 	cfg.factory = productionFactory(codex, environment, policy)
+	cfg.toolCheck = productionToolCheck(codex, environment, policy)
 	cfg.quiesce = quiesceWorkerDomain
 	return cfg, nil
 }
@@ -63,11 +64,11 @@ func productionFactory(codex string, environment []string, policy repositorysour
 	return func(ctx context.Context, req wp.TurnRequest) (controlBackend, error) {
 		resolver, e := repositorysource.New(policy)
 		if e != nil {
-			return nil, errControl
+			return nil, sourceSetupFailure(e, "source.policy", "invalid")
 		}
 		pin := repositorysource.Pin{Repository: req.Spec.Repository, RepositoryIdentity: req.Spec.RepositoryIdentity, CanonicalRef: req.Spec.CanonicalRef, CommitSHA: req.Spec.BaseCommit, ObjectFormat: req.Spec.ObjectFormat}
-		if workspace.PreparePinned(ctx, pin, work, req.Binding.AttemptID, resolver) != nil {
-			return nil, errControl
+		if e := workspace.PreparePinned(ctx, pin, work, req.Binding.AttemptID, resolver); e != nil {
+			return nil, sourceSetupFailure(e, "workspace", "invalid")
 		}
 		var configured runner
 		var process *agentd.Process
@@ -76,23 +77,74 @@ func productionFactory(codex string, environment []string, policy repositorysour
 			configured, runnerErr = newConfiguredRunner(environment)
 		} else {
 			if ensureCodexConfig(environment) != nil {
-				return nil, errControl
+				return nil, setupFailed("home", "invalid")
 			}
 			modelEnv := nativeModelEnvironment(values)
 			if loginCodex(ctx, codex, modelEnv, values["CODEX_API_KEY"]) != nil {
-				return nil, errControl
+				return nil, setupFailed("codex.login", "unavailable")
 			}
 			process, runnerErr = agentd.StartIsolatedCodexAppServer(ctx, codex, modelEnv)
-			if runnerErr == nil {
-				configured = &boundClientRunner{client: process.Client}
+			if runnerErr != nil {
+				return nil, setupFailed("codex.app_server", "unavailable")
 			}
+			configured = &boundClientRunner{client: process.Client}
 		}
 		if runnerErr != nil {
-			return nil, errControl
+			return nil, setupFailed("route", "invalid")
 		}
 		return &productionBackend{runner: configured, process: process, toolLoop: isToolLoopEnvironment(environment), commit: func(ctx context.Context) (string, error) {
 			return commitControlled(ctx, work, policy.GitBinary, req.Spec, values)
 		}}, nil
+	}
+}
+
+// setupError carries one enumerated setup detail (workerprotocol vocabulary).
+// Its message is the fixed errControl text.
+type setupError struct{ detail string }
+
+func (e *setupError) Error() string { return errControl.Error() }
+func (e *setupError) Unwrap() error { return errControl }
+
+func setupFailed(stage, class string) error {
+	return &setupError{detail: wp.SetupDetail(stage, class, 0)}
+}
+
+// sourceSetupFailure keeps repositorysource's own stage and class when it
+// classified the error, and otherwise uses the caller's fixed fallback.
+func sourceSetupFailure(e error, stage, class string) error {
+	if f, ok := repositorysource.DescribeFailure(e); ok {
+		return &setupError{detail: wp.SetupDetail(f.Stage, f.Class, f.ExitCode)}
+	}
+	return setupFailed(stage, class)
+}
+
+// setupDetailFor never returns free text: an unclassified or invalid cause
+// becomes the fixed internal detail.
+func setupDetailFor(e error) string {
+	var s *setupError
+	if errors.As(e, &s) && wp.ValidSetupDetail(s.detail) {
+		return s.detail
+	}
+	if f, ok := repositorysource.DescribeFailure(e); ok {
+		return wp.SetupDetail(f.Stage, f.Class, f.ExitCode)
+	}
+	return wp.InternalSetupDetail
+}
+
+// productionToolCheck proves the external tools the configured route's setup
+// path requires: the limiter and a Git that supports --attr-source, and the
+// Codex executable for the native route (the tool loop does not run it).
+func productionToolCheck(codex string, environment []string, policy repositorysource.SourcePolicy) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if e := repositorysource.CheckTools(ctx, policy); e != nil {
+			return e
+		}
+		if !isToolLoopEnvironment(environment) {
+			if _, e := exec.LookPath(codex); e != nil {
+				return setupFailed("tools", "tool_unsupported:codex")
+			}
+		}
+		return nil
 	}
 }
 
