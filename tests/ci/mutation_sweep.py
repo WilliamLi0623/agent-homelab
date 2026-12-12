@@ -80,8 +80,10 @@ def yaml(value, indent=0):
         elif item is None or item == {}:
             lines.append(prefix + '\n')
         elif '\n' in str(item):
-            lines.append(prefix + ' |\n' + ''.join(' ' * (indent + 2) + line + '\n'
-                                                   for line in str(item).splitlines()))
+            # Clip (|) keeps exactly one final line break; strip (|-) keeps none.
+            chomp = ' |' if str(item).endswith('\n') else ' |-'
+            lines.append(prefix + chomp + '\n' + ''.join(' ' * (indent + 2) + line + '\n'
+                                                      for line in str(item).splitlines()))
         else:
             lines.append(prefix + " '" + str(item).replace("'", "''") + "'\n")
     # Sequence dictionaries use a dash line; our strict reader requires '- key:'.

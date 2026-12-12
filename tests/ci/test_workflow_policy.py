@@ -1228,8 +1228,11 @@ class CIConsolidation(unittest.TestCase):
             self.assertNotEqual(run().returncode,0)
 
     def test_each_field_and_security_mutation_is_effective_and_rejected(self):
-        from mutation_sweep import cases, parseable_equal
+        from mutation_sweep import cases, parseable_equal, yaml
         baseline=parse(PRESERVED.read_text())
+        # The generated YAML must round-trip, or every mutation is vacuous.
+        self.assertEqual(parse(yaml(baseline)), baseline)
+        POLICY.check_self_hosted(parse(yaml(baseline)))
         seen=set()
         for name,text in cases(baseline):
             self.assertNotIn(name,seen); seen.add(name)
@@ -1593,7 +1596,9 @@ class HostedWorkflow(unittest.TestCase):
             self.assertFalse(path.exists())
 
     def test_each_field_and_security_mutation_is_effective_and_rejected(self):
-        from mutation_sweep import cases, parseable_equal
+        from mutation_sweep import cases, parseable_equal, yaml
+        self.assertEqual(parse(yaml(self.workflow)), self.workflow)
+        POLICY.check(parse(yaml(self.workflow)))
         seen = set()
         for name, text in cases(self.workflow):
             self.assertNotIn(name, seen)
