@@ -70,6 +70,19 @@ def tar_bytes(entries):
     return buffer.getvalue()
 
 
+def gz(data, level=9):
+    """gzip with a header that no Python version changes (no name, mtime 0, OS 255).
+
+    gzip.compress(mtime=0) writes zlib's own header on Python 3.11/3.12 (OS byte
+    3) and rewrites it to 255 from 3.13; GzipFile writes the same header on all
+    of them. The deflate stream itself still depends on the zlib build.
+    """
+    buffer = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", compresslevel=level, fileobj=buffer, mtime=0) as out:
+        out.write(data)
+    return buffer.getvalue()
+
+
 def synthetic_base(path, docker=True, layers=2):
     """A linux/amd64 base archive in OCI layout (two layers, or more); returns its manifest digest.
 
@@ -79,7 +92,7 @@ def synthetic_base(path, docker=True, layers=2):
     raw = [tar_bytes([("etc", None), ("etc/base-marker", b"retained base\n")]),
            tar_bytes([("usr", None), ("usr/bin", None), ("usr/bin/tool", b"#!/bin/sh\n")])]
     raw += [tar_bytes([("opt", None), ("opt/layer-%02d" % n, b"layer %d\n" % n)]) for n in range(3, layers + 1)]
-    blobs = [gzip.compress(layer, mtime=0) for layer in raw]
+    blobs = [gz(layer) for layer in raw]
     config = image.encoded({
         "architecture": "amd64", "os": "linux",
         "config": {"Env": ["PATH=/usr/bin:/bin", "NODE_VERSION=1"], "Entrypoint": ["old"], "Cmd": ["old-arg"],
@@ -97,7 +110,7 @@ def synthetic_base(path, docker=True, layers=2):
         "layers": [{"mediaType": ("application/vnd.docker.image.rootfs.diff.tar.gzip" if docker
                                   else "application/vnd.oci.image.layer.v1.tar+gzip"),
                     "digest": image.digest(blob), "size": len(blob)} for blob in blobs]})
-    with tarfile.open(path, "w") as archive:
+    with tarfile.open(path, "w", format=tarfile.PAX_FORMAT) as archive:
         for blob in [config, manifest] + blobs:
             image.add_bytes(archive, "blobs/sha256/" + image.digest(blob)[7:], blob)
     return image.digest(manifest)
@@ -133,38 +146,54 @@ def run_tool(script, *args, timeout=60):
 
 # Results of the reviewed v4 derive_image.py (sha256 cf9a17d1…) on the synthetic
 # inputs above, recorded by running that original file and this module on the
-# same inputs (both gave these bytes). A change here is a change of the derive
-# step's behaviour, not a test update. The layer, manifest and archive values
-# also depend on zlib's deflate output (as the procedure's B6 control does).
+# same inputs (byte-equal), Python 3.14.4 with zlib 1.3.1. A change of a pinned
+# value is a change of the derive step's behaviour, not a test update.
+# "pinned": uncompressed content only (config digest, diff_id); no Python or zlib
+# version changes them. "recorded": digests of gzip output, which depend on the
+# zlib build's deflate bytes; the test checks them against values it computes
+# itself with v4's gzip settings, and compares them with the recorded values
+# (which proves byte equality with v4's own output) only where this
+# interpreter's zlib gives the same deflate bytes as the recording run.
 V4_VECTORS = {
-    ("docker", False): ("ecba645ca1d86f5ffd2c6bbb8596d1303b5f233e1e17f862b62ce2aad8bc3595",
-                        "ef19a1790471f461bc5a986757a8f1fb72d47243f27c0ebf52711f6bc48d9b0c",
-                        "bd67768cdcd6f3974cef379522439ed49542e25195cdd4290cedc8d641850eca",
-                        "4930d2e2ce136536cc3e0978f22e835af0278fb913158ebeeaadb2ccfb1899b1",
-                        "176bfa1a836739b8c75966948219356d623d7af7383670477796b501bcc14abb",
-                        "28c826d895937fc18e7e11855338c49065b17d3fa54576d174c142c295a1851d"),
-    ("docker", True): ("ecba645ca1d86f5ffd2c6bbb8596d1303b5f233e1e17f862b62ce2aad8bc3595",
-                       "225662f5f2f6cbd662980a21c5746a8628c30fce69c25714ba379a34933c5f92",
-                       "2dec62c63b32bdacdf8c7d1b20c75a4eced525b94d63f63ede09f115d555eb75",
-                       "cd1702160ca2da8b30c918d116b4854fc210961ba6dd5ab2b5a4632f92815754",
-                       "dd4b5f53fb9b5b857fcdda8d1338c88facc21a99638feecb3fe677c807804a22",
-                       "8b020ac9ac03191fa46c9b8fb1e1fcead456275643a0091764da0b496a832d49"),
-    ("oci", False): ("76e7a3927cf978ced5605d16590366f8ee7606770cf4e1464bbf9dd5aee009ab",
-                     "ef19a1790471f461bc5a986757a8f1fb72d47243f27c0ebf52711f6bc48d9b0c",
-                     "bd67768cdcd6f3974cef379522439ed49542e25195cdd4290cedc8d641850eca",
+    ("docker", False): {
+        "pinned": ("ef19a1790471f461bc5a986757a8f1fb72d47243f27c0ebf52711f6bc48d9b0c",
+                   "bd67768cdcd6f3974cef379522439ed49542e25195cdd4290cedc8d641850eca"),
+        "recorded": ("ecba645ca1d86f5ffd2c6bbb8596d1303b5f233e1e17f862b62ce2aad8bc3595",
+                     "4930d2e2ce136536cc3e0978f22e835af0278fb913158ebeeaadb2ccfb1899b1",
+                     "176bfa1a836739b8c75966948219356d623d7af7383670477796b501bcc14abb",
+                     "28c826d895937fc18e7e11855338c49065b17d3fa54576d174c142c295a1851d")},
+    ("docker", True): {
+        "pinned": ("225662f5f2f6cbd662980a21c5746a8628c30fce69c25714ba379a34933c5f92",
+                   "2dec62c63b32bdacdf8c7d1b20c75a4eced525b94d63f63ede09f115d555eb75"),
+        "recorded": ("ecba645ca1d86f5ffd2c6bbb8596d1303b5f233e1e17f862b62ce2aad8bc3595",
+                     "cd1702160ca2da8b30c918d116b4854fc210961ba6dd5ab2b5a4632f92815754",
+                     "dd4b5f53fb9b5b857fcdda8d1338c88facc21a99638feecb3fe677c807804a22",
+                     "8b020ac9ac03191fa46c9b8fb1e1fcead456275643a0091764da0b496a832d49")},
+    ("oci", False): {
+        "pinned": ("ef19a1790471f461bc5a986757a8f1fb72d47243f27c0ebf52711f6bc48d9b0c",
+                   "bd67768cdcd6f3974cef379522439ed49542e25195cdd4290cedc8d641850eca"),
+        "recorded": ("76e7a3927cf978ced5605d16590366f8ee7606770cf4e1464bbf9dd5aee009ab",
                      "4930d2e2ce136536cc3e0978f22e835af0278fb913158ebeeaadb2ccfb1899b1",
                      "c8a83ef00d0fde1ddf4e4331885bbaebb7cb259b596514288ea447da0a844ef5",
-                     "9eb7137ffb26f4bf547fda35b6d83e318d95e68a8a2d8cb42983e777c002560a"),
-    ("oci", True): ("76e7a3927cf978ced5605d16590366f8ee7606770cf4e1464bbf9dd5aee009ab",
-                    "225662f5f2f6cbd662980a21c5746a8628c30fce69c25714ba379a34933c5f92",
-                    "2dec62c63b32bdacdf8c7d1b20c75a4eced525b94d63f63ede09f115d555eb75",
-                    "cd1702160ca2da8b30c918d116b4854fc210961ba6dd5ab2b5a4632f92815754",
-                    "203ff2b5c3908993d061b59604d46399315f3d570dc87c3586cd97664e87bdf1",
-                    "096d4e35c398d148700ea12eef6c1bd596777757eea90f7973e8426799f1ea4b"),
+                     "9eb7137ffb26f4bf547fda35b6d83e318d95e68a8a2d8cb42983e777c002560a")},
+    ("oci", True): {
+        "pinned": ("225662f5f2f6cbd662980a21c5746a8628c30fce69c25714ba379a34933c5f92",
+                   "2dec62c63b32bdacdf8c7d1b20c75a4eced525b94d63f63ede09f115d555eb75"),
+        "recorded": ("76e7a3927cf978ced5605d16590366f8ee7606770cf4e1464bbf9dd5aee009ab",
+                     "cd1702160ca2da8b30c918d116b4854fc210961ba6dd5ab2b5a4632f92815754",
+                     "203ff2b5c3908993d061b59604d46399315f3d570dc87c3586cd97664e87bdf1",
+                     "096d4e35c398d148700ea12eef6c1bd596777757eea90f7973e8426799f1ea4b")},
 }
-# The v4 make_worker_layer.py output for the synthetic SDK and mirror of
-# synthetic_sources(), recorded the same way.
+# The v4 make_worker_layer.py output for synthetic_sources(), recorded the same
+# way. Its loose objects are zlib streams made by the test, so the value holds
+# where they hash to RECORDED_OBJECTS (the recording run's bytes).
 V4_WORKER_LAYER = "d791d57b0c4b2492c574df14a010b28e98ab40402339a036b00cd8fb6a948f29"
+RECORDED_OBJECTS = "19ee1a754bf84f373971c20f8409f7c16ef88d19d842bd86f8e9b4eef6b7402a"
+
+
+def v4_gzip(data):
+    """The v4 derive step's gzip settings (no name, mtime 0, level 6)."""
+    return gz(data, 6)
 
 
 def git_env():
@@ -434,28 +463,42 @@ class V4EquivalenceTests(unittest.TestCase):
     def test_derive_without_new_options_reproduces_the_v4_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for (kind, mirror), (base_hex, config, diff_id, layer, manifest, archive) in V4_VECTORS.items():
+            for (kind, mirror), vector in V4_VECTORS.items():
+                config, diff_id = vector["pinned"]
                 with self.subTest(kind=kind, mirror=mirror):
                     base = root / f"{kind}-{mirror}-base.tar"
-                    self.assertEqual(synthetic_base(base, kind == "docker"), "sha256:" + base_hex)
+                    base_manifest = synthetic_base(base, kind == "docker")
                     raw = root / f"{kind}-{mirror}-layer.tar"
                     worker_layer(raw, mirror=mirror)
                     output = root / f"{kind}-{mirror}-image.tar"
-                    args = ["--base", base, "--base-manifest", "sha256:" + base_hex, "--layer", raw,
+                    args = ["--base", base, "--base-manifest", base_manifest, "--layer", raw,
                             "--output", output, "--reference", REFERENCE, "--agentd-sha256", WORKER_PIN]
                     if mirror:
                         args += ["--source-commit", COMMIT]
                     result = run_tool(TOOLS / "worker_image_derive.py", *args)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     printed = json.loads(result.stdout)
+                    packed = v4_gzip(raw.read_bytes())
+                    with tarfile.open(base) as archive:
+                        expected = json.loads(image.read_blob(archive, base_manifest))
+                    with tarfile.open(output) as archive:
+                        config_bytes = image.read_blob(archive, printed["config"])
+                        self.assertEqual(image.read_blob(archive, printed["layer"], 1 << 30), packed)
+                    expected["config"] = {"mediaType": expected["config"]["mediaType"],
+                                          "digest": printed["config"], "size": len(config_bytes)}
+                    expected["layers"].append({"mediaType": expected["layers"][0]["mediaType"],
+                                               "digest": image.digest(packed), "size": len(packed)})
                     self.assertEqual(printed, {
-                        "reference": REFERENCE, "manifest": "sha256:" + manifest,
-                        "base_manifest": "sha256:" + base_hex, "config": "sha256:" + config,
-                        "layer": "sha256:" + layer, "diff_id": "sha256:" + diff_id,
+                        "reference": REFERENCE, "manifest": image.digest(image.encoded(expected)),
+                        "base_manifest": base_manifest, "config": "sha256:" + config,
+                        "layer": image.digest(packed), "diff_id": "sha256:" + diff_id,
                         "agentd_sha256": WORKER_PIN, "source_commit": COMMIT if mirror else None,
                         "output": str(output)})
-                    self.assertEqual(hashlib.sha256(output.read_bytes()).hexdigest(), archive)
                     self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+                    base_hex, layer, manifest, archive_hex = vector["recorded"]
+                    if (base_manifest, printed["layer"]) == ("sha256:" + base_hex, "sha256:" + layer):
+                        self.assertEqual(printed["manifest"], "sha256:" + manifest)
+                        self.assertEqual(hashlib.sha256(output.read_bytes()).hexdigest(), archive_hex)
 
     def test_worker_layer_reproduces_the_v4_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -468,8 +511,12 @@ class V4EquivalenceTests(unittest.TestCase):
                                      "--source-commit", commit, "--goroot", str(sdk), "--output", str(output)],
                                     env=git_env(), capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(hashlib.sha256(output.read_bytes()).hexdigest(), V4_WORKER_LAYER)
-            receipt = {"file": str(output), "sha256": V4_WORKER_LAYER, "bytes": output.stat().st_size,
+            digest = hashlib.sha256(output.read_bytes()).hexdigest()
+            objects = hashlib.sha256(b"".join(p.read_bytes() for p in sorted((repository / "objects").rglob("*"))
+                                              if p.is_file())).hexdigest()
+            if objects == RECORDED_OBJECTS:
+                self.assertEqual(digest, V4_WORKER_LAYER)
+            receipt = {"file": str(output), "sha256": digest, "bytes": output.stat().st_size,
                        "agentd_sha256": pin, "source_commit": commit, "source_fsck_rc": 0}
             self.assertEqual(json.loads(result.stdout), receipt)
             self.assertEqual(json.loads(output.with_suffix(".json").read_text()), receipt)
@@ -478,7 +525,15 @@ class V4EquivalenceTests(unittest.TestCase):
                                     "--source-commit", commit, "--goroot", str(sdk), "--output", str(output)],
                                    env=git_env(), capture_output=True, text=True, timeout=30)
             self.assertNotEqual(again.returncode, 0)
-            self.assertEqual(hashlib.sha256(output.read_bytes()).hexdigest(), V4_WORKER_LAYER)
+            self.assertEqual(hashlib.sha256(output.read_bytes()).hexdigest(), digest)
+            second = root / "out2" / "layer.tar"
+            second.parent.mkdir()
+            rerun = subprocess.run([sys.executable, "-I", "-B", str(TOOLS / "worker_image_layers.py"), "worker",
+                                    "--agentd", str(agentd), "--agentd-sha256", pin, "--source", str(repository),
+                                    "--source-commit", commit, "--goroot", str(sdk), "--output", str(second)],
+                                   env=git_env(), capture_output=True, text=True, timeout=30)
+            self.assertEqual(rerun.returncode, 0, rerun.stderr)
+            self.assertEqual(second.read_bytes(), output.read_bytes())
 
 
 class CheckReferenceTests(unittest.TestCase):
@@ -597,12 +652,13 @@ def git_tree(root, extra=None):
     return tree
 
 
-def raw_layer(entries):
-    """entries: dicts with name, and type (file, dir, symlink, link, chr, fifo), body, mode, linkname."""
+def raw_layer(entries, form=tarfile.PAX_FORMAT):
+    """entries: dicts with name, and type (file, dir, symlink, link, chr, fifo), body, mode, linkname, pax."""
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as archive:
+    with tarfile.open(fileobj=buffer, mode="w", format=form) as archive:
         for entry in entries:
             member = tarfile.TarInfo(entry["name"])
+            member.pax_headers = dict(entry.get("pax", {}))
             member.mode = entry.get("mode", 0o644)
             member.uid, member.gid = entry.get("uid", 0), entry.get("gid", 0)
             kind = entry.get("type", "file")
@@ -641,7 +697,7 @@ def image_archive(path, layers, compress=True, diff_ids=None, media_type=None, o
     """An OCI layout archive with the given raw layers; returns the manifest digest."""
     blobs, descriptors = [], []
     for n, raw in enumerate(layers):
-        blob = gzip.compress(raw, mtime=0) if compress else raw
+        blob = gz(raw) if compress else raw
         if n in truncate:
             blob = blob[:len(blob) // 2]
         blobs.append(blob)
@@ -753,6 +809,9 @@ class GitLayerTests(unittest.TestCase):
                     self.assertFalse((root / (case + ".tar")).exists())
             with self.assertRaises(ValueError):
                 self.make(root, git_tree(root / "version"), "version.tar", version="2.56.1; rm")
+            with self.assertRaises(ValueError):
+                self.make(root, git_tree(root / "json"), "layer-as.json")
+            self.assertFalse((root / "layer-as.json").exists() or (root / "layer-as.json.pending").exists())
 
     def check_variant(self, root, name, change, expected_ok=False):
         """Rewrite a valid Git layer member by member through change(member, data) -> [(member, data)]."""
@@ -833,6 +892,7 @@ class GitLayerTests(unittest.TestCase):
             "marker-before-directory": (marker_first, False),
             "directory-as-file": (field("usr/share/git-core", type=tarfile.REGTYPE), False),
             "device": (field("usr/lib/git-core/git-sh-setup", type=tarfile.CHRTYPE, size=0), False),
+            "contiguous file": (field("usr/lib/git-core/git-sh-setup", type=tarfile.CONTTYPE), False),
         }
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1038,11 +1098,47 @@ class CheckImageGitTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
 
 
+def snapshot(root, skip):
+    """Every entry below root (no link followed), except the paths in skip."""
+    state = {}
+    for directory, names, files in os.walk(root):
+        names[:] = [n for n in names if os.path.join(directory, n) not in skip]
+        for name in names + files:
+            path = os.path.join(directory, name)
+            if path in skip:
+                continue
+            info = os.lstat(path)
+            if stat.S_ISREG(info.st_mode):
+                content = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+            elif stat.S_ISLNK(info.st_mode):
+                content = os.readlink(path)
+            else:
+                content = None
+            state[path] = (stat.S_IFMT(info.st_mode), info.st_mode, info.st_size, info.st_mtime_ns, content)
+    info = os.lstat(root)
+    state[str(root)] = (info.st_mode, info.st_mtime_ns)
+    return state
+
+
 class AssembleRootfsTests(unittest.TestCase):
+    """Every assembly runs under a canary: nothing outside its output may change.
+
+    setUp places a sibling directory with sentinel files next to the outputs;
+    assemble() snapshots the whole test directory (except the new archive and
+    the new output) before and after, so a created, removed or modified path
+    anywhere outside the output fails the test, whether the tool succeeded or
+    refused.
+    """
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.root = Path(self.directory.name)
         self.count = 0
+        self.canary = self.root / "canary"
+        (self.canary / "d").mkdir(parents=True)
+        (self.canary / "keep").write_bytes(b"sentinel 1\n")
+        (self.canary / "d" / "keep2").write_bytes(b"sentinel 2\n")
+        os.symlink("keep", self.canary / "link")
 
     def tearDown(self):
         for directory, names, _ in os.walk(self.root):
@@ -1056,15 +1152,25 @@ class AssembleRootfsTests(unittest.TestCase):
         self.count += 1
         archive = self.root / ("image-%d.tar" % self.count)
         manifest = image_archive(archive, [raw_layer(layer) if isinstance(layer, list) else layer for layer in layers],
-                                 **{k: v for k, v in options.items() if k != "expect_layers"})
+                                 **{k: v for k, v in options.items() if k != "expect_layers" and not k.startswith("max_")})
         output = self.root / ("rootfs-%d" % self.count)
-        if expect_ok:
-            result = rootfs_module.assemble_rootfs(archive, manifest, output, options.get("expect_layers"))
-            self.assertEqual(result["layers"], len(layers))
-            return output, result
-        with self.assertRaises((ValueError, OSError, EOFError, tarfile.TarError)):
-            rootfs_module.assemble_rootfs(archive, manifest, output, options.get("expect_layers"))
-        return output, None
+        before = snapshot(self.root, {str(archive), str(output)})
+        before.pop(str(self.root))
+        limits = {k: v for k, v in options.items() if k.startswith("max_")}
+        try:
+            if expect_ok:
+                result = rootfs_module.assemble_rootfs(archive, manifest, output, options.get("expect_layers"), **limits)
+                self.assertEqual(result["layers"], len(layers))
+                return output, result
+            with self.assertRaises((ValueError, OSError, EOFError, tarfile.TarError)):
+                rootfs_module.assemble_rootfs(archive, manifest, output, options.get("expect_layers"), **limits)
+            return output, None
+        finally:
+            after = snapshot(self.root, {str(archive), str(output)})
+            after.pop(str(self.root))
+            self.assertEqual(after, before, "a path outside the output changed")
+            self.assertEqual((self.canary / "keep").read_bytes(), b"sentinel 1\n")
+            self.assertEqual((self.canary / "d" / "keep2").read_bytes(), b"sentinel 2\n")
 
     def test_whiteouts_remove_lower_entries_and_ignore_missing_names(self):
         output, _ = self.assemble([
@@ -1135,9 +1241,17 @@ class AssembleRootfsTests(unittest.TestCase):
     def test_resolver_refuses_a_parent_that_climbs_out_of_the_root(self):
         tree = rootfs_module.Rootfs(self.root / "manual")
         os.symlink("../..", Path(tree.root) / "planted")
+        os.symlink(str(self.canary), Path(tree.root) / "host-link")
         with self.assertRaises(ValueError):
             tree.resolve(["planted", "x"], create=True)
-        self.assertEqual(sorted(os.listdir(self.root)), ["manual"])
+        # A link the tool did not interpret is never followed by the kernel either.
+        with self.assertRaises(OSError):
+            tree.open_dir(["host-link"])
+        with self.assertRaises(OSError):
+            tree.remove(["host-link", "keep"])
+        tree.close()
+        self.assertEqual(sorted(os.listdir(self.root)), ["canary", "manual"])
+        self.assertEqual(sorted(os.listdir(self.canary)), ["d", "keep", "link"])
 
     def test_hard_links(self):
         output, _ = self.assemble([[D("a"), F("a/target", b"same"), H("a/link", "a/target"), H("b-link", "./a/target")]])
@@ -1262,3 +1376,102 @@ class AssembleRootfsTests(unittest.TestCase):
                        "sha256:" + "0" * 64, "--output", root / "rootfs-bad")
         self.assertEqual(bad.returncode, 1)
         self.assertFalse((root / "rootfs-bad").exists())
+
+    def test_opaque_directory_replaced_later_in_the_same_layer_is_refused(self):
+        victim = str(self.canary)
+        cases = {
+            "absolute link over the opaque directory": ([D("d"), F("d/low")], [F("d/.wh..wh..opq", b""), L("d", victim)]),
+            "absolute link over an ancestor": ([D("a"), D("a/d")], [F("a/d/.wh..wh..opq", b""), L("a", victim)]),
+            "no lower directory": ([F("x")], [F("d/.wh..wh..opq", b""), L("d", victim)]),
+            "relative link inside the image": ([D("d"), D("e"), F("e/low")], [F("d/.wh..wh..opq", b""), L("d", "e")]),
+            "parent replaced by a file": ([D("a"), D("a/d"), F("a/d/x")], [F("a/d/.wh..wh..opq", b""), F("a")]),
+            "nested marker, link over a middle directory": (
+                [D("a"), D("a/b"), D("a/b/c"), F("a/b/c/x")], [F("a/b/c/.wh..wh..opq", b""), L("a/b", victim)]),
+            "whiteout of the opaque directory": ([D("d"), F("d/x")], [F("d/.wh..wh..opq", b""), F(".wh.d")]),
+            "whiteout of an ancestor": ([D("a"), D("a/d"), F("a/d/x")], [F("a/d/.wh..wh..opq", b""), F(".wh.a")]),
+        }
+        for name, layers in cases.items():
+            with self.subTest(case=name):
+                self.assemble(list(layers), expect_ok=False)
+        output, _ = self.assemble([[D("d"), F("d/x"), D("e"), F("e/low")],
+                                   [F("d/.wh..wh..opq", b""), D("d"), F("d/y")]])
+        self.assertEqual(os.listdir(output / "d"), ["y"])
+        self.assertEqual(os.listdir(output / "e"), ["low"])
+
+    def test_whiteout_of_a_directory_holding_entries_of_its_own_layer_is_refused(self):
+        self.assemble([[D("d")], [F("d/x"), F(".wh.d")]], expect_ok=False)
+
+    def test_size_and_entry_limits_fail_closed(self):
+        layers = [[F("a", b"x" * 4096), F("b", b"y" * 4096)]]
+        self.assemble(layers, expect_ok=False, max_layer_bytes=4096)
+        self.assemble(layers, expect_ok=False, max_total_bytes=8191)
+        self.assemble(layers, expect_ok=False, max_entries=1)
+        self.assemble(layers, max_layer_bytes=1 << 20, max_total_bytes=8192, max_entries=2)
+
+    def test_reconstructed_attack_cases(self):
+        """The reviewer's probe list, each under the canary; (layers, expected outcome)."""
+        victim = str(self.canary)
+        long_dots = "x" * 120 + "/../../../escaped"
+        gnu_long_name = raw_layer([F(long_dots)], tarfile.GNU_FORMAT)
+        gnu_long_link = raw_layer([L("l", "../" * 40 + "x" * 60)], tarfile.GNU_FORMAT)
+        refused = {
+            "pax path ..": [[{"name": "safe", "pax": {"path": "../evil"}}]],
+            "pax path absolute": [[{"name": "safe", "pax": {"path": "/evil"}}]],
+            "pax path a/../../x": [[{"name": "safe", "pax": {"path": "a/../../x"}}]],
+            "pax linkpath escaping symlink": [[{"name": "l", "type": "symlink", "linkname": "t",
+                                               "pax": {"linkpath": "../../../.."}}]],
+            "pax linkpath absolute hard link": [[F("t"), {"name": "h", "type": "link", "linkname": "t",
+                                                          "pax": {"linkpath": "/etc/passwd"}}]],
+            "gnu long name with ..": [gnu_long_name],
+            "gnu long link escaping": [gnu_long_link],
+            "hard link to itself": [[F("a"), H("a", "a")]],
+            "symbolic link loop": [[L("a", "b"), L("b", "a"), F("a/x")]],
+            "hard link target replaced by a link": [[F("t"), L("t", victim + "/keep"), H("h", "t")]],
+            "whiteout as directory": [[F(".wh.d/x")]],
+            "opaque marker as directory": [[D("d"), D("d/.wh..wh..opq")]],
+            "whiteout .wh..": [[F(".wh..")]],
+            "whiteout .wh...": [[F(".wh...")]],
+            "whiteout .wh./x": [[F(".wh./x")]],
+            "whiteout of the root": [[F(".wh.")]],
+            "aufs .wh..wh.plnk": [[F(".wh..wh.plnk")]],
+            "symlink .. at the root": [[L("up", "..")]],
+            "symlink climbing out of a directory": [[D("a"), L("a/up", "../../x")]],
+            "300-byte component": [[F("n" * 300)]],
+            "file used as a directory": [[F("a")], [F("a/b")]],
+            "hard link through a link to the host": [[L("s", victim)], [H("h", "s/keep")]],
+            "hard link to a lower layer": [[F("lower")], [H("upper", "lower")]],
+        }
+        for name, layers in refused.items():
+            with self.subTest(refused=name):
+                self.assemble(layers, expect_ok=False)
+        accepted = {
+            "s -> . then s/f": ([[L("s", "."), F("s/f", b"f")]], lambda o: (o / "f").read_bytes() == b"f"),
+            "whiteout through an in-root link": ([[D("e"), F("e/x"), F("e/y"), L("s", "e")], [F("s/.wh.x")]],
+                                                lambda o: os.listdir(o / "e") == ["y"]),
+            "whiteout through an absolute link": ([[L("s", victim)], [F("s/.wh.keep")]], lambda o: True),
+            "opaque on a lower in-root link": ([[D("e"), F("e/x"), L("d", "e")], [F("d/.wh..wh..opq", b"")]],
+                                               lambda o: os.listdir(o / "e") == []),
+            "opaque on a lower absolute link": ([[L("d", victim)], [F("d/.wh..wh..opq", b""), F("d/new")]],
+                                                lambda o: os.listdir(o / victim.lstrip("/")) == ["new"]),
+            "backslash names": ([[F("a\\..\\..\\x", b"b")]], lambda o: (o / "a\\..\\..\\x").read_bytes() == b"b"),
+            "write through an absolute link": ([[L("l", victim)], [F("l/keep", b"evil")]],
+                                               lambda o: (o / victim.lstrip("/") / "keep").read_bytes() == b"evil"),
+            "directory over an absolute link": ([[L("d", victim)], [D("d"), F("d/f")]],
+                                                lambda o: os.listdir(o / "d") == ["f"] and not (o / "d").is_symlink()),
+            "file over a link to a host file": ([[L("f", victim + "/keep")], [F("f", b"x")]],
+                                                lambda o: (o / "f").read_bytes() == b"x"),
+            "hard link through an in-root link": ([[D("d"), F("d/t", b"t"), L("s", "d"), H("h", "s/t")]],
+                                                  lambda o: os.stat(o / "h").st_ino == os.stat(o / "d/t").st_ino),
+            "skipped device, then a file below its name": ([[{"name": "dev", "type": "chr"}, F("dev/x")]],
+                                                          lambda o: os.listdir(o / "dev") == ["x"]),
+            "name with three dots": ([[F("...", b"d")]], lambda o: (o / "...").read_bytes() == b"d"),
+            "opaque marker at the root": ([[F("x")], [F(".wh..wh..opq", b""), F("y")]],
+                                          lambda o: os.listdir(o) == ["y"]),
+            "pax long path": ([[F("p/" + "q" * 200, b"long")]], lambda o: (o / "p" / ("q" * 200)).read_bytes() == b"long"),
+            "gnu long name": ([raw_layer([F("g/" + "r" * 200, b"gnu")], tarfile.GNU_FORMAT)],
+                              lambda o: (o / "g" / ("r" * 200)).read_bytes() == b"gnu"),
+        }
+        for name, (layers, check) in accepted.items():
+            with self.subTest(accepted=name):
+                output, _ = self.assemble(layers)
+                self.assertTrue(check(output), name)

@@ -153,7 +153,8 @@ def check_git_layer(path, expected_sha256):
             if p.is_absolute() or ".." in p.parts or str(p) != name or name in names or "\n" in name:
                 raise ValueError("unsafe or duplicate Git layer path")
             names.add(name)
-            if not (member.isfile() or member.isdir()) or member.uid != 0 or member.gid != 0 or member.mode & 0o7000:
+            if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE) or member.issparse() \
+                    or member.uid != 0 or member.gid != 0 or member.mode & 0o7000:
                 raise ValueError("unsupported Git layer member")
             if (name in GIT_DIRECTORIES or name in GIT_PARENTS) and not member.isdir():
                 raise ValueError("Git layer directory is not a directory")

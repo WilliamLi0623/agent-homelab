@@ -150,6 +150,8 @@ def make_git_layer(tree, git_version, output):
     if not derive_image.GIT_VERSION.fullmatch(git_version):
         raise ValueError("invalid Git version")
     tree, output = Path(tree), Path(output)
+    if output.suffix == '.json':
+        raise ValueError("the Git layer output must not end in .json (that name is its receipt)")
     receipt_path = output.with_suffix('.json')
     pending = output.with_name(output.name + '.pending')
     if output.exists() or receipt_path.exists() or pending.exists():
