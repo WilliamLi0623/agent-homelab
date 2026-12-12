@@ -24,12 +24,15 @@ silently choosing a different architecture.
 History warning: the second cleanup and D7 replay were independently reviewed and
 adopted locally on 2026-10-05; at 16:50 that day `origin/main` = `origin/codex-homelab-v3` =
 `pub/main` = `06c57bf`. That history was later re-signed: the published `main` carries
-the same content under new commit IDs (`06c57bf` has the same tree as `c673c00`), and
-the `pub` remote and local `replay/*` refs are no longer used. SHAs in this paragraph
-therefore name local recovery history, not commits on published `main`. Anything whose history reaches the
-first-rewrite tip `2406b58` (kept only in a pre-push backup bundle) or older is not publishable.
-The retained backup bundles, `refs/old/*` and root `main` at `729afde` are recovery-only
-pre-rewrite history. Never push, merge or base new work on them. Use the board carrier
+the same content under new commit IDs (`06c57bf` has the same tree as `c673c00`). No
+`pub` remote is configured any more; the local branches `pub/main` (still `06c57bf`) and
+`replay/*` keep the old IDs. SHAs in this paragraph therefore name recovery history, not
+commits on published `main` (GitHub may still serve such objects by SHA). Anything whose
+history reaches the first-rewrite tip `2406b58` (kept only in a pre-push backup bundle) or
+older is not publishable.
+The retained backup bundles and the pre-rewrite root `729afde` are recovery-only
+pre-rewrite history (no `refs/old/*` refs remain; local `main` now points into published
+history). Never push, merge or base new work on them. Use the board carrier
 or the explicitly verified sanitized base; do not reconnect old history.
 
 ## Roles
@@ -153,8 +156,8 @@ irreversible deletion, credential changes or bypassing acceptance gates.
   store and stash: serialize operations on the same refs and never pop another
   session's stash.
 - New work branches start from the board carrier's tip (or `origin/main` once the
-  carrier is merged and remote publication verified), never from local `main` or
-  `refs/old/*`. Until then, `pub/main` is the sanitized publication base.
+  carrier is merged and remote publication verified), never from local `main`, the
+  local `pub/main` or `replay/*` branches, or recovery refs.
 - Exactly one branch carries edits to `docs/CURRENT_STATE.md` (named on the board), and
   only the orchestrator commits to it. Other agents report their result (commit hash,
   state) in their final message or handoff record; the orchestrator verifies it and

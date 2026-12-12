@@ -10,6 +10,14 @@ a value that is not already visible on the repository page.
 After each step, run its check and keep the output in private notes. Stop at the first
 check that does not match.
 
+**Making the repository public is effectively irreversible.** Anyone can clone or fork
+it within minutes, and copies keep everything. Switching back to private does not
+recall them. Old Git objects and pull request refs also stay fetchable **by SHA**
+after the switch: the owner cannot delete pull request refs, and only GitHub Support
+can purge unreferenced objects. For the record, a read-only check on 2026-12-12 found
+that all 42 references to pre-cleanup commits in the tree, and the three old SHAs
+named in `AGENTS.md`, still resolve on GitHub.
+
 ## Before the switch
 
 1. **Take the self-hosted runner off the repository.** A pull request from a fork
@@ -23,9 +31,10 @@ check that does not match.
    - Check: `gh api "repos/$R/actions/runners" --jq .total_count` prints `0`, and no
      workflow file on `main` contains `self-hosted`
      (`git grep -n self-hosted origin/main -- .github/workflows` prints nothing).
-2. **Close the open draft pull request that adds a `pull_request_target` workflow**
-   (`pr-review-gate.yml`) without merging, or give it a fresh security review first.
-   - `gh pr list --state open` shows it; `gh pr close <number>`.
+2. **Make sure no open pull request adds a `pull_request_target` workflow.** The
+   draft that added `pr-review-gate.yml` was closed unmerged; if any such pull request
+   is open again, close it or give it a fresh security review first.
+   - `gh pr list --state open`; `gh pr close <number>` if needed.
    - Check: `gh pr list --state open` no longer lists it, and
      `git grep -n pull_request_target origin/main -- .github` prints nothing.
 3. **Run the tree scanner on the exact tip to be published** and read every open
@@ -44,22 +53,39 @@ check that does not match.
    refs 1 to 8 still reach pre-cleanup history, that one commit on `main` carries a
    personal author address, and that `main`'s history once named a tunnel
    identifier. Pull request refs cannot be deleted by the owner, and these objects
-   become fetchable by anyone. Rotate or retire any identifier that history exposes
-   (for example the tunnel) before the switch.
+   become fetchable by anyone, by SHA, for as long as GitHub keeps them. Rotate or
+   retire any identifier that history exposes (for example the tunnel) before the
+   switch. If the old objects must not be served, ask GitHub Support to purge
+   unreferenced objects before switching; nothing in the repository settings does it.
    - Check: the owner has recorded the decision on the board.
 5. **Review installed GitHub Apps.** On a public repository, strangers' comments
    and pull requests can trigger app activity that spends the owner's quota.
    - Account settings > Applications > Installed GitHub Apps > Configure: limit each
      app to the repositories that need it, or remove this repository from it.
    - Check: each remaining app is intended for this repository.
-6. **Optional clean-up**: delete merged branches (Settings > General > "Automatically
-   delete head branches" for the future), purge Actions caches
-   (`gh cache delete --all -R "$R"`), and confirm that Projects contain nothing
-   private (or turn Projects off under Settings > General > Features).
+6. **Decide the Actions log retention.** Run logs stay readable for the retention
+   period (today 90 days) and become public with the repository.
+   Settings > Actions > General > "Artifact and log retention".
+   - Read: `gh api "repos/$R/actions/permissions/artifact-and-log-retention"`.
+   - To shorten (applies to logs and artifacts):
+     `gh api -X PUT "repos/$R/actions/permissions/artifact-and-log-retention" -F days=<n>`.
+   - Check: the read-back shows the chosen `days`, and the decision is on the board.
+7. **Optional clean-ups, each an explicit owner decision:**
+   - *Setting:* Settings > General > "Automatically delete head branches", so future
+     merged branches are removed. This changes nothing that exists today.
+   - *Destructive:* delete old workflow runs and their logs: `gh run list -R "$R"
+     --limit 1000` to list them and `gh run delete <run-id> -R "$R"` per run. Deleted
+     runs cannot be restored.
+   - *Destructive:* the 11 remote branches that are not merged into `main`
+     (`git branch -r --no-merged origin/main`). Delete each one
+     (`git push origin --delete <branch>`) only after the owner confirms that branch;
+     every branch that is kept becomes public.
+   - Purge Actions caches (`gh cache delete --all -R "$R"`), and confirm that Projects
+     contain nothing private (or turn Projects off under Settings > General > Features).
 
 ## The switch
 
-7. Settings > General > Danger Zone > Change visibility > Public, or
+8. Settings > General > Danger Zone > Change visibility > Public, or
    `gh repo edit "$R" --visibility public --accept-visibility-change-consequences`.
    - Check: `gh api "repos/$R" --jq .visibility` prints `public`.
 
@@ -67,39 +93,40 @@ check that does not match.
 
 Some of these settings can only be read or changed once the repository is public.
 
-8. **Require approval for all external contributors' workflow runs.**
-   Settings > Actions > General > "Approval for running fork pull request workflows
-   from contributors" > "Require approval for all external contributors".
-   - `gh api -X PUT "repos/$R/actions/permissions/fork-pr-contributor-approval" -f approval_policy=all_external_contributors`
-   - Check: `gh api "repos/$R/actions/permissions/fork-pr-contributor-approval" --jq .approval_policy` prints
-     `all_external_contributors`.
-9. **Allow only GitHub-owned actions** (all workflows use `actions/*` pinned by SHA).
-   Settings > Actions > General > Actions permissions > "Allow <owner>, and select
-   non-<owner>, actions and reusable workflows" with only "Allow actions created by
-   GitHub" ticked.
-   - `gh api -X PUT "repos/$R/actions/permissions" -F enabled=true -f allowed_actions=selected`
-   - `gh api -X PUT "repos/$R/actions/permissions/selected-actions" -F github_owned_allowed=true -F verified_allowed=false`
-   - Check: `gh api "repos/$R/actions/permissions"` shows `"allowed_actions":"selected"`
-     and `sha_pinning_required` is still `true`.
-10. **Keep the default `GITHUB_TOKEN` read-only** and do not let Actions approve
-    pull requests. Settings > Actions > General > Workflow permissions.
-    - `gh api -X PUT "repos/$R/actions/permissions/workflow" -f default_workflow_permissions=read -F can_approve_pull_request_reviews=false`
-    - Check: `gh api "repos/$R/actions/permissions/workflow"`.
-11. **Enable private vulnerability reporting**, so the channel that `SECURITY.md`
-    names exists. Settings > Code security > Private vulnerability reporting > Enable.
+9. **Enable private vulnerability reporting first**, so the channel that `SECURITY.md`
+    names exists (its fallback covers the minutes in between).
+    Settings > Code security > Private vulnerability reporting > Enable.
     - `gh api -X PUT "repos/$R/private-vulnerability-reporting"`
     - Check: `gh api "repos/$R/private-vulnerability-reporting" --jq .enabled` prints
       `true`, and the Security tab shows "Report a vulnerability" in a signed-out
       browser. Also confirm that Issues are enabled, because `SECURITY.md` uses a
       detail-free issue as the fallback contact request.
-12. **Enable secret scanning with push protection, and Dependabot alerts.**
+10. **Require approval for all external contributors' workflow runs.**
+    Settings > Actions > General > "Approval for running fork pull request workflows
+    from contributors" > "Require approval for all external contributors".
+    - `gh api -X PUT "repos/$R/actions/permissions/fork-pr-contributor-approval" -f approval_policy=all_external_contributors`
+    - Check: `gh api "repos/$R/actions/permissions/fork-pr-contributor-approval" --jq .approval_policy` prints
+      `all_external_contributors`.
+11. **Allow only GitHub-owned actions** (all workflows use `actions/*` pinned by SHA).
+    Settings > Actions > General > Actions permissions > "Allow <owner>, and select
+    non-<owner>, actions and reusable workflows" with only "Allow actions created by
+    GitHub" ticked.
+    - `gh api -X PUT "repos/$R/actions/permissions" -F enabled=true -f allowed_actions=selected -F sha_pinning_required=true`
+    - `gh api -X PUT "repos/$R/actions/permissions/selected-actions" -F github_owned_allowed=true -F verified_allowed=false`
+    - Check: `gh api "repos/$R/actions/permissions"` shows `"allowed_actions":"selected"`
+      and `"sha_pinning_required":true`.
+12. **Keep the default `GITHUB_TOKEN` read-only** and do not let Actions approve
+    pull requests. Settings > Actions > General > Workflow permissions.
+    - `gh api -X PUT "repos/$R/actions/permissions/workflow" -f default_workflow_permissions=read -F can_approve_pull_request_reviews=false`
+    - Check: `gh api "repos/$R/actions/permissions/workflow"`.
+13. **Enable secret scanning with push protection, and Dependabot alerts.**
     Settings > Code security.
     - `gh api -X PATCH "repos/$R" --input - <<<'{"security_and_analysis":{"secret_scanning":{"status":"enabled"},"secret_scanning_push_protection":{"status":"enabled"}}}'`
     - `gh api -X PUT "repos/$R/vulnerability-alerts"`
     - Check: `gh api "repos/$R" --jq .security_and_analysis`, and
       `gh api "repos/$R/vulnerability-alerts"` succeeds (HTTP 204). Then read any
       secret-scanning alerts raised on existing history.
-13. **Protect `main`.** The existing ruleset must stay active with no bypass actors,
+14. **Protect `main`.** The existing ruleset must stay active with no bypass actors,
     block deletion and non-fast-forward updates, and require the aggregate check
     `CI required result` from GitHub Actions.
     - `gh api "repos/$R/rulesets"` and `gh api "repos/$R/rulesets/<id>"`.
@@ -107,9 +134,9 @@ Some of these settings can only be read or changed once the repository is public
       `deletion`, `non_fast_forward` and `required_status_checks` naming the check.
       If the hosted-runner change renamed the aggregate job, update the required check
       to the new name before the next merge.
-14. **Look at the repository as a stranger** in a signed-out browser: the README,
+15. **Look at the repository as a stranger** in a signed-out browser: the README,
     the Security policy page, the Actions tab, and Settings-dependent pages such as
     runners (none should be listed).
-15. **Watch the first outside pull requests.** Approve a fork workflow run only after
+16. **Watch the first outside pull requests.** Approve a fork workflow run only after
     reading the whole diff; never approve a run that changes `.github/`, `scripts/`,
     tests or build inputs without a review.

@@ -32,6 +32,13 @@ tool use, account isolation or installation readiness.
    `npm --prefix ui test -- --run` and `npm --prefix ui run build`. Changes under
    `scripts/` also run `bash scripts/test-check-scripts.sh`. Linux-only behavior
    needs a Linux run.
+
+   Local quirks: the `internal/sessionruntime` tests need OpenSSH `ssh-keygen` on
+   `PATH`. Some tests create Unix sockets under the temporary directory, whose path
+   is limited to about 100 bytes, so use a short `TMPDIR` without spaces (for
+   example `TMPDIR=/tmp/ah`, mode 0755) and run with `umask 022`. A failure that
+   names `AF_UNIX path too long` or a missing `ssh-keygen` is an environment
+   problem, not a product failure.
 4. Open a pull request against `main`. Describe the change, the commands you ran
    and their results, including skips and failures. Keep one topic per pull request.
 
