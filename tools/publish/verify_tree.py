@@ -8,7 +8,7 @@ published, and fails on every finding that the allowlist does not cover.
 
 Findings carry a class, a relative path and a line number, never the matched
 value: the report is safe to paste into a review. Allowlist entries are
-matched by class and path glob (optionally with an exact expected count) and
+matched by class and path glob with an exact expected count, and
 each needs a written justification. Entries deliberately hold no value hashes,
 because hashes of short values such as private addresses are reversible.
 
@@ -36,10 +36,10 @@ TOOL_VERSION = '1'
 SKIP_DIRS = {'.git', 'node_modules', '__pycache__'}
 
 CLASSES = {
-    'private-key': 'private-key header',
-    'token': 'credential token shape (GitHub, OpenAI, Anthropic, Slack, AWS, GitLab)',
+    'private-key': 'private-key header (PEM, OpenSSH or PGP)',
+    'token': 'credential token shape (GitHub, OpenAI, Anthropic, Slack, AWS, GitLab, Tailscale)',
     'jwt': 'JWT triple',
-    'bearer': 'Bearer followed by a long literal',
+    'bearer': 'Bearer (any case) followed by a long literal',
     'basic-auth-url': 'URL with literal user:password@',
     'private-ipv4': 'RFC 1918 or 100.64/10 IPv4 address',
     'ula-ipv6': 'IPv6 unique local address',
@@ -52,28 +52,32 @@ CLASSES = {
     'session-link': 'Claude session link or Claude-Session trailer',
     'unpublished-commit': 'hex token naming a local commit outside the published history',
     'dangling-link': 'relative Markdown link whose target does not exist in the tree',
+    'symlink': 'symbolic link whose target is absolute or leaves the tree',
 }
 
 TOKEN = re.compile(
     r'\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|sk-ant-[A-Za-z0-9_-]{20,}'
     r'|sk-(?:proj-)?[A-Za-z0-9]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}'
-    r'|glpat-[A-Za-z0-9_-]{20,})')
+    r'|glpat-[A-Za-z0-9_-]{20,}|tskey-[A-Za-z0-9-]{16,})')
 PATTERNS = {
-    'private-key': re.compile(r'-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----'),
+    'private-key': re.compile(r'-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----'),
     'token': TOKEN,
     'jwt': re.compile(r'\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}'),
-    'bearer': re.compile(r'\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*'),
+    'bearer': re.compile(r'\bbearer\s+[A-Za-z0-9._~+/-]{20,}=*', re.I),
     'basic-auth-url': re.compile(r'\b[a-zA-Z][a-zA-Z0-9+.-]*://([^\s/:@<>"\'`$]+):([^\s/@<>"\'`$]+)@'),
     'cloudflare-access-team': re.compile(r'\b([a-z0-9-]+)\.cloudflareaccess\.com\b', re.I),
     'uuid': re.compile(r'\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b'),
     'upid': re.compile(r'\bUPID:[^:\s]+:[0-9A-Fa-f]{8}:'),
     'session-link': re.compile(r'claude\.ai/code/session_[A-Za-z0-9]+|\bClaude-Session:'),
 }
-IPV4 = re.compile(r'(?<![\d.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![\d.])')
-ULA = re.compile(r'(?<![0-9A-Fa-f:])f[cd][0-9a-f]{2}:[0-9a-f:]*[0-9a-f](?:/\d+)?', re.I)
+# Not part of a longer dotted number on either side, but a sentence-final or
+# host-prefix dot (`host.<addr>`, `<addr>.`) does not hide the address.
+IPV4 = re.compile(r'(?<!\d)(?<!\d\.)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?!\d)(?!\.\d)')
+# Full addresses and prefix notation such as `fdXX:XXXX:XXXX::/48`.
+ULA = re.compile(r'(?<![0-9A-Fa-f:])f[cd][0-9a-f]{2}:[0-9a-f:]*(?:/\d{1,3})?', re.I)
 MAC = re.compile(r'(?<![0-9A-Fa-f:-])([0-9A-Fa-f]{2})([:-])(?:[0-9A-Fa-f]{2}\2){4}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:-])')
 EMAIL = re.compile(r'\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})\b')
-HOME = re.compile(r'(?:/home/|/Users/|[A-Za-z]:\\\\?Users\\\\?)([A-Za-z0-9._-]+)(?=[/\\])')
+HOME = re.compile(r'(?:/home/|/Users/|[A-Za-z]:\\\\?Users\\\\?)([A-Za-z0-9._-]+)(?![A-Za-z0-9._-])')
 HEX = re.compile(r'(?<![0-9A-Za-z_])[0-9a-f]{7,40}(?![0-9A-Za-z_])')
 
 # Placeholders and documentation values that never count as findings.
@@ -104,14 +108,33 @@ class ScanError(Exception):
     pass
 
 
-def iter_files(root):
+def iter_entries(root):
+    """Yield (relative, path, kind) for regular files and symlinks; never follow links."""
     for directory, dirs, files in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-        for name in sorted(files):
+        names = sorted(d for d in dirs if d not in SKIP_DIRS)
+        dirs[:] = [d for d in names if not (Path(directory) / d).is_symlink()]
+        links = [d for d in names if d not in dirs]
+        for name in sorted(files + links):
             path = Path(directory) / name
-            if path.is_symlink() or not path.is_file():
-                continue
-            yield path.relative_to(root).as_posix(), path
+            relative = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                yield relative, path, 'symlink'
+            elif path.is_file():
+                yield relative, path, 'file'
+
+
+def symlink_escapes(relative, target):
+    if target.startswith('/') or re.match(r'[A-Za-z]:[\\/]', target):
+        return True
+    depth = 0
+    for part in (PurePosixPath(relative).parent / target).parts:
+        if part == '..':
+            depth -= 1
+            if depth < 0:
+                return True
+        elif part != '.':
+            depth += 1
+    return False
 
 
 def ipv4_findings(line):
@@ -127,12 +150,15 @@ def ipv4_findings(line):
 def ula_findings(line):
     for match in ULA.finditer(line):
         text = match.group(0).split('/')[0]
-        try:
-            address = ipaddress.ip_address(text)
-        except ValueError:
-            continue
-        if address in ULA_NETWORK:
-            yield 'ula-ipv6'
+        candidates = [text] if '::' in text else [text, text.rstrip(':') + '::']
+        for candidate in candidates:
+            try:
+                address = ipaddress.ip_address(candidate)
+            except ValueError:
+                continue
+            if address in ULA_NETWORK:
+                yield 'ula-ipv6'
+            break
 
 
 def mac_findings(line):
@@ -168,9 +194,11 @@ def pattern_findings(line):
                     continue
             yield cls
     for match in HOME.finditer(line):
-        name = match.group(1).lower()
-        # A leading dot is a dotfile directly under a home root, not a user.
-        if name not in HOME_USERS and not name.startswith('.'):
+        # A leading dot is a dotfile (or `..`) directly under a home root, not a user.
+        if match.group(1).startswith('.'):
+            continue
+        name = match.group(1).lower().rstrip('.')
+        if name not in HOME_USERS:
             yield 'home-path'
 
 
@@ -283,8 +311,10 @@ def load_allowlist(path):
             raise ScanError(f'allowlist entry {index}: path glob required')
         if len(str(entry.get('reason', '')).strip()) < 12:
             raise ScanError(f'allowlist entry {index}: a justification of at least 12 characters is required')
+        # An exact count is mandatory: a new real value in an allowlisted file and
+        # class must change the count and fail, not pass silently.
         count = entry.get('count')
-        if count is not None and (not isinstance(count, int) or count < 1):
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
             raise ScanError(f'allowlist entry {index}: count must be a positive integer')
         entries.append({'index': index, 'class': entry['class'], 'path': entry['path'],
                         'count': count, 'reason': entry['reason']})
@@ -308,7 +338,7 @@ def apply_allowlist(findings, entries):
         hits = matched[entry['index']]
         if not hits:
             problems.append({'allowlist_entry': entry['index'], 'problem': 'stale: matches nothing'})
-        elif entry['count'] is not None and len(hits) != entry['count']:
+        elif len(hits) != entry['count']:
             problems.append({'allowlist_entry': entry['index'],
                              'problem': f'count mismatch: expected {entry["count"]}, found {len(hits)}'})
             open_findings.extend(hits)
@@ -324,8 +354,16 @@ def scan(root, allowlist=None, repo=None, published=()):
     findings = []
     hex_sites = []
     files = 0
-    for relative, path in iter_files(root):
+    for relative, path, kind in iter_entries(root):
         files += 1
+        if kind == 'symlink':
+            # The link target is published content too.
+            target = os.readlink(path)
+            if symlink_escapes(relative, target):
+                findings.append({'class': 'symlink', 'path': relative, 'line': 1})
+            for cls, number in scan_text(relative, target):
+                findings.append({'class': cls, 'path': relative, 'line': number})
+            continue
         text = path.read_bytes().decode('utf-8', 'surrogateescape')
         for cls, number in scan_text(relative, text):
             findings.append({'class': cls, 'path': relative, 'line': number})
@@ -387,7 +425,11 @@ def main(argv=None):
         print(f'FAIL: verify_tree: {error}', file=sys.stderr)
         return 2
     if args.report:
-        Path(args.report).write_text(json.dumps(report, indent=2) + '\n')
+        try:
+            Path(args.report).write_text(json.dumps(report, indent=2) + '\n')
+        except OSError as error:
+            print(f'FAIL: verify_tree: cannot write report: {type(error).__name__}', file=sys.stderr)
+            return 2
     print(summary(report))
     return 0 if report['ok'] else 1
 

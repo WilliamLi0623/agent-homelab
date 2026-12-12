@@ -47,6 +47,19 @@ PLANTED = {
 }
 
 # Documentation values and placeholders that must never be findings.
+# Further spellings that earlier versions missed; each must still be found.
+VARIANTS = [
+    ('private-ipv4', join('The host is ', dotted(192, 168, 7, 9), '.')),
+    ('private-ipv4', join('see host.', dotted(172, 20, 0, 4), ' now')),
+    ('ula-ipv6', join('prefix f', 'd3c:1a2b:99ff::/48 routed')),
+    ('ula-ipv6', join('net f', 'c00:abcd:1234:: only')),
+    ('home-path', join('cd /ho', 'me/', 'jdoe')),
+    ('home-path', join('owner `/ho', 'me/', 'jdoe`.')),
+    ('private-key', join('-----BEGIN ', 'PGP PRIVATE', ' KEY BLOCK-----')),
+    ('token', join('ts', 'key-', 'auth-', 'k' * 24)),
+    ('bearer', join('authorization: bear', 'er ', 'y' * 24)),
+]
+
 NEGATIVE = [
     join('addr ', dotted(192, 0, 2, 10), ' and ', dotted(203, 0, 113, 5), ' and ', dotted(127, 0, 0, 1)),
     join('addr 2001:db8::1'),
@@ -86,8 +99,17 @@ class RegexClasses(unittest.TestCase):
                 for fragment in (line.split()[-1], line):
                     self.assertNotIn(fragment, rendered)
 
+    def test_previously_missed_spellings_are_found(self):
+        for cls, line in VARIANTS:
+            with self.subTest(cls=cls, line=line), tempfile.TemporaryDirectory() as tmp:
+                write(tmp, 'notes.txt', line + '\n')
+                report = verify_tree.scan(tmp)
+                self.assertEqual(sorted(classes(report)), [cls])
+                rendered = json.dumps(report) + verify_tree.summary(report)
+                self.assertNotIn(line, rendered)
+
     def test_class_inventory_is_exercised(self):
-        planted = set(PLANTED) | {'unpublished-commit', 'dangling-link'}
+        planted = set(PLANTED) | {'unpublished-commit', 'dangling-link', 'symlink'}
         self.assertEqual(planted, set(verify_tree.CLASSES))
 
     def test_documentation_values_and_placeholders_are_not_findings(self):
@@ -155,19 +177,31 @@ class Allowlist(unittest.TestCase):
             write(tree, 'pkg/b.go', PLANTED['bearer'] + '\n')
             entry = ('[[allow]]\nclass = "bearer"\npath = "*_test.go"\n'
                      'reason = "synthetic test credential"\n')
-            report = verify_tree.scan(tree, self.allowlist(tmp, entry))
+            report = verify_tree.scan(tree, self.allowlist(tmp, entry + 'count = 2\n'))
             self.assertEqual([f['path'] for f in report['findings']], ['pkg/b.go'])
             self.assertEqual(report['allowed_counts'], {'bearer': 2})
-            counted = entry + 'count = 1\n'
-            report = verify_tree.scan(tree, self.allowlist(tmp, counted))
+            report = verify_tree.scan(tree, self.allowlist(tmp, entry + 'count = 1\n'))
             self.assertEqual(len(report['findings']), 3)
             self.assertIn('count mismatch', report['allowlist_problems'][0]['problem'])
+
+    def test_a_new_value_in_an_allowlisted_file_fails_the_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / 'tree'
+            write(tree, 'pkg/a_test.go', PLANTED['bearer'] + '\n')
+            entry = ('[[allow]]\nclass = "bearer"\npath = "pkg/a_test.go"\ncount = 1\n'
+                     'reason = "synthetic test credential"\n')
+            allow = self.allowlist(tmp, entry)
+            self.assertTrue(verify_tree.scan(tree, allow)['ok'])
+            write(tree, 'pkg/a_test.go', PLANTED['bearer'] + '\n' + PLANTED['bearer'] + '\n')
+            report = verify_tree.scan(tree, allow)
+            self.assertFalse(report['ok'])
+            self.assertEqual(len(report['findings']), 2)
 
     def test_stale_entries_fail(self):
         with tempfile.TemporaryDirectory() as tmp:
             tree = Path(tmp) / 'tree'
             write(tree, 'clean.txt', 'nothing here\n')
-            entry = '[[allow]]\nclass = "jwt"\npath = "*.txt"\nreason = "no longer present here"\n'
+            entry = '[[allow]]\nclass = "jwt"\npath = "*.txt"\ncount = 1\nreason = "no longer present here"\n'
             report = verify_tree.scan(tree, self.allowlist(tmp, entry))
             self.assertFalse(report['ok'])
             self.assertIn('stale', report['allowlist_problems'][0]['problem'])
@@ -179,6 +213,8 @@ class Allowlist(unittest.TestCase):
             '[[allow]]\nclass = "nope"\npath = "*"\nreason = "unknown class here"\n',
             '[[allow]]\nclass = "jwt"\npath = "*"\nreason = "has a value hash"\nvalue = "x"\n',
             '[[allow]]\nclass = "jwt"\npath = "*"\nreason = "negative count here"\ncount = 0\n',
+            '[[allow]]\nclass = "jwt"\npath = "*"\nreason = "count is missing here"\n',
+            '[[allow]]\nclass = "jwt"\npath = "*"\nreason = "boolean count here"\ncount = true\n',
         ]
         for body in bad:
             with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
@@ -250,6 +286,25 @@ class Cli(unittest.TestCase):
             self.assertEqual(self.run_main('--root', str(Path(tmp) / 'absent'))[0], 2)
             with self.assertRaises(SystemExit):
                 self.run_main('--root', str(tree), '--repo', str(tmp))
+            unwritable = Path(tmp) / 'missing-dir' / 'report.json'
+            self.assertEqual(self.run_main('--root', str(tree), '--report', str(unwritable))[0], 2)
+
+
+class Symlinks(unittest.TestCase):
+    def test_link_targets_are_checked_and_never_followed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / 'tree'
+            write(tree, 'a/real.txt', 'clean\n')
+            write(Path(tmp), 'outside/secret.txt', PLANTED['token'] + '\n')
+            os.symlink('real.txt', tree / 'a/inside')                      # fine
+            os.symlink('../../outside/secret.txt', tree / 'a/escape')      # leaves the tree
+            os.symlink(str(Path(tmp) / 'outside'), tree / 'a/absolute')    # absolute, dir
+            os.symlink(join('/ho', 'me/', 'jdoe', '/.config'), tree / 'a/home')
+            report = verify_tree.scan(tree)
+            got = sorted((f['class'], f['path']) for f in report['findings'])
+            self.assertEqual(got, [('home-path', 'a/home'), ('symlink', 'a/absolute'),
+                                   ('symlink', 'a/escape'), ('symlink', 'a/home')])
+            self.assertNotIn('token', classes(report))
 
 
 if __name__ == '__main__':
