@@ -6,8 +6,11 @@ the first execution proof (S9) on 2026-12-11. Section 0 records the cause,
 the chosen fix and the new mandatory in-image gate; the sections below are
 changed in place where steps change (marked "rev. 2026-12-11"). Nothing of
 revision 2026-12-11 has been executed. D8 was decided by the orchestrator on
-2026-12-11 (wait for the agentd self-test); none of the owner decisions D7
-and D9-D13 is approved. Section 0.8 gives the **current live state**, which
+2026-12-11 (wait for the agentd self-test); the owner approved D7 and D9-D13
+as recommended on 2026-12-12. **Revision 2026-12-12 (D11):** the image helpers
+are now in this repository (`tools/provisioning/worker_image_*.py`, with the
+v5 change of 0.5) and every step below calls them there (0.5, "Implemented").
+Section 0.8 gives the **current live state**, which
 replaces the values of sections 1.1, 1.4 and 4. The original status follows. It
 closes open question Q2 of
 `docs/development/controller-redeploy-from-main-plan-20261204.md` ("the plan")
@@ -40,7 +43,8 @@ Placeholders (in addition to those of the plan):
 | `<storage>` | the Proxmox directory storage that holds the template's raw root disk |
 | `<n>` | the number of the template's current root disk volume (`vm-<template-id>-disk-<n>.raw`); `<n+1>` is the next unused number |
 | `<build-guest>`, `<build-guest-ctid>` | the development guest (and its container ID) that holds the reviewed image helpers and builds `codex-agentd` |
-| `<helper-dir>` | the lane's helper directory on `<build-guest>` (holds `derive_image.py`, `make_worker_layer.py`, `test_derive_image.py` and the `candidate-b5fe` artifacts) |
+| `<helper-dir>` | the lane's helper directory on `<build-guest>` (holds the v4 helpers `derive_image.py`, `make_worker_layer.py`, `test_derive_image.py` and the `candidate-b5fe` artifacts; rev. 2026-12-12: only its artifacts are still used) |
+| `<tools>` (rev. 2026-12-12) | `tools/provisioning` inside `<tools-export>`, a new directory on `<build-guest>` holding a clean `git archive` export of `<new-commit>` (0.5, "How the tools reach the guests") |
 | `<k3s-build-dir>` | the lane's root-only build directory on the K3s guest (holds the base image archive and the v4 build receipts) |
 | `<pool-record-dir>` | a new root-only directory on the host's ZFS pool storage (not the host root filesystem, not `/tmp`) for this procedure's intents, receipts, archives and mount point |
 | `<work>` | a new private work directory on `<build-guest>` |
@@ -163,9 +167,11 @@ procedure on failure):**
   <pool-record-dir>/base-image.tar` and `pct push <build-guest-ctid>
   <pool-record-dir>/base-image.tar <bg>/base-image.tar` (the build guest's
   tmpfs); sha256 equal to the recorded value at each end; then
-  `python3 -I assemble_rootfs.py --archive <bg>/base-image.tar
-  --manifest sha256:d2c1eecd… --output <build-root>` (0.5): exit 0, 12
-  layers applied, and `<build-root>/usr/bin/gcc-12` present. Then
+  `python3 -I <tools>/worker_image_rootfs.py --archive <bg>/base-image.tar
+  --manifest sha256:d2c1eecd… --output <build-root> --expect-layers 12
+  --sha256 usr/bin/x86_64-linux-gnu-gcc-12` (0.5): exit 0, the printed JSON
+  has `"layers": 12`, and `<build-root>/usr/bin/gcc-12` is present (a
+  symbolic link to `x86_64-linux-gnu-gcc-12`, which `--sha256` hashes). Then
   `mkdir <build-root>/build <build-root>/out` (mount points).
 - **BK Key.** In a new `GNUPGHOME` (mode 0700) under `<bg>`:
 
@@ -242,9 +248,15 @@ network, not by Git;
 `SKIP_DASHED_BUILT_INS` keeps the installation small (no 150 copies of the
 binary). The build is run **twice** in two new directories; the tree
 manifests (one line per entry: type, mode, size, sha256, path; sorted) must
-be byte-identical and equal to the expected manifest hash recorded in the
-private facts file for `<git-version>` (73 regular files and 3 symlinks for
-2.56.1), and `git --version` inside the build root must print
+be byte-identical and equal to the expected manifest hash for
+`<git-version>` (73 regular files and 3 symlinks for 2.56.1). Rev.
+2026-12-12: the manifest is the one of
+`python3 -I <tools>/worker_image_layers.py git-manifest --tree <bg>/out`
+(one line per entry: type, mode, size, sha256, path; sorted by path); for
+2.56.1 the two prototype install trees of 2026-12-11 give
+`tree_manifest_sha256` `be5733b88a71f2c02886184c824ff7358da0ac7d64bea86b1a56a71e3150951b`
+(12 directories, 73 files, 3 symlinks). The private facts file's earlier
+value is in another format and is not compared. Also `git --version` inside the build root must print
 `git version <git-version>`. The result: `usr/bin/git` (also as the regular
 file `usr/lib/git-core/git`), `git-shell`, `scalar`, the stubs that `NO_PERL`
 installs, `usr/lib/git-core/*` helpers and mergetools, templates and the
@@ -252,7 +264,9 @@ bash completion; the three dashed `usr/bin/git-{receive-pack,upload-archive,uplo
 are symlinks to `git` in the install tree.
 
 **Git layer (step BL).** A new raw tar layer made from the install tree by
-the proposed helper `make_git_layer.py` (0.5): every entry 0:0, mtime 0,
+`python3 -I <tools>/worker_image_layers.py git --tree <bg>/out --git-version
+<git-version> --output <work>/git-layer.tar` (0.5; it also writes
+`<work>/git-layer.json`): every entry 0:0, mtime 0,
 mode 0755/0644, sorted, PAX format; the three dashed symlinks become regular
 copies of `usr/bin/git`; directories `usr/lib/git-core` and
 `usr/share/git-core/templates` each carry the OCI opaque marker
@@ -263,7 +277,13 @@ else of the base changes (Debian's `dpkg` status still lists `git
 receipt, so package scanners will misreport the Git version). The old
 `/usr/share/git-core/contrib` directory stays: it holds no executable on
 `PATH` or in the exec path and is harmless. Two runs must give the same
-layer sha256 (`<git-layer>`).
+layer sha256 (`<git-layer>`). Rev. 2026-12-12: from both 2026-12-11
+prototype install trees of 2.56.1 the in-repo helper gives
+`06be8e36117500125b98492ec21531167f385643787f0e758b9cf51d739bc34b`
+(39,925,760 bytes), the prototype layer's hash; a different value for 2.56.1
+is a stop. The second run needs its own output name (the helper refuses an
+existing output and receipt): `--output <work>/git-layer2.tar`, then
+`cmp <work>/git-layer.tar <work>/git-layer2.tar`.
 
 The image then has **14 layers**: the 12 base layers, the Git layer
 (`<git-layer>`), and the worker layer. `<new-commit>` is **the reviewed
@@ -292,12 +312,12 @@ and the process have the same owner, as in the Pod).
 
 | Step | What | Pass only if |
 | --- | --- | --- |
-| G0 | Assemble the rootfs from the **derived** archive: apply all 14 layers in manifest order, each layer blob re-hashed against its digest, OCI whiteouts and opaque markers applied, device nodes skipped (proposed `assemble_rootfs.py`, 0.5) | exit 0; the number of layers applied is 14; the rootfs's `/usr/local/bin/codex-agentd` sha256 = `<new-agentd>` |
+| G0 | Assemble the rootfs from the **derived** archive: apply all 14 layers in manifest order, each layer blob re-hashed against its digest, OCI whiteouts and opaque markers applied, device nodes skipped: `python3 -I <tools>/worker_image_rootfs.py --archive <derived> --manifest <new-manifest> --output <rootfs> --expect-layers 14 --sha256 usr/local/bin/codex-agentd --sha256 usr/bin/git` (0.5) | exit 0; the printed JSON has `"layers": 14`, `sha256` of `usr/local/bin/codex-agentd` = `<new-agentd>` and of `usr/bin/git` = the Git layer's `usr/bin/git` |
 | G1 | `<sandbox> /usr/bin/git --version` | prints exactly `git version <git-version>` and the parsed version is >= 2.41 |
 | G2 | Same sandbox: `/usr/bin/git --attr-source=<pin> --git-dir=<mirror> cat-file --filters --path=.gitattributes <pin>:.gitattributes` | exit 0, non-empty output (the old Git fails here with exit 129) |
 | G3 | Same sandbox: `ldd /usr/bin/git` | only `linux-vdso`, `libpcre2-8.so.0`, `libz.so.1`, `libc.so.6`, `ld-linux-x86-64.so.2`, each resolved inside the rootfs; no "not found" |
 | G4 | **No old Git reachable.** `<sandbox> /bin/sh -c 'find /opt /usr/local /usr/sbin /usr/bin /usr/lib/git-core -xdev -type f -perm -0100 \( -name "git*" -o -name scalar \) -exec sha256sum {} +' > g4.txt` (`/bin` and `/sbin` are links into `/usr` in the base); then, outside the sandbox, `awk '{print $1}' g4.txt \| sort -u \| comm -23 - <git-layer-hashes>` (`<git-layer-hashes>`: sorted sha256 of every non-empty regular file of the Git layer) and `diff <(ls -A <rootfs>/usr/lib/git-core \| sort) <(tar -tf <git-layer-tar> \| sed -n 's#^usr/lib/git-core/\([^/][^/]*\)/\{0,1\}$#\1#p' \| grep -v '^\.wh\.' \| sort)` (`<git-layer-tar>`: the raw Git layer of BL) | `g4.txt` is non-empty; the `comm` output is empty (no foreign Git executable); the `diff` exits 0; `/usr/bin/git-upload-pack` exists and `cmp` with `/usr/bin/git` exits 0. Measured on the prototype: 32 executables, 0 foreign. |
-| G5 | **Real source checkout through the shipped binary**: `taskset -c 0 <sandbox> --ro-bind <policy-fixture> <fixture-path> --perms 0700 --tmpfs <scratch-root> --setenv HOMELAB_LEGACY_EXECUTABLE_UNFREEZE owner-break-glass-retained-line /usr/local/bin/codex-agentd -self-test-source <fixture-path> -self-test-repository <repository> -self-test-commit <pin>` (the bwrap options go before the command; the environment variable is the retirement opt-in that the worker Job also sets, without which every mode refuses to run; `<policy-fixture>`: a copy of the Controller guest's worker policy file, sha256 equal to the Secret's recorded value, made with `install -m 0600` (the start-up reader requires a regular file of mode exactly 0600, owner uid 0 and link count 1; checked before G5 with `stat -c '%a %h %F' <policy-fixture>` = `600 1 regular file`), owned by the build user, which is uid 0 in the sandbox; `<scratch-root>`: the policy's `ScratchRoot`; one CPU as the Pod's `KUBERNETES_CPU_LIMIT=1`) | the only output line is `self-test: pass source_checkout <seconds>` (printed with three decimals), exit 0, and `<seconds>` <= 15 (half the policy's 30 s timeout). Run three times; record each. Measured 2026-12-11 with the self-test built from the agentd branch under review, in the prototype rootfs: 2.8-4.0 s for the pin, 3.8 s for a mirror at current `main`. |
+| G5 | **Real source checkout through the shipped binary**: `taskset -c 0 <sandbox> --tmpfs /run --ro-bind <policy-fixture> /run/policy.json --perms 0700 --tmpfs <scratch-root> --setenv HOMELAB_LEGACY_EXECUTABLE_UNFREEZE owner-break-glass-retained-line /usr/local/bin/codex-agentd -self-test-source /run/policy.json -self-test-repository <repository> -self-test-commit <pin>` (the bwrap options go before the command; rev. 2026-12-12: the fixture is bound under a tmpfs at `/run`, because a bind target must exist and the rootfs is read-only; the environment variable is the retirement opt-in that the worker Job also sets, without which every mode refuses to run; `<policy-fixture>`: a copy of the Controller guest's worker policy file, sha256 equal to the Secret's recorded value, made with `install -m 0600` (the start-up reader requires a regular file of mode exactly 0600, owner uid 0 and link count 1; checked before G5 with `stat -c '%a %h %F' <policy-fixture>` = `600 1 regular file`), owned by the build user, which is uid 0 in the sandbox; `<scratch-root>`: the policy's `ScratchRoot`; one CPU as the Pod's `KUBERNETES_CPU_LIMIT=1`) | the only output line is `self-test: pass source_checkout <seconds>` (printed with three decimals), exit 0, and `<seconds>` <= 15 (half the policy's 30 s timeout). Run three times; record each. Measured 2026-12-11 with the self-test built from the agentd branch under review, in the prototype rootfs: 2.8-4.0 s for the pin, 3.8 s for a mirror at current `main`. |
 | G6 | **The gate can fail.** The same command with the **new** binary bound over `/usr/local/bin/codex-agentd` into the rootfs of the **current** image (`<current-digest>`, Git 2.39.5) | the only output line is `self-test: fail tools/tool_unsupported:git`, exit 1 (measured so on 2026-12-11). A different commit (one not in the mirror) in the new rootfs fails as `self-test: fail source.fetch/git_exit:128` (also measured). |
 | G7 | Tools of the configured route, same sandbox: `/usr/bin/prlimit --version`, `/bin/sh -c 'test -f /etc/os-release'` | exit 0 each |
 
@@ -361,7 +381,64 @@ with nesting; what remains unobserved is the worker instance itself (D10).
 
 ### 0.5 Helper change (v5) for review
 
-The reviewed helpers (1.2) cannot carry a Git layer: `check_layer` refuses
+**Implemented (rev. 2026-12-12, D11).** The helpers are in this repository:
+`tools/provisioning/worker_image_derive.py` (v4 `derive_image.py`, with
+`check_git_layer` and the Git options), `worker_image_layers.py` (v4
+`make_worker_layer.py` as the `worker` subcommand, plus `git` and
+`git-manifest`), `worker_image_check.py` (the reviewed inline
+`check_image.py`, revision 3, plus the 14-layer `image` mode) and
+`worker_image_rootfs.py` (the `assemble_rootfs` of item 4), with the tests
+in `tests/provisioning/test_worker_image.py` (contract suite
+`provisioning`). The first commit of that change imports v4 unchanged in
+behaviour: the v4 tests pass unchanged, and pinned outputs recorded from the
+original v4 files on synthetic inputs are reproduced byte for byte; the
+committed check runs beside a byte-exact copy of the inline revision 3
+(`tests/provisioning/fixtures/worker_image_check_reference.py`, sha256
+`c68f2734…`) on 20 pass and fail cases with the same results. Offline on
+real inputs (2026-12-12, the author's machine, nothing live): `derive`
+without the Git options reproduced the live image `18827c86…` from the base
+archive and the 2026-12-07 worker layer; the Git layer from the prototype
+trees is `06be8e36…` (above); a 14-layer image from `main` `13245e8`
+(agentd `dbc52e58…`, pin `74ae5a3`) passed B5, B8 (with the sixth
+argument), G0-G5 and G7 with these tools, and the old rootfs failed G6 as
+stated. Interpretations of the items below, as implemented:
+
+- `derive` takes a third option, `--git-version`, with the other two (all
+  three or none): the history entry names the version, which the layer
+  itself does not carry.
+- `check_image`: `''` as the fifth argument skips the control manifest
+  check when a sixth is given (B6 did not reproduce the recorded image).
+- `assemble_rootfs` (`worker_image_rootfs.py`): every filesystem operation
+  (create, replace, remove, link, chmod, read) is made relative to a
+  directory descriptor reached from the output's own descriptor one
+  component at a time with `O_NOFOLLOW|O_DIRECTORY`, so no host symbolic
+  link is ever followed and nothing outside the output can be named (review
+  fix of 2026-12-12: the first version pruned opaque directories by path at
+  the end of the layer, and a later member of the same layer replacing the
+  directory by an absolute link made it delete files outside the output).
+  An opaque marker is applied when it is read (entries its layer wrote
+  before it are kept, later entries are new), and a later member of the same
+  layer that replaces that directory or one of its ancestors by a
+  non-directory, or whites it out, is refused. Limits fail closed:
+  uncompressed bytes per layer (`--max-layer-bytes`, default 8 GiB),
+  extracted file bytes (`--max-total-bytes`, 32 GiB) and members
+  (`--max-entries`, 1,000,000), all above the real image (largest layer
+  under 1 GiB, about 2 GB and 50,000 members in all); run it on a filesystem
+  with headroom above them. Parent paths are resolved
+  inside the rootfs through the image's own symbolic links (an absolute
+  target is anchored at the image root, as in the container); a parent that
+  would climb above the root, a relative link target that leaves it, and a
+  hard link to anything but a regular file written earlier by the **same**
+  layer are refused; sparse and unknown member types are refused; FIFOs are
+  skipped like devices; set-uid/set-gid bits are stripped (counted in the
+  JSON); directories keep owner `rwx` so that the build user can remove the
+  tree; extended attributes (file capabilities) and timestamps are not
+  applied. Files are created by the invoking user, never chowned. A failure
+  leaves an incomplete output that must not be used. Host-side commands
+  that read the rootfs (G4's `ls`, `cmp`) do not follow the image's
+  absolute links: they only name paths of the Git layer, which has none.
+
+The original proposal follows. The reviewed helpers (1.2) cannot carry a Git layer: `check_layer` refuses
 every member outside the worker scope, and `derive_image.py` appends exactly
 one layer (B8's check expects 13). Proposed patch, to be reviewed like v4 (the
 helpers stay on `<build-guest>` until D11):
@@ -420,7 +497,22 @@ reviewed and versioned with the code: modules under `tools/provisioning/`
 `tests/provisioning/test_worker_image.py`, registered in the `provisioning`
 suite of `scripts/run-python-contracts.py` and in its policy pin, following
 the existing modules. That is a separate change (four files of about 30 KB
-plus tests), not part of this revision.
+plus tests), not part of this revision. (Rev. 2026-12-12: done, see
+"Implemented" above; the rootfs assembler is a fourth module.)
+
+**How the tools reach the guests (rev. 2026-12-12).** `<new-commit>` must
+contain this change. On `<build-guest>`, in a new directory `<tools-export>`:
+`git archive <new-commit> tools/provisioning/worker_image_derive.py
+tools/provisioning/worker_image_layers.py tools/provisioning/worker_image_check.py
+tools/provisioning/worker_image_rootfs.py tests/provisioning/test_worker_image.py
+tests/provisioning/fixtures/worker_image_check_reference.py | tar -x -C <tools-export>`
+from a repository whose `<new-commit>` passes `git verify-commit`; record
+the sha256 of each of the six files before first use, and re-check the
+tool's hash before each use (the rule the inline script had). Guests that
+receive a tool (A1) receive these exact bytes, and the hash on arrival
+equals the recorded one. The tools are run with `python3 -I`; the layers
+tool loads the derive module from its own directory, so both are always
+copied together.
 
 ### 0.6 The agentd self-test (D8: wait for it)
 
@@ -600,8 +692,9 @@ The helper revisions used are the ones approved in the lane's review v4:
 `derive_image.py` `cf9a17d1584f28919aa41d646d59a931a92874c04aeccb40f6d07cb3a848ff7c`,
 `make_worker_layer.py` `f257da60ae29577ac2564c29d45ba0c00065cc1df5870d398c63bdd8b08814bd`,
 `test_derive_image.py` `34779abe7f408f91c23c8cb6331d5f9f9dd796a6cf5eefe0481b29789251307e`
-(review v4 ran five unit tests green). They are not in this repository; they
-remain in `<helper-dir>` (identical copies in its frozen `helper-v4/files/`)
+(review v4 ran five unit tests green). Rev. 2026-12-12: they are now in this
+repository as `tools/provisioning/worker_image_*.py` (0.5, "Implemented");
+the originals remain in `<helper-dir>` (identical copies in its frozen `helper-v4/files/`)
 and, for `derive_image.py`, on the K3s guest as `derive_image_v4.py`. An
 older `derive_image.py` revision also sits in the lane's archived host build
 directory; it is **not** the approved one and must not be used.
@@ -861,7 +954,7 @@ console-regression directory and the 2025 build tree were moved on
 | D8 (rev. 2026-12-11) | **Gate G5/G6 method and `<new-commit>`.** | **Decided by the orchestrator (2026-12-11): wait** for the agentd self-test (0.6). `<new-commit>` = the reviewed `main` commit that contains it; the Controller is redeployed from the same commit (section 3); the harness of 0.4 is only an optional cross-check. |
 | D9 (rev. 2026-12-11) | **Space** (section 2.1). | **Decided and executed 2026-12-11 (owner):** S1, `disk-4` and three scratch directories moved to the pool, verified, sources removed; about 29.2 GB free afterwards. Closed as far as space is concerned; the minimum checks stay. |
 | D10 (rev. 2026-12-11) | **Containerd unpack of the Git layer.** A2d/A2e are **mandatory** (0.4). Residual risk: A2d checks the unpack on the K3s server guest, not on a worker node. Both are privileged containers with `nesting=1` (so the overlay snapshotter uses `trusted.*` xattrs in both), and the template's `k3s` binary was byte-identical to the server's on 2026-12-07 (A4h now re-checks it); the worker additionally has the nested-AppArmor drop-in, which does not concern unpacking. The remaining difference is therefore the instance, not the code or the privileges. | Accept the residual; S9's first turn then also exercises the worker's unpack. |
-| D11 (rev. 2026-12-11) | **Helpers** (0.5): approve the v5 change for review; bring the helpers into the repository in a separate change. | Yes to both; review v5 before BL. |
+| D11 (rev. 2026-12-11) | **Helpers** (0.5): approve the v5 change for review; bring the helpers into the repository in a separate change. | Yes to both; review v5 before BL. **Approved by the owner 2026-12-12; implemented** in `tools/provisioning/worker_image_*.py` (0.5), review pending. |
 | D12 (rev. 2026-12-11) | **Mirror pin** (D1 again). Current `main` has 1,191 blobs (the pin 937); its checkout took 6.4-7.9 s with the harness and 3.8 s with the self-test (with the agentd change's faster attribute check), one CPU, new Git, so the 30 s limit is not the obstacle. | Keep `74ae5a3` in this rebuild: fewer changes at once, and B5 then shows only the `codex-agentd` difference. Advance both mirrors (image first, then the Controller guest's) in the next rebuild after S9 has passed. If space (D9) allows only one more template cycle, advancing now is technically possible but makes B5 a full review of the mirror difference. |
 | D13 (rev. 2026-12-11) | **Intake.** Pausing (A0) is required before A2a and stays on through A6 and after any rollback. While the current image is live, every new task fails in setup. Turning intake back on (redeploy plan S8 method) is **OWNER**. | Pause now (orchestrator, under the routine delegation; it is reversible and protects tasks), not only at A0; build steps B1-B8, BG0-BL, G, A1 and A1b may run with intake open or paused. |
 
@@ -873,8 +966,8 @@ volume, archive, image or configuration file. A step that would need to
 
 | Input | Where | Expected |
 | --- | --- | --- |
-| Approved helpers | `<helper-dir>` | the three sha256 values of 1.2 |
-| Base image archive | `<k3s-build-dir>/base-image.tar` | contains blob `d2c1eecd…` (checked by `derive_image.py` itself); archive sha256 as recorded in the private facts file |
+| Helpers (rev. 2026-12-12) | `<tools-export>` on `<build-guest>`, a clean export of `<new-commit>` (0.5) | each file's sha256 equals the value recorded at the export; `<new-commit>` passes `git verify-commit` and contains the v5 tools |
+| Base image archive | `<k3s-build-dir>/base-image.tar` | contains blob `d2c1eecd…` (checked by `worker_image_derive.py` itself); archive sha256 as recorded in the private facts file |
 | Old layer | `<helper-dir>/candidate-b5fe/worker-v4-layer.tar` (also in `<k3s-build-dir>`) | `13441976…`, 287,211,520 bytes (B6 control) |
 | 2026-12-07 worker layer (rev. 2026-12-11) | `<work-20261207>/worker-layer.tar` on the build guest (also in the 2026-12-07 `<pool-record-dir>`) | `d9f2b2ef…` (0.8), 287,293,440 bytes; the B5 reference |
 | Old worker binary | `<helper-dir>/candidate-b5fe/codex-agentd` | `47994928…` |
@@ -901,12 +994,19 @@ On `<build-guest>`, as the build user, in a new private work directory
   (`6815db4c…` for `0332343`; rev. 2026-12-11: the value recorded for the
   build of `<new-commit>`, the commit with the self-test, which the
   Controller also runs). A different value stops the procedure.
-- **B2 Helper tests.** Copy the three approved helpers into `<work>`, verify
-  their hashes, then
-  `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v test_derive_image`; expect
-  five tests, exit 0. Re-verify the three hashes afterwards. (Rev. 2026-12-11:
-  with the reviewed v5 helpers of 0.5, their recorded hashes and their full
-  test list instead.)
+- **B2 Helper tests.** (Rev. 2026-12-12.) In `<tools-export>`, after the
+  hash check of 0.5:
+  `cd <tools-export> && python3 -B -m unittest -v tests.provisioning.test_worker_image`;
+  expect the test count of `<new-commit>` (43 after the review fixes of
+  2026-12-12), no skip, exit 0. Re-verify the six hashes afterwards. The
+  tests build their gzip inputs with a header that no Python version
+  changes and pin only uncompressed digests (config, diff_id); the gzip
+  digests are checked against values computed in the same run, and compared
+  with the values recorded from the original v4 files only where the local
+  zlib gives the same deflate bytes, so B2 also passes on Python 3.11-3.13 and
+  another zlib. The `provisioning` contract suite of
+  `scripts/run-python-contracts.py` took 587 s on an idle development host
+  and 775 s on a loaded one (2026-12-12), close to the longest CI shard.
 - **B3 Mirror from the old layer.** The old layer already carries the
   `74ae5a3` mirror (the same pack as the Controller guest's mirror, 1.2), so
   the Controller guest is not read at all (rev. 2026-12-11: still valid with
@@ -922,7 +1022,7 @@ On `<build-guest>`, as the build user, in a new private work directory
 - **B4 Layer.**
 
   ```sh
-  python3 make_worker_layer.py --agentd out/codex-agentd \
+  python3 -I <tools>/worker_image_layers.py worker --agentd out/codex-agentd \
     --agentd-sha256 <new-agentd> --source "$M" \
     --source-commit 74ae5a361fa9deba905d61f94f9712a71fc01e82 \
     --output <work>/worker-layer.tar          # --goroot defaults to /usr/local/go
@@ -931,16 +1031,17 @@ On `<build-guest>`, as the build user, in a new private work directory
   It refuses an existing output, checks the pin and fsck, validates the
   result and writes `worker-layer.json`.
 - **BG, BL (rev. 2026-12-11).** Build Git twice and make the Git layer
-  twice as in 0.3, in `<work>` on the build guest's tmpfs; both tree
-  manifests and both layer hashes must be equal. Record `<git-layer>`.
+  twice as in 0.3 (the second time with `--output <work>/git-layer2.tar`),
+  in `<work>` on the build guest's tmpfs; both tree manifests and both layer
+  hashes must be equal. Record `<git-layer>`.
 - **B4/B5 (rev. 2026-12-11).** `<new-commit>` is the `main` commit with the
   self-test (D8), so `<new-agentd>` differs from `6815db4c…` and B4's layer
   is **not** byte-identical to the 2026-12-07 worker layer. B5 compares it
   with the 2026-12-07 worker layer (`d9f2b2ef…`, 0.8) instead of the b5fe
   layer: the only differing member must be `usr/local/bin/codex-agentd`
   (same pin, same Go toolchain).
-- **B5 Layer comparison.** `python3 -I check_image.py layers
-  <work-20261207>/worker-layer.tar <work>/worker-layer.tar` (script below;
+- **B5 Layer comparison.** `python3 -I <tools>/worker_image_check.py layers
+  <work-20261207>/worker-layer.tar <work>/worker-layer.tar` (tool below;
   rev. 2026-12-11: the reference is the worker layer of the **current live
   image**, sha256 `d9f2b2ef…` (0.8), re-hashed before use;
   `<work-20261207>` is the 2026-12-07 work directory on the build guest,
@@ -951,14 +1052,14 @@ On `<build-guest>`, as the build user, in a new private work directory
 
 Then on the K3s guest, as root, after `cd <k3s-record-dir>` (created in A1;
 B6 and B7 write relative output names there), with
-the new layer, the approved `derive_image.py` and `check_image.py`
-transferred in A1. On the K3s guest `k3s` is not on the `PATH` under
+the new layer, the Git layer, and `worker_image_derive.py` and
+`worker_image_check.py` from `<tools>` transferred in A1 (rev. 2026-12-12). On the K3s guest `k3s` is not on the `PATH` under
 `pct exec`; every command uses `/usr/local/bin/k3s`.
 
 - **B6 Determinism control.** Derive once more from the **old** layer:
 
   ```sh
-  python3 -I derive_image.py --base <k3s-build-dir>/base-image.tar \
+  python3 -I worker_image_derive.py --base <k3s-build-dir>/base-image.tar \
     --base-manifest sha256:d2c1eecde21b42348fad359e2de8995e2a6964a0cea989a6c6ceded4422e1818 \
     --layer <k3s-build-dir>/worker-v4-layer.tar --output control.tar \
     --reference localhost/codex-worker:control-b5fe \
@@ -971,20 +1072,32 @@ transferred in A1. On the K3s guest `k3s` is not on the `PATH` under
   produce the recorded image. **OPEN:** if they differ, the gzip bytes are the
   likely cause (a different zlib); record both and ask the owner before
   continuing (the derived image is then still valid but not comparable byte
-  for byte).
+  for byte). Rev. 2026-12-12: the derive step writes its gzip header itself
+  (`GzipFile`, no name, mtime 0), identical on every Python from 3.11, so
+  only the zlib build's deflate bytes can change the digests. Both guests
+  run Python 3.14.4 with zlib 1.3.1 (read 2026-12-12), the versions with which
+  the in-repo derive step, without the Git options, reproduced the live image
+  `18827c86…` from the base archive and the 2026-12-07 worker layer; B6 is
+  therefore expected to hold on the K3s guest. A guest with another zlib
+  would not reproduce it; that changes no gate (every digest is computed
+  where it is used), and B8 then takes `''` as its fifth argument.
 - **B7 Derive.** The same command with `--layer worker-layer.tar`,
   `--agentd-sha256 <new-agentd>`, `--output worker-image.tar` and
   `--reference localhost/codex-worker:<tag>` (`<tag>` =
   `main-<short-commit>-<short-agentd>`; rev. 2026-12-11: with the v5 helper
-  also `--git-layer git-layer.tar --git-layer-sha256 <git-layer>`, and
+  also `--git-layer git-layer.tar --git-layer-sha256 <git-layer>
+  --git-version <git-version>` (rev. 2026-12-12: all three or none), and
   `<tag>` = `main-<short-commit>-<short-agentd>-git<git-version without dots>`). Record the printed JSON:
-  `<new-manifest>`, config, layer digest, diff_id.
-- **B8 Offline verification.** `python3 -I check_image.py image control.tar
-  worker-image.tar worker-layer.tar <new-agentd>` exits 0 (script below);
+  `<new-manifest>`, config, layer digest, diff_id (rev. 2026-12-12: and
+  `git_layer`, `git_diff_id`; `git_diff_id` must be `sha256:<git-layer>`).
+- **B8 Offline verification.** `python3 -I worker_image_check.py image control.tar
+  worker-image.tar worker-layer.tar <new-agentd>` exits 0 (tool below);
   when B6 reproduced the recorded image, add the fifth argument
   `sha256:ac71b2fc3645f962141ba588fdd06301e08b02b072eaebb65c6076b7197a9bbc`
   so the control manifest is checked too. (rev. 2026-12-11: add the raw
-  Git layer as the sixth argument; the v5 check expects 14 layers.)
+  Git layer as the sixth argument; the v5 check expects 14 layers. Rev.
+  2026-12-12: if B6 did not reproduce the recorded image, pass `''` as the
+  fifth argument; the output line ends with `layers 14`.)
 - **G (rev. 2026-12-11).** Gate G of section 0.4 on the derived archive,
   on the build guest (the derived archive is pulled back from the K3s guest
   through the pool directory, sha256 equal on arrival). Every G step must
@@ -996,133 +1109,25 @@ archives streamed read-only to the author's machine (not on a guest); all
 seven cases gave the expected result. Before that, the script was run
 against synthetic archives for each pass and fail case it claims to detect.
 
-`check_image.py` (standard library only, read-only; its sha256 is recorded
-before the first use and re-checked before each use):
-
-```python
-#!/usr/bin/env python3
-"""Read-only checks for the worker image procedure (B5, B8, A1b, A2c).
-
-Every check fails closed: a missing member, an unreadable file or any
-exception ends the program with a non-zero exit status.
-"""
-import gzip, hashlib, io, json, sys, tarfile
-
-def sha_stream(f):
-    h = hashlib.sha256()
-    for block in iter(lambda: f.read(1 << 20), b""):
-        h.update(block)
-    return h.hexdigest()
-
-def members(path):
-    """name -> (type, mode, uid, gid, size, sha256 of content or '')."""
-    out = {}
-    with tarfile.open(path, "r:") as t:
-        for m in t:
-            h = sha_stream(t.extractfile(m)) if m.isfile() else ""
-            out[m.name] = (m.type, m.mode, m.uid, m.gid, m.size, h)
-    return out
-
-def layers(old, new):
-    a, b = members(old), members(new)
-    diff = sorted(n for n in set(a) | set(b) if a.get(n) != b.get(n))
-    print("differing members:", diff)
-    if diff != ["usr/local/bin/codex-agentd"]:
-        sys.exit("layer differs beyond codex-agentd")
-    if a[diff[0]][:4] != b[diff[0]][:4]:
-        sys.exit("codex-agentd type, mode or owner differs")
-
-class Archive:
-    """An OCI layout archive whose blobs are all verified against their names."""
-    def __init__(self, path):
-        self.path = path
-        self.blobs = {}          # hex digest -> size
-        self.small = {}          # hex digest -> bytes, for blobs under 1 MiB
-        with tarfile.open(path, "r:") as t:
-            self.index = json.loads(t.extractfile("index.json").read())
-            for m in t:
-                if not (m.name.startswith("blobs/sha256/") and m.isfile()):
-                    continue
-                name = m.name.rsplit("/", 1)[1]
-                if m.size < (1 << 20):
-                    data = t.extractfile(m).read()
-                    digest = hashlib.sha256(data).hexdigest()
-                    self.small[name] = data
-                else:
-                    digest = sha_stream(t.extractfile(m))
-                if digest != name:
-                    sys.exit("blob digest mismatch: " + m.name)
-                self.blobs[name] = m.size
-
-    def need(self, descriptor):
-        """The descriptor's blob exists with the descriptor's size."""
-        name = descriptor["digest"].removeprefix("sha256:")
-        if self.blobs.get(name) != descriptor["size"]:
-            sys.exit("blob missing or size differs: " + descriptor["digest"])
-        return name
-
-    def manifest(self, descriptor):
-        m = json.loads(self.small[self.need(descriptor)])
-        c = json.loads(self.small[self.need(m["config"])])
-        for layer in m["layers"]:
-            self.need(layer)
-        if len(c["rootfs"]["diff_ids"]) != len(m["layers"]):
-            sys.exit("diff_ids and layers differ in number")
-        return m, c
-
-def check_image(control, new, raw_layer, agentd, control_manifest=None):
-    ca, na = Archive(control), Archive(new)
-    if len(ca.index["manifests"]) != 1 or len(na.index["manifests"]) != 1:
-        sys.exit("derived archive must have one manifest")
-    if control_manifest and ca.index["manifests"][0]["digest"] != control_manifest:
-        sys.exit("control manifest is not " + control_manifest)
-    if na.index["manifests"][0].get("platform") != {"os": "linux", "architecture": "amd64"}:
-        sys.exit("platform")
-    cm, cc = ca.manifest(ca.index["manifests"][0])
-    nm, nc = na.manifest(na.index["manifests"][0])
-    if len(nm["layers"]) != 13 or nm["layers"][:12] != cm["layers"][:12]:
-        sys.exit("base layers differ")
-    with open(raw_layer, "rb") as f:
-        raw = f.read()
-    if nc["rootfs"]["diff_ids"][-1] != "sha256:" + hashlib.sha256(raw).hexdigest():
-        sys.exit("diff_id is not the raw layer")
-    cc["rootfs"]["diff_ids"][-1] = nc["rootfs"]["diff_ids"][-1]
-    if cc != nc:
-        sys.exit("config differs beyond the last diff_id")
-    with tarfile.open(new, "r:") as t:
-        gz = t.extractfile("blobs/sha256/" + nm["layers"][-1]["digest"][7:]).read()
-    if gzip.decompress(gz) != raw:
-        sys.exit("layer blob does not gunzip to the raw layer")
-    with tarfile.open(fileobj=io.BytesIO(raw)) as t:
-        if sha_stream(t.extractfile("usr/local/bin/codex-agentd")) != agentd:
-            sys.exit("codex-agentd hash")
-    print("image ok manifest", na.index["manifests"][0]["digest"], "config", nm["config"]["digest"])
-
-def pinned(path, manifest, tag_ref, derived=None):
-    a = Archive(path)
-    entries = a.index["manifests"]
-    names = sorted(e["annotations"]["io.containerd.image.name"] for e in entries)
-    want = sorted([tag_ref, "localhost/codex-worker@" + manifest])
-    if names != want or {e["digest"] for e in entries} != {manifest}:
-        sys.exit("pinned index: %r" % names)
-    m, _ = a.manifest(entries[0])           # manifest, config and every layer present
-    if derived:                             # same layer set as the derived archive
-        d = Archive(derived)
-        dm, _ = d.manifest(d.index["manifests"][0])
-        if [l["digest"] for l in m["layers"]] != [l["digest"] for l in dm["layers"]] \
-                or m["config"]["digest"] != dm["config"]["digest"]:
-            sys.exit("pinned layers or config differ from the derived archive")
-    print("pinned ok", names)
-
-if __name__ == "__main__":
-    cmd, args = sys.argv[1], sys.argv[2:]
-    {"layers": layers, "image": check_image, "pinned": pinned}[cmd](*args)
-```
+`tools/provisioning/worker_image_check.py` (rev. 2026-12-12; standard
+library only, read-only) replaces the script that was listed here. Its
+sha256 is recorded from the clean export of `<new-commit>` before the first
+use and re-checked before each use (0.5); the A1 copies on the K3s guest
+must have the same sha256. Modes: `layers <old> <new>` (B5),
+`image <control> <new> <raw-layer> <agentd> [<control-manifest>|'' [<raw-git-layer>]]`
+(B8, A1b) and `pinned <archive> <manifest> <tag-ref> [<derived>]` (A1b,
+A2c). Without the sixth argument it behaves exactly as the reviewed inline
+revision 3 (sha256 `c68f27340c6c7566171c8ed21ab5f03bb5791ec8199313507aecb03994285dcd`),
+which the repository keeps byte for byte as
+`tests/provisioning/fixtures/worker_image_check_reference.py` and runs
+beside the tool in its tests. Every check fails closed: a missing member,
+an unreadable file or any exception ends it with a non-zero exit status.
 
 Every blob is hashed against its name; `pinned` and `image` also require
 the manifest blob, the config blob and every layer blob to exist with the
-descriptor's size, so a missing or truncated blob fails. `check_image` holds
-the raw layer (about 0.3 GB) and the new layer blob in memory.
+descriptor's size, so a missing or truncated blob fails. `image` holds
+the raw layer (about 0.3 GB) and the new layer blob in memory (with the
+sixth argument also the Git layer, about 40 MB, and its blob).
 
 ## 6. Activation (live steps; each one owner-confirmed)
 
@@ -1158,11 +1163,11 @@ storage's image directory; `<mnt>` is a new empty directory under
 | Step | What (one submission) | Read-back | Interrupted or UNKNOWN | Rollback |
 | --- | --- | --- | --- | --- |
 | A0 (rev. 2026-12-11) | **Pause intake** (D13; skip only if a read-back shows it is already paused). Read `<current-digest>` again (section 4 method) and plan P7 once (record the work in flight). `install -d -m 0700 <controller-record-dir>/before`; save the Controller's drop-in **outside its drop-in directory**: `cp -p <drop-in-dir>/zz-controller-revival.conf <controller-record-dir>/before/zz-controller-revival.conf` (a copy inside the drop-in directory would be loaded by systemd as a second drop-in if it ends in `.conf`, and is poor practice under any name); `cmp` exit 0. Add the redeploy plan's `PAUSE` line `Environment=CODEX_CONTROLLER_INTAKE_PAUSED=1` to the drop-in, `systemctl daemon-reload`, one `systemctl restart codex-controller-v3` (the inverse of the redeploy plan's S8) | `systemctl show -p Environment` contains `CODEX_CONTROLLER_INTAKE_PAUSED=1`; `ls <drop-in-dir>` lists the same file names as before; new `MainPID`, active, `NRestarts` 0; exactly one `controller intake PAUSED` journal line for this start; `GET /v1/health` `"intake":"paused"`; `GET /v1/status` `"intake_paused":true`; plan L12-style snapshot shows no row change; then plan P7 returns `0`, `0`, `0` (work already in flight is allowed to finish, never cancelled for this step) before A2a | read `systemctl show` and the journal; never restart again without that read-back | restoring the saved drop-in turns intake on: that is **OWNER** (D13), not part of any rollback |
-| A1 | Stage: `install -d -m 0700 <pool-record-dir>`; `pct pull <build-guest-ctid> <work>/<file> <pool-record-dir>/<file>` for `worker-layer.tar`, `git-layer.tar` (rev. 2026-12-11), `derive_image.py` and `check_image.py` (one per file; sha256 on arrival equals the build guest's); then `pct exec <k3s-ctid> -- install -d -m 0700 <k3s-record-dir>` and `pct push <k3s-ctid> <pool-record-dir>/<file> <k3s-record-dir>/<file>` for each | sha256 of each file on arrival (pool and K3s guest) equals the source; guest and host free space | re-hash what arrived; pull or push only a missing or differing file, to a new name | none needed; files stay as evidence |
-| A1b | Dry run of the checks on the **existing** lane archives (read-only, K3s guest, `cd <k3s-build-dir>`, `C=<k3s-record-dir>/check_image.py`): (1) `python3 -I $C layers worker-v4-layer.tar worker-v4-layer.tar` must **fail** (no `codex-agentd` difference; B5 requires exactly one); (2) `python3 -I $C layers worker-v4-layer.tar r4-worker-layer.tar` must fail (mirror and other members differ); (3) `python3 -I $C image worker-v4-image.tar worker-v4-image.tar worker-v4-layer.tar 479949288259ce5deb3804976b821373e90b17f88a8f80be7f20087bc1dd17ac sha256:ac71b2fc3645f962141ba588fdd06301e08b02b072eaebb65c6076b7197a9bbc` must **pass**; (4) the same with `<new-agentd>` in place of the old agentd hash must fail; (5) `python3 -I $C pinned worker-v4-image-pinned.tar sha256:ac71b2fc… localhost/codex-worker:controller-revival-packbound-v4 worker-v4-image.tar` must **pass**; (6) `python3 -I $C pinned e125-worker-image.tar sha256:d3a659c38102e3c913283a0cf7b91cc5ba1d8f8d4ade35aaac9f05fb764dc618 localhost/codex-worker:controller-revival-e125-57fc57bf` must fail (tag-only); (7) case 5 with `e125-worker-image.tar` as the derived archive must fail (different layers) | exit status of each case as stated (0 for pass, non-zero for fail, with the script's own message) | repeat (read-only) | — |
+| A1 | Stage: `install -d -m 0700 <pool-record-dir>`; `pct pull <build-guest-ctid> <work>/<file> <pool-record-dir>/<file>` for `worker-layer.tar`, `git-layer.tar` (rev. 2026-12-11), `worker_image_derive.py` and `worker_image_check.py` from `<tools>` (rev. 2026-12-12; one per file; sha256 on arrival equals the build guest's and, for the two tools, the value recorded at the export); then `pct exec <k3s-ctid> -- install -d -m 0700 <k3s-record-dir>` and `pct push <k3s-ctid> <pool-record-dir>/<file> <k3s-record-dir>/<file>` for each | sha256 of each file on arrival (pool and K3s guest) equals the source; guest and host free space | re-hash what arrived; pull or push only a missing or differing file, to a new name | none needed; files stay as evidence |
+| A1b | Dry run of the checks on the **existing** lane archives (read-only, K3s guest, `cd <k3s-build-dir>`, `C=<k3s-record-dir>/worker_image_check.py`): (1) `python3 -I $C layers worker-v4-layer.tar worker-v4-layer.tar` must **fail** (no `codex-agentd` difference; B5 requires exactly one); (2) `python3 -I $C layers worker-v4-layer.tar r4-worker-layer.tar` must fail (mirror and other members differ); (3) `python3 -I $C image worker-v4-image.tar worker-v4-image.tar worker-v4-layer.tar 479949288259ce5deb3804976b821373e90b17f88a8f80be7f20087bc1dd17ac sha256:ac71b2fc3645f962141ba588fdd06301e08b02b072eaebb65c6076b7197a9bbc` must **pass**; (4) the same with `<new-agentd>` in place of the old agentd hash must fail; (5) `python3 -I $C pinned worker-v4-image-pinned.tar sha256:ac71b2fc… localhost/codex-worker:controller-revival-packbound-v4 worker-v4-image.tar` must **pass**; (6) `python3 -I $C pinned e125-worker-image.tar sha256:d3a659c38102e3c913283a0cf7b91cc5ba1d8f8d4ade35aaac9f05fb764dc618 localhost/codex-worker:controller-revival-e125-57fc57bf` must fail (tag-only); (7) case 5 with `e125-worker-image.tar` as the derived archive must fail (different layers) | exit status of each case as stated (0 for pass, non-zero for fail, with the script's own message) | repeat (read-only) | — |
 | A2a | Import: `pct exec <k3s-ctid> -- /usr/local/bin/k3s ctr -n k8s.io images import <k3s-record-dir>/worker-image.tar` | `/usr/local/bin/k3s ctr -n k8s.io images ls name==localhost/codex-worker:<tag>` lists exactly `<new-manifest>` (byte-equal to B7's printed value); `du -sh` of the guest's containerd directory before and after | read back by that listing; an import that is present is complete (its digest is content-addressed); if absent, record and ask before a second import | none needed (names added, nothing removed) |
 | A2b | Digest name: `pct exec <k3s-ctid> -- /usr/local/bin/k3s ctr -n k8s.io images tag localhost/codex-worker:<tag> localhost/codex-worker@<new-manifest>` | `images ls name==localhost/codex-worker@<new-manifest>` lists `<new-manifest>` | read back by that listing | none needed |
-| A2c | Export both names: `pct exec <k3s-ctid> -- /usr/local/bin/k3s ctr -n k8s.io images export <k3s-record-dir>/worker-image-pinned.tar localhost/codex-worker:<tag> localhost/codex-worker@<new-manifest>` | `python3 -I check_image.py pinned <k3s-record-dir>/worker-image-pinned.tar <new-manifest> localhost/codex-worker:<tag>` exits 0 (two entries, one per name, both `<new-manifest>`, every blob verified); record sha256 `<pinned>` and size | if the file exists, check it; if the check fails, export to a new file name, never over the old one | none needed |
+| A2c | Export both names: `pct exec <k3s-ctid> -- /usr/local/bin/k3s ctr -n k8s.io images export <k3s-record-dir>/worker-image-pinned.tar localhost/codex-worker:<tag> localhost/codex-worker@<new-manifest>` | `python3 -I <k3s-record-dir>/worker_image_check.py pinned <k3s-record-dir>/worker-image-pinned.tar <new-manifest> localhost/codex-worker:<tag>` exits 0 (two entries, one per name, both `<new-manifest>`, every blob verified); record sha256 `<pinned>` and size | if the file exists, check it; if the check fails, export to a new file name, never over the old one | none needed |
 | A2d (rev. 2026-12-11, mandatory) | **Mount the new image read-only for inspection.** Preflight (read-only, recorded): `pct exec <k3s-ctid> -- /usr/local/bin/k3s ctr -n k8s.io snapshots ls \| awk -v k=<k3s-record-dir>/mnt '$1==k' \| wc -l` prints `0` (no snapshot keyed by the target), `pct exec <k3s-ctid> -- /usr/local/bin/k3s ctr -n k8s.io leases ls \| awk -v k=<k3s-record-dir>/mnt '$1==k' \| wc -l` prints `0` (no lease with that ID), and, as a secondary record only, `pct exec <k3s-ctid> -- /usr/local/bin/k3s ctr -n k8s.io snapshots ls \| wc -l` (`<snap-count>`); `pct exec <k3s-ctid> -- findmnt <k3s-record-dir>/mnt` exit 1; `pct exec <k3s-ctid> -- install -d -m 0700 <k3s-record-dir>/mnt` (part of the preparation, not the submission). Submission: `pct exec <k3s-ctid> -- /usr/local/bin/k3s ctr -n k8s.io images mount localhost/codex-worker@<new-digest> <k3s-record-dir>/mnt` (without `--rw`: it creates a lease and a read-only view snapshot, both with the target path as ID, and an overlay mount; it changes no image, name or blob) | `pct exec <k3s-ctid> -- findmnt -n -o FSTYPE,OPTIONS <k3s-record-dir>/mnt` shows `overlay` with `ro`; `pct exec <k3s-ctid> -- /usr/local/bin/k3s ctr -n k8s.io leases ls \| awk -v k=<k3s-record-dir>/mnt '$1==k' \| wc -l` prints `1`; `pct exec <k3s-ctid> -- /usr/local/bin/k3s ctr -n k8s.io snapshots ls \| awk -v k=<k3s-record-dir>/mnt '$1==k' \| wc -l` prints `1` (the view keyed by the target path); the total count is recorded only (unrelated containerd activity, for example a kubelet pull or garbage collection, may change it) | read `findmnt`, `leases ls` and `snapshots ls`; if a mount exists, continue with A2e-inspect; if only a lease or view exists, go to A2e-unmount; never mount a second time | A2e-unmount |
 | A2e-inspect (rev. 2026-12-11, read-only) | **Inspect the mounted tree** (nothing is executed from it): `pct exec <k3s-ctid> -- sha256sum <k3s-record-dir>/mnt/usr/bin/git <k3s-record-dir>/mnt/usr/bin/git-upload-pack <k3s-record-dir>/mnt/usr/local/bin/codex-agentd`; `pct exec <k3s-ctid> -- ls -A <k3s-record-dir>/mnt/usr/lib/git-core`; `pct exec <k3s-ctid> -- find <k3s-record-dir>/mnt/usr/bin <k3s-record-dir>/mnt/usr/lib/git-core -xdev -type f -perm -0100 \( -name 'git*' -o -name scalar \) -exec sha256sum {} +` | `usr/bin/git` and `usr/bin/git-upload-pack` hash = the Git layer's `usr/bin/git` (the `<git-version>` binary, identified by hash); `usr/lib/git-core` lists exactly the Git layer's entries (in particular no `git-remote-http`, and not the base's 169 entries); every hash from the `find` is a Git-layer hash (G4 method); `codex-agentd` = `<new-agentd>` | repeat (read-only) | — |
 | A2e-unmount (rev. 2026-12-11) | **Unmount and remove the view**, also after a failed inspection: `pct exec <k3s-ctid> -- /usr/local/bin/k3s ctr -n k8s.io images unmount --rm <k3s-record-dir>/mnt` | `pct exec <k3s-ctid> -- findmnt <k3s-record-dir>/mnt` exits 1; `pct exec <k3s-ctid> -- /usr/local/bin/k3s ctr -n k8s.io leases ls \| awk -v k=<k3s-record-dir>/mnt '$1==k' \| wc -l` prints `0`; `pct exec <k3s-ctid> -- /usr/local/bin/k3s ctr -n k8s.io snapshots ls \| awk -v k=<k3s-record-dir>/mnt '$1==k' \| wc -l` prints `0`; the total snapshot count is recorded and compared with `<snap-count>` for information only; the image names of A2a/A2b still listed | read the three; if anything is left, run `images unmount --rm <k3s-record-dir>/mnt` once more (it removes the mount, the lease and the view together) before any manual removal, which needs its own intent | — |
@@ -1235,7 +1240,10 @@ receipt not to be `setup_failed`; gate G makes that the expected outcome.
 
 Rev. 2026-12-11: D7 and D9-D13 (section 3) are open (D8 decided); the
 helper v5 change (0.5) needs implementation and review; the agentd self-test
-(0.6) is under review and not yet in `main`. Not yet tested: bwrap on the
+(0.6) is under review and not yet in `main`. Rev. 2026-12-12: the owner
+approved D7 and D9-D13 as recommended; the v5 helpers are implemented in
+this repository (0.5) and need their review and merge before BL; the
+self-test is in `main` (`13245e8` builds agentd `dbc52e58…`). Not yet tested: bwrap on the
 build guest itself (BG-1 is the first step and stops on failure) and gate G
 on a real derived archive made by the v5 helpers (G's first run is part of
 the procedure; a difference from the prototype results stops). Containerd's
@@ -1255,6 +1263,7 @@ approximates but is not the Pod's CPU quota. The earlier items follow.
   2026-11-11 and 2026-11-30 is not recorded.
 - `pct rescan` and template destroy must not run while unreferenced
   template volumes exist (section 6, caution).
-- The image helpers are not in this repository and were reviewed only inside
-  the revival lane (four reviews, the last an APPROVE of the exact hashes in
-  1.2). Bringing them into the repository with tests is a separate change.
+- The image helpers were reviewed only inside the revival lane (four
+  reviews, the last an APPROVE of the exact hashes in 1.2). Rev.
+  2026-12-12: they are in this repository with tests (0.5); the v5 change
+  awaits its review.
