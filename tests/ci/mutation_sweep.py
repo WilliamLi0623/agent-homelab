@@ -294,6 +294,63 @@ def history_script_mutations(script):
         yield name, script.replace(before, after, 1)
 
 
+def condition_variants(text):
+    """YAML spellings of each `if:` that GitHub evaluates as always true, or
+    that the strict reader must refuse. Applied to the raw workflow text."""
+    import re
+    lines = text.split('\n')
+    job = None
+    for index, line in enumerate(lines):
+        match = re.match(r'^  ([A-Za-z0-9_-]+):$', line)
+        if match:
+            job = match[1]
+        match = re.match(r'^( *)(- )?if: (.*)$', line)
+        if not match:
+            continue
+        indent = len(match[1]) + len(match[2] or '')
+        value = match[3]
+        label = '{}/'.format(job)
+        def swap(new_lines, end=index + 1):
+            return '\n'.join(lines[:index] + new_lines + lines[end:])
+        if value in ('>-', '|-'):
+            for chomp in ('|', '>', '|+', '>+'):
+                yield label + 'block-clip-' + chomp if '+' not in chomp else label + 'block-keep-' + chomp, \
+                    swap([line[:len(line) - len(value)] + chomp])
+            # Trailing text after the closing braces of a block condition.
+            end = index + 1
+            while end < len(lines) and (not lines[end].strip() or
+                                        len(lines[end]) - len(lines[end].lstrip()) > indent):
+                end += 1
+            last = end - 1
+            yield label + 'block-text-after', '\n'.join(lines[:last] + [lines[last] + ' x'] + lines[last + 1:])
+            yield label + 'block-text-before', '\n'.join(
+                lines[:index + 1] + [lines[index + 1].replace('${{', 'x ${{', 1)] + lines[index + 2:])
+        elif value.startswith("'") and value.endswith("'"):
+            inner = value[1:-1]
+            body = inner[3:-2].strip() if inner.startswith('${{') and inner.endswith('}}') else inner
+            prefix = line[:len(line) - len(value)]
+            for name, new in (('quoted-trailing-space', "'${{ " + body + " }} '"),
+                              ('quoted-text-before', "'x ${{ " + body + " }}'"),
+                              ('quoted-text-after', "'${{ " + body + " }}x'"),
+                              ('quoted-two-expressions', "'${{ " + body + " }} && ${{ true }}'")):
+                yield label + name + '/' + str(index), swap([prefix + new])
+            pad = ' ' * (indent + 2)
+            for chomp in ('|', '>'):
+                yield (label + 'block-from-quoted-' + chomp + '/' + str(index),
+                       swap([prefix + chomp, pad + '${{ ' + body.replace("''", "'") + ' }}']))
+
+
+def text_variants(text):
+    """Whole-file syntax the strict reader must refuse."""
+    yield 'syntax/bom', '\ufeff' + text
+    yield 'syntax/tab-indent', text.replace('\n  ', '\n\t', 1)
+    yield 'syntax/second-document', text + '---\nname: other\n'
+    yield 'syntax/document-end', text + '...\n'
+    import re
+    # YAML needs a space before a comment; GitHub refuses the file otherwise.
+    yield 'syntax/comment-without-space', re.sub(r"(: '[^'\n]*')$", r"\1#c", text, count=1, flags=re.M)
+
+
 def cases(base):
     """Change every field/step, plus semantic security and script counterexamples."""
     def changed(path, value=None, remove=False):
@@ -646,6 +703,23 @@ def run():
     results = (python_contract_results() + python_contract_behavior_results()
                + backup_reaper_behavior_results())
     with tempfile.TemporaryDirectory() as tmp:
+        sources = (('hosted', ROOT / '.github/workflows/ci.yml', False),
+                   ('preserved', ROOT / 'deploy/runner/workflows/ci.yml', True),
+                   ('manual', ROOT / 'deploy/runner/workflows/runner-reset-acceptance.yml', True))
+        for prefix, source, self_hosted in sources:
+            text = source.read_text()
+            path = Path(tmp) / source.name
+            for name, mutant in list(condition_variants(text)) + list(text_variants(text)):
+                if mutant == text:
+                    raise AssertionError('ineffective text mutation: ' + name)
+                path.write_text(mutant)
+                try:
+                    POLICY.check_path(path, self_hosted=self_hosted)
+                except (POLICY.PolicyError, UnicodeError):
+                    rejected = True
+                else:
+                    rejected = False
+                results.append({'case': prefix + '/text/' + name, 'rejected': rejected})
         path = Path(tmp) / 'workflow.yml'
         for prefix, base, self_hosted in (('hosted', hosted, False), ('preserved', preserved, True)):
             for name, text in cases(base):

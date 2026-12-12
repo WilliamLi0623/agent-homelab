@@ -74,13 +74,13 @@ class BlockYAML:
         if text[0] in "\"'":
             # Deliberately no double-quoted escapes (including Unicode escapes).
             pattern = r'"([^"\\]*)"' if text[0] == '"' else r"'((?:[^']|'')*)'"
-            match = re.fullmatch(pattern + r" *(?:#.*)?", text)
+            match = re.fullmatch(pattern + r"(?: +#.*| *)", text)
             if not match:
                 self.fail("quoted scalars must be single-line without escapes")
             return Scalar(match[1].replace("''", "'") if text[0] == "'" else match[1])
         if text.startswith("["):
             # Only flat lists of single-line scalars; reject nested flow syntax.
-            match = re.fullmatch(r"\[(.*)\] *(?:#.*)?", text)
+            match = re.fullmatch(r"\[(.*)\](?: +#.*| *)", text)
             if not match:
                 self.fail("flow list must fit on one line")
             body = match[1]
@@ -111,7 +111,7 @@ class BlockYAML:
             if following and following[0] > indent:
                 return self.block(indent + 2)
             return None
-        block = re.fullmatch(r"([>|])([+-]?) *(?:#.*)?", text)
+        block = re.fullmatch(r"([>|])([+-]?)(?: +#.*| *)", text)
         if block:
             # Preserve block contents as text; the guard matcher permits only
             # whitespace between expression tokens, for both | and > styles.
@@ -256,14 +256,35 @@ WHO_CONDITION = re.compile(r"\b(?:github\s*\.\s*(?:actor|triggering_actor|event\
                            r"|author_association|head\s*\.\s*repo|CI_TRUSTED_ACTORS)\b")
 
 
+def check_condition_template(job, value):
+    """Refuse conditions that GitHub turns into an always-true string.
+
+    Applied to the raw scalar of every job and step `if` in both modes. Text
+    outside a single ${{ }} (a final line break from a | or > block, a space,
+    a second expression) makes the condition a string template; its result is
+    a non-empty string, which GitHub evaluates as true (actionlint if-cond).
+    """
+    if isinstance(value, str) and "${{" in value:
+        inner = value[3:-2]
+        require(value.startswith("${{") and value.endswith("}}")
+                and "${{" not in inner and "}}" not in inner,
+                "job {}: a condition with ${{{{ }}}} must have no text around it".format(job))
+
+
+def check_conditions(workflow):
+    jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
+    for name, job in (jobs.items() if isinstance(jobs, dict) else ()):
+        if isinstance(job, dict):
+            check_condition_template(name, job.get("if"))
+            for step in job.get("steps") or ():
+                if isinstance(step, dict):
+                    check_condition_template(name, step.get("if"))
+
+
 def check_condition(job, value):
     require(not (isinstance(value, str) and WHO_CONDITION.search(value)),
             "job {}: conditions must not depend on who opened or triggered the run".format(job))
-    # Text outside ${{ }} (even a final line break from a | block) turns the
-    # condition into a non-empty string, which GitHub evaluates as true.
-    if isinstance(value, str) and "${{" in value:
-        require(re.fullmatch(r"\$\{\{.*\}\}", value, re.S) is not None,
-                "job {}: a condition with ${{{{ }}}} must have no text around it".format(job))
+    check_condition_template(job, value)
 
 
 def check_step(job, step):
@@ -288,6 +309,11 @@ def check_step(job, step):
         require(isinstance(script, str) and "${{" not in script,
                 "job {}: run scripts must read expression values from env, never interpolate them".format(job))
         joined = re.sub(r"\\\r?\n", "", script)
+        # Go's default 10-minute test timeout is too short on small runners.
+        for line in joined.splitlines():
+            if re.search(r"\bgo\s+test\b", line):
+                require(re.search(r"\s-timeout[= ]\S", line) is not None,
+                        "job {}: every go test command needs an explicit -timeout".format(job))
         for text in (joined, joined.translate(str.maketrans("", "", "'\"\\"))):
             require(not PIPE_TO_SHELL.search(text),
                     "job {}: run scripts must not pipe downloaded content into a shell".format(job))
@@ -606,7 +632,7 @@ else
   done
 fi
 [ "${#selected[@]}" -gt 0 ] || exit 1
-go test -p 4 -count=1 "${selected[@]}"'''
+go test -p 4 -count=1 -timeout=25m "${selected[@]}"'''
 
 UMASK_PACKAGES = ('./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge '
                   './cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score')
@@ -755,9 +781,9 @@ CI_WORKFLOW = {
             {"name": "Run bounded ops, bridge and scorer race suite", "id": "race", "timeout-minutes": "35",
              "if": after("openssh"), "shell": SHELL,
              "run": "go test -race " + UMASK_PACKAGES + " -count=1 -timeout=30m"}]),
-        "python": heavy("Python and offline contracts (group ${{ matrix.group }})", "45", [
+        "python": heavy("Python and offline contracts (group ${{ matrix.group }})", "55", [
             checkout(), policy(), parser(),
-            {"name": "Test contract group", "id": "python_contracts", "timeout-minutes": "30",
+            {"name": "Test contract group", "id": "python_contracts", "timeout-minutes": "40",
              "if": after("parser"), "env": {"GROUP": "${{ matrix.group }}"}, "shell": SHELL,
              "run": '"$RUNNER_TEMP/wp9-python/bin/python" scripts/run-python-contracts.py --group "$GROUP"'}],
             strategy={"fail-fast": "false", "matrix": {"group": PYTHON_GROUPS}}),
@@ -866,7 +892,7 @@ def check_file(path):
 
 # Hash pins the complete launcher: selection, grouping, concurrency,
 # environment, waiting and failure propagation need the same review as ci.yml.
-PYTHON_CONTRACTS_SHA256 = 'a7d26b8e9e9626cfaf02b56ed3d4d9bac42e777ca29cb68afc9c747c8977f8cd'
+PYTHON_CONTRACTS_SHA256 = '7131436f389158473a46ca74c6487c9a9421396f60278844dac29433aa49105a'
 
 
 def check_python_contracts(root):
@@ -930,6 +956,9 @@ def check_self_hosted(workflow, name="ci.yml"):
     """Check one parsed preserved workflow; its filename selects the contract."""
     require(isinstance(workflow, dict) and workflow.get("name") == SELF_HOSTED_FILES.get(name, "CI"),
             "workflow filename must select its own reviewed contract")
+    # The preserved contracts compare conditions as tokens, which ignores a
+    # final line break; check the raw scalars first.
+    check_conditions(workflow)
     self_hosted_contracts().check(workflow)
 
 

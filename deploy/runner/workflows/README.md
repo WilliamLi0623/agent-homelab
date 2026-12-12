@@ -16,10 +16,13 @@ private mirror) that only its owner can push to and that runs the runner from
 header, each file is kept as it last ran on the self-hosted runner
 (2026-12-12), with one fix in `ci.yml`: the trusted-actor condition of its first
 checkout was written as a `|` block. YAML keeps that block's final line break,
-and by GitHub's documented rules a condition with any text around `${{ }}` is
-a non-empty string, that is, always true (actionlint 1.7.12 reports it), so
-that actor gate did not take effect. It is now a `>-` block, and the checker's
-YAML reader now keeps the line break, so the old form is refused.
+and by GitHub's expression evaluation a condition with any text around
+`${{ }}` is a string template whose non-empty result is true (actionlint
+1.7.12 reports it as `if-cond ... always evaluated to true`), so that actor
+gate did not take effect. It is now a `>-` block. The checker's YAML reader
+now keeps the line break, and for both preserved files (and every workflow in
+`.github/workflows/`) it refuses any job or step condition with text around
+its `${{ }}`, so the old form, a `>` block or a trailing space is refused.
 
 | File | What it is |
 | --- | --- |

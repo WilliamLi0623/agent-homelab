@@ -105,8 +105,9 @@ bash scripts/test-check-scripts.sh
 
 ## CI source contracts
 
-The [CI guide](../ci-runner-hardening.md) describes trusted-actor admission,
-all five CI workers and the status-only self-hosted **CI required result**.
+The [CI guide](../ci.md) describes the GitHub-hosted jobs and the aggregate
+**CI required result** check (the self-hosted setup is preserved in
+[the runner hardening history](../ci-runner-hardening.md)).
 Its race/umask scope is six ops, bridge and scorer packages; Store/Session race
 coverage remains deferred. Python jobs exercise CI, profile, provisioning and
 recovery contracts. To reproduce those Python checks in a disposable local venv

@@ -691,6 +691,24 @@ class ResetAcceptanceTests(unittest.TestCase):
             with self.assertRaises(POLICY.PolicyError):
                 POLICY.check_path(main, self_hosted=True)
 
+    def test_always_true_condition_forms_are_refused(self):
+        import tempfile
+        from mutation_sweep import condition_variants
+        text = self.path.read_text()
+        variants = dict(condition_variants(text))
+        for name in ('block-clip-|', 'block-clip->', 'block-keep-|+', 'block-keep->+'):
+            self.assertIn('acceptance/' + name, variants)
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / self.path.name
+            for name, mutant in variants.items():
+                target.write_text(mutant)
+                with self.subTest(variant=name), self.assertRaises(POLICY.PolicyError):
+                    POLICY.check_path(target, self_hosted=True)
+        for chomp in ('|', '>'):
+            mutant = text.replace('    if: >-\n', '    if: ' + chomp + '\n', 1)
+            with self.subTest(chomp=chomp), self.assertRaisesRegex(POLICY.PolicyError, 'no text around'):
+                POLICY.check_self_hosted(parse(mutant), self.path.name)
+
     def test_manual_runner_and_timeout_bounds(self):
         import copy
         self.check(self.workflow)
@@ -1284,6 +1302,30 @@ class HostedWorkflow(unittest.TestCase):
             finally:
                 POLICY.ACTIVE_WORKFLOW_MODE = original
 
+    def test_yaml_spellings_of_always_true_conditions_are_refused(self):
+        import tempfile
+        from mutation_sweep import condition_variants, text_variants
+        for source, self_hosted in ((HOSTED, False), (PRESERVED, True), (MANUAL, True)):
+            text = source.read_text()
+            variants = list(condition_variants(text)) + list(text_variants(text))
+            self.assertGreater(len(variants), 5)
+            with tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / source.name
+                for name, mutant in variants:
+                    self.assertNotEqual(mutant, text, name)
+                    target.write_text(mutant)
+                    with self.subTest(source=source.name, variant=name), \
+                            self.assertRaises((POLICY.PolicyError, UnicodeError)):
+                        POLICY.check_path(target, self_hosted=self_hosted)
+
+    def test_every_go_test_command_has_an_explicit_timeout(self):
+        import re
+        commands = [line for job in self.workflow['jobs'].values() for step in job['steps']
+                    for line in step.get('run', '').splitlines() if re.search(r'\bgo\s+test\b', line)]
+        self.assertEqual(len(commands), 3)
+        for line in commands:
+            self.assertRegex(line, r'\s-timeout=[0-9]+m\b')
+
     def test_fork_pull_requests_run_every_check(self):
         # No job or step depends on who opened the pull request, so a fork's
         # approved run executes everything and the required check is real.
@@ -1463,6 +1505,12 @@ class HostedWorkflow(unittest.TestCase):
             ('timeout-minutes', lambda w: jobs(w)['ui'].update({'timeout-minutes': '0'})),
             ('timeout-minutes', lambda w: jobs(w)['ui'].update({'timeout-minutes': '${{ vars.T }}'})),
             ('step timeout', lambda w: first(w)[2].update({'timeout-minutes': '1.5'})),
+            ('explicit -timeout', lambda w: first(w, 'go')[6].update(run='umask 077\ngo test ./internal/opsmcp -count=1')),
+            ('explicit -timeout', lambda w: first(w, 'race')[4].update(run='go test -race ./... -count=1 # -timeout')),
+            ('explicit -timeout', lambda w: first(w, 'go-test')[4].update(
+                run=first(w, 'go-test')[4]['run'].replace(' -timeout=25m', ''))),
+            ('no text around', lambda w: first(w)[2].update({'if': "${{ github.event_name == 'push' }} "})),
+            ('no text around', lambda w: first(w)[2].update({'if': "${{ false }} || ${{ true }}"})),
             ('no text around', lambda w: first(w)[2].update({'if': "${{ github.event_name == 'push' }}\n"})),
             ('no text around', lambda w: jobs(w)['go'].update({'if': "x ${{ github.event_name == 'push' }}"})),
             ('who opened or triggered', lambda w: jobs(w)['go'].update({'if': "github.actor == 'synthetic'"})),
@@ -1548,8 +1596,8 @@ class HostedWorkflow(unittest.TestCase):
                 result = run(shard, packages)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 lines = result.stdout.splitlines()
-                self.assertEqual(lines[:5], ['0022', 'test', '-p', '4', '-count=1'])
-                selected.append(lines[5:])
+                self.assertEqual(lines[:6], ['0022', 'test', '-p', '4', '-count=1', '-timeout=25m'])
+                selected.append(lines[6:])
             self.assertEqual(selected[0], [module + '/internal/store'])
             flat = [p for group in selected for p in group]
             self.assertEqual(sorted(flat), sorted(packages), 'every package exactly once')

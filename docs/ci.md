@@ -39,6 +39,13 @@ fails the shard instead of silently dropping tests. The Python groups are the
 `CI_GROUPS` table in `scripts/run-python-contracts.py`; the runner refuses to
 start unless the groups list every contract task exactly once.
 
+Every `go test` command has an explicit `-timeout` (Go's default is 10
+minutes): 25 minutes per Go test shard, 10 for the umask 077 packages and 30
+for the race job. `internal/store` alone took about 7 minutes on 4 cores and
+about 17 minutes on 2 cores. Each Python contract task is bounded at 35
+minutes and each group step at 40. The policy refuses a `go test` without
+`-timeout`.
+
 Expected wall time on the 4-vCPU public-repository runner, from local
 measurements on four pinned cores (not yet measured on GitHub's runners):
 about 12 to 15 minutes for a full run, bounded by the slowest Python group and
@@ -121,13 +128,25 @@ explains how to rewrite the commits with a GitHub noreply address.
    `persist-credentials: false` on every checkout; no `${{ }}` expression
    inside a `run:` script (event data, refs and matrix values reach scripts
    through `env:`); a pull request concurrency group that cancels superseded
-   runs; a literal timeout of at most 60 minutes on every job; no containers,
-   services, environments, reusable workflows or ignored failures.
+   runs; a literal timeout of at most 60 minutes on every job; an explicit
+   `-timeout` on every `go test`; no condition on who opened or triggered the
+   run; no containers, services, environments, reusable workflows or ignored
+   failures.
 2. The exact reviewed content of `ci.yml`. Any change to the workflow also
    needs the matching change in `scripts/check-ci-runner-policy.py`, so a
    workflow edit is always visible as a policy edit in review.
 
 The directory may contain only `ci.yml` and the scanner's `.gitleaksignore`.
+
+In every workflow file it checks, including the preserved self-hosted ones in
+`deploy/runner/workflows/`, every job and step `if:` that uses `${{ }}` must
+consist of exactly one `${{ }}` with nothing around it. Any other text, such as
+the final line break a `|` or `>` block keeps, a space, or a second
+expression, makes GitHub treat the condition as a string template whose
+result is a non-empty string, which is always true (actionlint's `if-cond`
+rule reports the same). The policy's YAML reader keeps such line breaks as
+YAML does, and refuses `|+`/`>+` blocks and comments without a space before
+`#`.
 
 ## Why a public repository must not use a self-hosted runner
 
@@ -165,15 +184,32 @@ These are repository settings, not files, so they must be checked by hand:
   only, and require actions to be pinned to a full-length commit SHA.
 - **Actions > General > Workflow permissions:** read repository contents
   only; do not allow GitHub Actions to create or approve pull requests.
-- **Actions > Runners:** no self-hosted runner registered.
+- **Actions > Runners:** no self-hosted runner registered. A runner that
+  used to serve this repository must be **removed** (Settings > Actions >
+  Runners > Remove, or `DELETE /repos/{owner}/{repo}/actions/runners/{id}`),
+  not only stopped: a stopped runner keeps its registration, and anyone holding
+  a copy of its registration credential could still poll for this
+  repository's jobs. Delete the credential files from the runner host and its
+  snapshots as well.
 - **Rules > Rulesets** for `main`: require the status check
   `CI required result` from GitHub Actions; block force pushes and deletion.
 - **Code security:** secret scanning with push protection, private
-  vulnerability reporting, Dependabot alerts and Dependabot security updates.
-  Dependabot version updates for the `github-actions` ecosystem are also
-  useful, because each action pin must be updated by hand together with the
-  policy.
+  vulnerability reporting and Dependabot alerts (required). Dependabot
+  security updates are recommended: they open pull requests for vulnerable
+  dependencies, which then go through the same review and CI. Dependabot
+  version updates for the `github-actions` ecosystem are optional; each action
+  pin bump also needs the matching change in the policy, so such a pull
+  request fails CI until a maintainer updates the policy.
 - **General:** automatically delete head branches after merge.
+- **When reviewing a pull request that edits a workflow:** read any change
+  to `concurrency:` too. An approved run of a hostile workflow can choose a
+  group name that cancels another run of this repository (for example a run
+  of `main`); that is denial of service only, but it is visible in review.
+
+Known follow-up: `ui/package.json` names several dependencies as `latest`.
+CI installs exactly what `ui/package-lock.json` records (`npm ci`), so CI is
+reproducible, but any `npm install` re-resolves `latest`, so a lockfile
+refresh could pull an unreviewed release. Pin exact versions there.
 
 ## Limits
 
@@ -205,32 +241,31 @@ The Python contracts need Linux (`/proc` and pidfd support), `ssh-keygen`,
 
 ## Bringing a self-hosted runner back
 
-This change does not enable a self-hosted runner, and nothing here should be
-read as permission to attach one to this public repository. The runner code
-in `deploy/runner/` remains product code and its tests keep running in CI.
-The workflows that last ran on the self-hosted runner are kept, verbatim and
-checked by the policy, in `deploy/runner/workflows/`; its
-[README](../deploy/runner/workflows/README.md) explains how to use them.
+Do not attach a self-hosted runner to this repository, or to any public
+repository, for any workflow. A runner registered to a public repository is
+reachable by every approved fork run: the pull request can add its own
+workflow, or edit an existing one, to target the runner's labels, and a
+user-owned repository has no runner groups that limit a runner to selected
+workflows. Approval of fork runs is then the only gate, and one careless
+approval gives the job the runner's registration credential, which stays
+valid until the runner is removed.
 
-If a self-hosted runner is ever wanted again, the safe patterns are:
+The supported way to use the runner again, for example for owner-only tests
+against a real deployment, is a **private repository or private mirror**:
 
-- **A private repository or private mirror.** Register the runner there, and
-  only there, never to an organization that also owns public repositories.
-  Push the trusted commits you want tested to that mirror. This is the
-  pattern the preserved workflows are written for.
-- **On a public repository, only a manually dispatched workflow.** A separate
-  `workflow_dispatch` workflow, never triggered by `pull_request`,
-  `pull_request_target`, `push` from forks or comments, restricted to the
-  default branch and to named maintainers, with approval required for all
-  external contributors. This still relies on the workflow file on the default
-  branch being reviewed, so every change to `.github/` must be read before it
-  is merged.
-- **One-time registration.** Use just-in-time or ephemeral registration so
-  that no long-lived registration credential sits on the runner, and reset the
-  runner after every job.
-- **Isolation.** A container- or LXC-based runner shares the host's kernel;
-  only a full virtual machine separates a job from the host. Restrict the
-  runner's network egress to what jobs need.
+- Register the runner to that private repository only, never to an
+  organization that also owns public repositories. Push to it only the
+  commits you want tested.
+- Use the workflows preserved in `deploy/runner/workflows/`; its
+  [README](../deploy/runner/workflows/README.md) explains how to enable them.
+  The runner code in `deploy/runner/` stays product code here, and its tests
+  keep running in this repository's CI.
+- Prefer just-in-time or ephemeral registration, so that no long-lived
+  registration credential sits on the runner, and reset the runner after
+  every job.
+- A container- or LXC-based runner shares the host's kernel; only a full
+  virtual machine separates a job from the host. Restrict the runner's network
+  egress to what jobs need.
 
-Changing `.github/workflows/` to use a self-hosted label also requires a
-reviewed change to the policy, which refuses it in this repository.
+The policy refuses a self-hosted label anywhere in `.github/workflows/` of
+this repository.

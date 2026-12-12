@@ -565,7 +565,7 @@ jobs:
             done
           fi
           [ "${#selected[@]}" -gt 0 ] || exit 1
-          go test -p 4 -count=1 "${selected[@]}"
+          go test -p 4 -count=1 -timeout=25m "${selected[@]}"
     strategy:
       fail-fast: false
       matrix:
@@ -671,7 +671,7 @@ jobs:
     needs: 'scope'
     if: 'needs.scope.outputs.full != ''false'''
     runs-on: 'ubuntu-24.04'
-    timeout-minutes: 45
+    timeout-minutes: 55
     steps:
       - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' # v4.4.0
         id: 'checkout'
@@ -693,7 +693,7 @@ jobs:
           "$RUNNER_TEMP/wp9-python/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r tests/requirements.txt
       - name: 'Test contract group'
         id: 'python_contracts'
-        timeout-minutes: 30
+        timeout-minutes: 40
         if: '!cancelled() && steps.parser.outcome == ''success'''
         env:
           GROUP: '${{ matrix.group }}'

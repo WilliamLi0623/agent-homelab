@@ -47,7 +47,8 @@ SUITE_MODULES = {
     'profiles': ('test_ops_config', 'test_templates'),
     'contracts': ('test_recovery_manifest',),
 }
-TASK_TIMEOUT_SECONDS = 20 * 60
+# Hosted 2-vCPU runners need about twice the 4-core time (longest task ~13.5 min).
+TASK_TIMEOUT_SECONDS = 35 * 60
 TERMINATE_GRACE_SECONDS = .5
 CLEANUP_TIMEOUT_SECONDS = 10
 MAX_CLEANUP_PASSES = 256
