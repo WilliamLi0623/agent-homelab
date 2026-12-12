@@ -7,7 +7,14 @@ exception ends the program with a non-zero exit status.
 # Imported unchanged from the procedure's reviewed inline check_image.py
 # (revision 3, sha256 c68f27340c6c7566171c8ed21ab5f03bb5791ec8199313507aecb03994285dcd).
 # Run as: python3 -I tools/provisioning/worker_image_check.py <mode> <arguments>.
-import gzip, hashlib, io, json, sys, tarfile
+# v5 (procedure 0.5 item 3): `image` takes an optional sixth argument, the raw
+# Git layer; the image then has 14 layers (the 12 base layers, the Git layer,
+# the worker layer). Pass '' as the fifth argument to give a sixth without the
+# control manifest check. Without a sixth argument `image` is unchanged, and
+# so are `layers` and `pinned`.
+import gzip, hashlib, io, json, re, sys, tarfile
+
+GIT_HISTORY = re.compile(r"install pinned Git [0-9]{1,4}(?:\.[0-9]{1,4}){1,3}\Z")
 
 def sha_stream(f):
     h = hashlib.sha256()
@@ -71,7 +78,13 @@ class Archive:
             sys.exit("diff_ids and layers differ in number")
         return m, c
 
-def check_image(control, new, raw_layer, agentd, control_manifest=None):
+def blob_bytes(path, descriptor):
+    with tarfile.open(path, "r:") as t:
+        return t.extractfile("blobs/sha256/" + descriptor["digest"][7:]).read()
+
+def check_image(control, new, raw_layer, agentd, control_manifest=None, git_layer=None):
+    if git_layer is not None:
+        return check_git_image(control, new, raw_layer, agentd, control_manifest, git_layer)
     ca, na = Archive(control), Archive(new)
     if len(ca.index["manifests"]) != 1 or len(na.index["manifests"]) != 1:
         sys.exit("derived archive must have one manifest")
@@ -98,6 +111,49 @@ def check_image(control, new, raw_layer, agentd, control_manifest=None):
         if sha_stream(t.extractfile("usr/local/bin/codex-agentd")) != agentd:
             sys.exit("codex-agentd hash")
     print("image ok manifest", na.index["manifests"][0]["digest"], "config", nm["config"]["digest"])
+
+def check_git_image(control, new, raw_layer, agentd, control_manifest, git_layer):
+    """The v5 image: control's 12 base layers, then the Git layer, then the worker layer."""
+    ca, na = Archive(control), Archive(new)
+    if len(ca.index["manifests"]) != 1 or len(na.index["manifests"]) != 1:
+        sys.exit("derived archive must have one manifest")
+    if control_manifest and ca.index["manifests"][0]["digest"] != control_manifest:
+        sys.exit("control manifest is not " + control_manifest)
+    if na.index["manifests"][0].get("platform") != {"os": "linux", "architecture": "amd64"}:
+        sys.exit("platform")
+    cm, cc = ca.manifest(ca.index["manifests"][0])
+    nm, nc = na.manifest(na.index["manifests"][0])
+    if len(cm["layers"]) != 13 or len(nm["layers"]) != 14 or nm["layers"][:12] != cm["layers"][:12]:
+        sys.exit("base layers differ")
+    if nm["layers"][12]["mediaType"] != nm["layers"][13]["mediaType"]:
+        sys.exit("Git and worker layer media types differ")
+    with open(raw_layer, "rb") as f:
+        raw = f.read()
+    with open(git_layer, "rb") as f:
+        git = f.read()
+    if nc["rootfs"]["diff_ids"][-1] != "sha256:" + hashlib.sha256(raw).hexdigest():
+        sys.exit("diff_id is not the raw layer")
+    if nc["rootfs"]["diff_ids"][-2] != "sha256:" + hashlib.sha256(git).hexdigest():
+        sys.exit("diff_id is not the raw Git layer")
+    history = nc.get("history", [])
+    if len(history) < 2 or not isinstance(history[-2], dict) \
+            or set(history[-2]) != {"created", "created_by"} \
+            or history[-2]["created"] != "1970-01-01T00:00:00Z" \
+            or not isinstance(history[-2]["created_by"], str) or not GIT_HISTORY.fullmatch(history[-2]["created_by"]):
+        sys.exit("Git history entry missing or unexpected")
+    cc["rootfs"]["diff_ids"][-1:] = nc["rootfs"]["diff_ids"][-2:]
+    control_history = cc.get("history", [])
+    cc["history"] = control_history[:-1] + [history[-2]] + control_history[-1:]
+    if cc != nc:
+        sys.exit("config differs beyond the last two diff_ids and the Git history entry")
+    if gzip.decompress(blob_bytes(new, nm["layers"][-2])) != git:
+        sys.exit("Git layer blob does not gunzip to the raw Git layer")
+    if gzip.decompress(blob_bytes(new, nm["layers"][-1])) != raw:
+        sys.exit("layer blob does not gunzip to the raw layer")
+    with tarfile.open(fileobj=io.BytesIO(raw)) as t:
+        if sha_stream(t.extractfile("usr/local/bin/codex-agentd")) != agentd:
+            sys.exit("codex-agentd hash")
+    print("image ok manifest", na.index["manifests"][0]["digest"], "config", nm["config"]["digest"], "layers 14")
 
 def pinned(path, manifest, tag_ref, derived=None):
     a = Archive(path)

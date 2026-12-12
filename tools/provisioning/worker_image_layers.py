@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Package a pinned worker binary, local Go tree and verified private bare mirror."""
+"""Make the raw layers of the worker image.
+
+worker: package a pinned worker binary, local Go tree and verified private bare mirror.
+git: package a Git install tree as the pinned Git layer (v5, procedure 0.5 item 1).
+git-manifest: print the manifest of a Git install tree (to compare two builds).
+"""
 # Imported from the revival lane's reviewed helper make_worker_layer.py (review v4,
 # sha256 f257da60ae29577ac2564c29d45ba0c00065cc1df5870d398c63bdd8b08814bd).
 # Changed only: worker_image_derive is loaded from this file's directory (so
 # `python3 -I` works), and the options moved under the `worker` subcommand:
 #   python3 -I tools/provisioning/worker_image_layers.py worker --agentd ... (same options)
+# v5 adds the `git` and `git-manifest` subcommands; `worker` is unchanged.
 import argparse
 import hashlib
 import importlib.util
@@ -12,12 +18,16 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
+import sys
 import tarfile
 
 
 def _load_derive():
     # Never resolved through sys.path: only the reviewed sibling file is used.
+    # `python3 -I` ignores PYTHONDONTWRITEBYTECODE; keep the tool directory clean.
+    sys.dont_write_bytecode = True
     path = Path(__file__).resolve().with_name('worker_image_derive.py')
     spec = importlib.util.spec_from_file_location('worker_image_derive', path)
     module = importlib.util.module_from_spec(spec)
@@ -70,6 +80,122 @@ def make_worker_layer(a):
     print(json.dumps(receipt))
 
 
+GIT_DASHED = ("usr/bin/git-receive-pack", "usr/bin/git-upload-archive", "usr/bin/git-upload-pack")
+GIT_OPAQUE_DIRECTORIES = ("usr/lib/git-core", "usr/share/git-core/templates")
+GIT_NOTE = "dpkg status still lists the base Git"
+
+
+def git_tree_entries(tree):
+    """(relative path, kind, lstat) of a Git install tree, in sorted walk order."""
+    root = Path(tree)
+    if not stat.S_ISDIR(os.lstat(root).st_mode):
+        raise ValueError("Git install tree is not a directory")
+
+    def walk(relative):
+        for name in sorted(os.listdir(root / relative if relative else root)):
+            path = relative + "/" + name if relative else name
+            if "\n" in path or name.startswith(".wh."):
+                raise ValueError("unsupported name in the Git install tree")
+            info = os.lstat(root / path)
+            if stat.S_ISLNK(info.st_mode):
+                yield path, "link", info
+            elif stat.S_ISDIR(info.st_mode):
+                yield path, "dir", info
+                yield from walk(path)
+            elif stat.S_ISREG(info.st_mode):
+                yield path, "file", info
+            else:
+                raise ValueError("special file in the Git install tree")
+    return list(walk(""))
+
+
+def read_regular(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(descriptor, "rb") as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise ValueError("not a regular file")
+        return source.read()
+
+
+def git_tree_manifest(tree):
+    """One line per entry, sorted by path: type, octal mode, size, sha256 ('-' for a directory), path.
+
+    A symbolic link's size and sha256 are those of its target text.
+    """
+    lines, counts = [], {"dir": 0, "file": 0, "link": 0}
+    for path, kind, info in git_tree_entries(tree):
+        counts[kind] += 1
+        if kind == "dir":
+            size, digest = 0, "-"
+        elif kind == "link":
+            target = os.fsencode(os.readlink(Path(tree) / path))
+            size, digest = len(target), hashlib.sha256(target).hexdigest()
+        else:
+            data = read_regular(Path(tree) / path)
+            size, digest = len(data), hashlib.sha256(data).hexdigest()
+        lines.append("%s %04o %d %s %s\n" % (kind[0], stat.S_IMODE(info.st_mode), size, digest, path))
+    lines.sort(key=lambda line: line.split(" ", 4)[4])
+    text = "".join(lines).encode()
+    return text, {"tree_manifest_sha256": hashlib.sha256(text).hexdigest(), "tree_directories": counts["dir"],
+                  "tree_files": counts["file"], "tree_symlinks": counts["link"]}
+
+
+def make_git_layer(tree, git_version, output):
+    """Write the raw Git layer: 0:0, mtime 0, mode 0755/0644, sorted, PAX format.
+
+    The three dashed usr/bin links to `git` become regular copies of usr/bin/git;
+    usr/lib/git-core and usr/share/git-core/templates each get the OCI opaque
+    marker right after their directory entry. Returns the receipt.
+    """
+    if not derive_image.GIT_VERSION.fullmatch(git_version):
+        raise ValueError("invalid Git version")
+    tree, output = Path(tree), Path(output)
+    receipt_path = output.with_suffix('.json')
+    pending = output.with_name(output.name + '.pending')
+    if output.exists() or receipt_path.exists() or pending.exists():
+        raise ValueError("output, receipt or pending output exists")
+    entries = git_tree_entries(tree)
+    kinds = {path: kind for path, kind, _ in entries}
+    if kinds.get("usr/bin/git") != "file":
+        raise ValueError("usr/bin/git missing from the Git install tree")
+    for directory in GIT_OPAQUE_DIRECTORIES:
+        if kinds.get(directory) != "dir":
+            raise ValueError("Git install tree lacks " + directory)
+    for path, kind, _ in entries:
+        if kind == "link" and (path not in GIT_DASHED or os.readlink(tree / path) != "git"):
+            raise ValueError("unexpected symbolic link in the Git install tree: " + path)
+    git = read_regular(tree / "usr/bin/git")
+    git_mode = 0o755 if os.lstat(tree / "usr/bin/git").st_mode & 0o111 else 0o644
+
+    def info(name, kind, size=0, mode=0o644):
+        member = tarfile.TarInfo(name)
+        member.uid = member.gid = 0
+        member.uname = member.gname = ''
+        member.mtime = 0
+        member.type, member.size, member.mode = kind, size, mode
+        return member
+    with tarfile.open(pending, 'x', format=tarfile.PAX_FORMAT) as archive:
+        for path, kind, status in entries:
+            if kind == "dir":
+                archive.addfile(info(path, tarfile.DIRTYPE, mode=0o755))
+                if path in GIT_OPAQUE_DIRECTORIES:
+                    archive.addfile(info(path + "/.wh..wh..opq", tarfile.REGTYPE), io.BytesIO(b""))
+                continue
+            data, mode = (git, git_mode) if kind == "link" else (read_regular(tree / path), 0o755 if status.st_mode & 0o111 else 0o644)
+            archive.addfile(info(path, tarfile.REGTYPE, len(data), mode), io.BytesIO(data))
+    _, manifest = git_tree_manifest(tree)
+    with pending.open('rb') as source:
+        digest = hashlib.file_digest(source, 'sha256').hexdigest()
+    derive_image.check_git_layer(pending, digest)
+    os.link(pending, output)
+    pending.unlink()
+    receipt = {'file': str(output), 'sha256': digest, 'bytes': output.stat().st_size, 'git_version': git_version,
+               **manifest, 'note': GIT_NOTE}
+    with receipt_path.open('x') as target:
+        target.write(json.dumps(receipt, indent=2) + '\n')
+    return receipt
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
@@ -77,9 +203,22 @@ def main(argv=None):
     for key in ['agentd', 'agentd-sha256', 'source', 'source-commit', 'output']:
         worker.add_argument('--' + key, required=True)
     worker.add_argument('--goroot', default='/usr/local/go')
+    git = commands.add_parser('git', help='make the pinned Git layer from a Git install tree (v5)')
+    for key in ['tree', 'git-version', 'output']:
+        git.add_argument('--' + key, required=True)
+    manifest = commands.add_parser('git-manifest', help='print the manifest summary of a Git install tree')
+    manifest.add_argument('--tree', required=True)
+    manifest.add_argument('--lines', action='store_true', help='print the manifest lines instead')
     a = parser.parse_args(argv)
     os.umask(0o077)
-    make_worker_layer(a)
+    if a.command == 'worker':
+        make_worker_layer(a)
+    elif a.command == 'git':
+        print(json.dumps(make_git_layer(a.tree, a.git_version, a.output)))
+    elif a.lines:
+        print(git_tree_manifest(a.tree)[0].decode(), end='')
+    else:
+        print(json.dumps(git_tree_manifest(a.tree)[1]))
 
 
 if __name__ == '__main__':
