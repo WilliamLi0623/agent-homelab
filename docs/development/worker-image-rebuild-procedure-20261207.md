@@ -281,7 +281,9 @@ layer sha256 (`<git-layer>`). Rev. 2026-12-12: from both 2026-12-11
 prototype install trees of 2.56.1 the in-repo helper gives
 `06be8e36117500125b98492ec21531167f385643787f0e758b9cf51d739bc34b`
 (39,925,760 bytes), the prototype layer's hash; a different value for 2.56.1
-is a stop.
+is a stop. The second run needs its own output name (the helper refuses an
+existing output and receipt): `--output <work>/git-layer2.tar`, then
+`cmp <work>/git-layer.tar <work>/git-layer2.tar`.
 
 The image then has **14 layers**: the 12 base layers, the Git layer
 (`<git-layer>`), and the worker layer. `<new-commit>` is **the reviewed
@@ -315,7 +317,7 @@ and the process have the same owner, as in the Pod).
 | G2 | Same sandbox: `/usr/bin/git --attr-source=<pin> --git-dir=<mirror> cat-file --filters --path=.gitattributes <pin>:.gitattributes` | exit 0, non-empty output (the old Git fails here with exit 129) |
 | G3 | Same sandbox: `ldd /usr/bin/git` | only `linux-vdso`, `libpcre2-8.so.0`, `libz.so.1`, `libc.so.6`, `ld-linux-x86-64.so.2`, each resolved inside the rootfs; no "not found" |
 | G4 | **No old Git reachable.** `<sandbox> /bin/sh -c 'find /opt /usr/local /usr/sbin /usr/bin /usr/lib/git-core -xdev -type f -perm -0100 \( -name "git*" -o -name scalar \) -exec sha256sum {} +' > g4.txt` (`/bin` and `/sbin` are links into `/usr` in the base); then, outside the sandbox, `awk '{print $1}' g4.txt \| sort -u \| comm -23 - <git-layer-hashes>` (`<git-layer-hashes>`: sorted sha256 of every non-empty regular file of the Git layer) and `diff <(ls -A <rootfs>/usr/lib/git-core \| sort) <(tar -tf <git-layer-tar> \| sed -n 's#^usr/lib/git-core/\([^/][^/]*\)/\{0,1\}$#\1#p' \| grep -v '^\.wh\.' \| sort)` (`<git-layer-tar>`: the raw Git layer of BL) | `g4.txt` is non-empty; the `comm` output is empty (no foreign Git executable); the `diff` exits 0; `/usr/bin/git-upload-pack` exists and `cmp` with `/usr/bin/git` exits 0. Measured on the prototype: 32 executables, 0 foreign. |
-| G5 | **Real source checkout through the shipped binary**: `taskset -c 0 <sandbox> --ro-bind <policy-fixture> <fixture-path> --perms 0700 --tmpfs <scratch-root> --setenv HOMELAB_LEGACY_EXECUTABLE_UNFREEZE owner-break-glass-retained-line /usr/local/bin/codex-agentd -self-test-source <fixture-path> -self-test-repository <repository> -self-test-commit <pin>` (the bwrap options go before the command; the environment variable is the retirement opt-in that the worker Job also sets, without which every mode refuses to run; `<policy-fixture>`: a copy of the Controller guest's worker policy file, sha256 equal to the Secret's recorded value, made with `install -m 0600` (the start-up reader requires a regular file of mode exactly 0600, owner uid 0 and link count 1; checked before G5 with `stat -c '%a %h %F' <policy-fixture>` = `600 1 regular file`), owned by the build user, which is uid 0 in the sandbox; `<scratch-root>`: the policy's `ScratchRoot`; one CPU as the Pod's `KUBERNETES_CPU_LIMIT=1`) | the only output line is `self-test: pass source_checkout <seconds>` (printed with three decimals), exit 0, and `<seconds>` <= 15 (half the policy's 30 s timeout). Run three times; record each. Measured 2026-12-11 with the self-test built from the agentd branch under review, in the prototype rootfs: 2.8-4.0 s for the pin, 3.8 s for a mirror at current `main`. |
+| G5 | **Real source checkout through the shipped binary**: `taskset -c 0 <sandbox> --tmpfs /run --ro-bind <policy-fixture> /run/policy.json --perms 0700 --tmpfs <scratch-root> --setenv HOMELAB_LEGACY_EXECUTABLE_UNFREEZE owner-break-glass-retained-line /usr/local/bin/codex-agentd -self-test-source /run/policy.json -self-test-repository <repository> -self-test-commit <pin>` (the bwrap options go before the command; rev. 2026-12-12: the fixture is bound under a tmpfs at `/run`, because a bind target must exist and the rootfs is read-only; the environment variable is the retirement opt-in that the worker Job also sets, without which every mode refuses to run; `<policy-fixture>`: a copy of the Controller guest's worker policy file, sha256 equal to the Secret's recorded value, made with `install -m 0600` (the start-up reader requires a regular file of mode exactly 0600, owner uid 0 and link count 1; checked before G5 with `stat -c '%a %h %F' <policy-fixture>` = `600 1 regular file`), owned by the build user, which is uid 0 in the sandbox; `<scratch-root>`: the policy's `ScratchRoot`; one CPU as the Pod's `KUBERNETES_CPU_LIMIT=1`) | the only output line is `self-test: pass source_checkout <seconds>` (printed with three decimals), exit 0, and `<seconds>` <= 15 (half the policy's 30 s timeout). Run three times; record each. Measured 2026-12-11 with the self-test built from the agentd branch under review, in the prototype rootfs: 2.8-4.0 s for the pin, 3.8 s for a mirror at current `main`. |
 | G6 | **The gate can fail.** The same command with the **new** binary bound over `/usr/local/bin/codex-agentd` into the rootfs of the **current** image (`<current-digest>`, Git 2.39.5) | the only output line is `self-test: fail tools/tool_unsupported:git`, exit 1 (measured so on 2026-12-11). A different commit (one not in the mirror) in the new rootfs fails as `self-test: fail source.fetch/git_exit:128` (also measured). |
 | G7 | Tools of the configured route, same sandbox: `/usr/bin/prlimit --version`, `/bin/sh -c 'test -f /etc/os-release'` | exit 0 each |
 
@@ -406,7 +408,23 @@ stated. Interpretations of the items below, as implemented:
   itself does not carry.
 - `check_image`: `''` as the fifth argument skips the control manifest
   check when a sixth is given (B6 did not reproduce the recorded image).
-- `assemble_rootfs` (`worker_image_rootfs.py`): parent paths are resolved
+- `assemble_rootfs` (`worker_image_rootfs.py`): every filesystem operation
+  (create, replace, remove, link, chmod, read) is made relative to a
+  directory descriptor reached from the output's own descriptor one
+  component at a time with `O_NOFOLLOW|O_DIRECTORY`, so no host symbolic
+  link is ever followed and nothing outside the output can be named (review
+  fix of 2026-12-12: the first version pruned opaque directories by path at
+  the end of the layer, and a later member of the same layer replacing the
+  directory by an absolute link made it delete files outside the output).
+  An opaque marker is applied when it is read (entries its layer wrote
+  before it are kept, later entries are new), and a later member of the same
+  layer that replaces that directory or one of its ancestors by a
+  non-directory, or whites it out, is refused. Limits fail closed:
+  uncompressed bytes per layer (`--max-layer-bytes`, default 8 GiB),
+  extracted file bytes (`--max-total-bytes`, 32 GiB) and members
+  (`--max-entries`, 1,000,000), all above the real image (largest layer
+  under 1 GiB, about 2 GB and 50,000 members in all); run it on a filesystem
+  with headroom above them. Parent paths are resolved
   inside the rootfs through the image's own symbolic links (an absolute
   target is anchored at the image root, as in the container); a parent that
   would climb above the root, a relative link target that leaves it, and a
@@ -979,8 +997,16 @@ On `<build-guest>`, as the build user, in a new private work directory
 - **B2 Helper tests.** (Rev. 2026-12-12.) In `<tools-export>`, after the
   hash check of 0.5:
   `cd <tools-export> && python3 -B -m unittest -v tests.provisioning.test_worker_image`;
-  expect the test count of `<new-commit>` (39 when the tools were added),
-  no skip, exit 0. Re-verify the six hashes afterwards.
+  expect the test count of `<new-commit>` (43 after the review fixes of
+  2026-12-12), no skip, exit 0. Re-verify the six hashes afterwards. The
+  tests build their gzip inputs with a header that no Python version
+  changes and pin only uncompressed digests (config, diff_id); the gzip
+  digests are checked against values computed in the same run, and compared
+  with the values recorded from the original v4 files only where the local
+  zlib gives the same deflate bytes, so B2 also passes on Python 3.11-3.13 and
+  another zlib. The `provisioning` contract suite of
+  `scripts/run-python-contracts.py` took 587 s on an idle development host
+  and 775 s on a loaded one (2026-12-12), close to the longest CI shard.
 - **B3 Mirror from the old layer.** The old layer already carries the
   `74ae5a3` mirror (the same pack as the Controller guest's mirror, 1.2), so
   the Controller guest is not read at all (rev. 2026-12-11: still valid with
@@ -1005,8 +1031,9 @@ On `<build-guest>`, as the build user, in a new private work directory
   It refuses an existing output, checks the pin and fsck, validates the
   result and writes `worker-layer.json`.
 - **BG, BL (rev. 2026-12-11).** Build Git twice and make the Git layer
-  twice as in 0.3, in `<work>` on the build guest's tmpfs; both tree
-  manifests and both layer hashes must be equal. Record `<git-layer>`.
+  twice as in 0.3 (the second time with `--output <work>/git-layer2.tar`),
+  in `<work>` on the build guest's tmpfs; both tree manifests and both layer
+  hashes must be equal. Record `<git-layer>`.
 - **B4/B5 (rev. 2026-12-11).** `<new-commit>` is the `main` commit with the
   self-test (D8), so `<new-agentd>` differs from `6815db4c…` and B4's layer
   is **not** byte-identical to the 2026-12-07 worker layer. B5 compares it
@@ -1045,7 +1072,15 @@ the new layer, the Git layer, and `worker_image_derive.py` and
   produce the recorded image. **OPEN:** if they differ, the gzip bytes are the
   likely cause (a different zlib); record both and ask the owner before
   continuing (the derived image is then still valid but not comparable byte
-  for byte).
+  for byte). Rev. 2026-12-12: the derive step writes its gzip header itself
+  (`GzipFile`, no name, mtime 0), identical on every Python from 3.11, so
+  only the zlib build's deflate bytes can change the digests. Both guests
+  run Python 3.14.4 with zlib 1.3.1 (read 2026-12-12), the versions with which
+  the in-repo derive step, without the Git options, reproduced the live image
+  `18827c86…` from the base archive and the 2026-12-07 worker layer; B6 is
+  therefore expected to hold on the K3s guest. A guest with another zlib
+  would not reproduce it; that changes no gate (every digest is computed
+  where it is used), and B8 then takes `''` as its fifth argument.
 - **B7 Derive.** The same command with `--layer worker-layer.tar`,
   `--agentd-sha256 <new-agentd>`, `--output worker-image.tar` and
   `--reference localhost/codex-worker:<tag>` (`<tag>` =
