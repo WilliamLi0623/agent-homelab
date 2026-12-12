@@ -309,7 +309,7 @@ class ActiveGates(unittest.TestCase):
     # (HostedWorkflow.test_go_shards_partition_every_package_with_umask_022).
 
     def test_full_go_test_step_without_package_limit_is_rejected(self):
-        step_by_id(self.workflow, 'go_test')['run'] = 'umask 022\ngo test ./... -count=1'
+        step_by_id(self.workflow, 'go_test')['run'] = 'umask 022\ngo test ./... -count=1 -timeout=25m'
         with self.assertRaisesRegex(POLICY.PolicyError, 'contract'):
             POLICY.check(self.workflow)
 
