@@ -122,7 +122,7 @@ npm --prefix ui run dev
 
 ## 參與貢獻
 
-開始之前，請先閱讀 [CONTRIBUTING.md](CONTRIBUTING.md) 與 [AGENTS.md](AGENTS.md)。每項變更都必須通過上述的合併關卡，且提交必須經過簽署。
+開始之前，請先閱讀 [CONTRIBUTING.md](CONTRIBUTING.md)。每項變更都必須通過上述的合併關卡，且每個提交都必須使用 GitHub 的 noreply 電子郵件地址。[AGENTS.md](AGENTS.md) 是維護者的程式開發代理程式所使用的指示檔案。
 
 ## 授權條款
 

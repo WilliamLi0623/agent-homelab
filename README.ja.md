@@ -122,7 +122,7 @@ npm --prefix ui run dev
 
 ## コントリビューション
 
-始める前に [CONTRIBUTING.md](CONTRIBUTING.md) と [AGENTS.md](AGENTS.md) をお読みください。すべての変更は上記のマージゲートを通過する必要があり、コミットには署名が必要です。
+始める前に [CONTRIBUTING.md](CONTRIBUTING.md) をお読みください。すべての変更は上記のマージゲートを通過する必要があり、各コミットには GitHub の noreply メールアドレスを使う必要があります。[AGENTS.md](AGENTS.md) は、メンテナーのコーディングエージェント向けの指示ファイルです。
 
 ## ライセンス
 

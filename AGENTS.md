@@ -1,5 +1,14 @@
 # Agent instructions
 
+> **For outside readers.** This is the working instruction file that the maintainer's
+> AI coding agents read at the start of every session. It describes the maintainer's
+> own development workflow and deployment: model routing, named roles and guests,
+> owner decisions and internal gate codes such as B15 or D40 (recorded on the
+> [project board](docs/CURRENT_STATE.md)). It is published as-is for transparency.
+> It is not a contribution requirement and grants no permission to anyone; outside
+> contributors follow [CONTRIBUTING.md](CONTRIBUTING.md), and security reports go
+> through [SECURITY.md](SECURITY.md).
+
 Canonical instruction file for every agent working in this repository: Claude Code
 (and Muse through OpenCode or `ccr code`), Codex CLI and the ChatGPT desktop app, Antigravity, and
 any subagent they start. Tool-specific files (`CLAUDE.md`, `GEMINI.md`) only point
@@ -13,10 +22,12 @@ safety and permission rules win over both. Surface a material conflict instead o
 silently choosing a different architecture.
 
 History warning: the second cleanup and D7 replay were independently reviewed and
-adopted locally on 2026-10-05, and `origin/main` = `origin/codex-homelab-v3` =
-`pub/main` = `06c57bf` since 16:50 that day. The board, GOV-CI and 29 `replay/*` refs
-use this cleaned history. Anything whose history reaches the first-rewrite tip `2406b58`
-(kept only in a pre-push backup bundle) or older is not publishable.
+adopted locally on 2026-10-05; at 16:50 that day `origin/main` = `origin/codex-homelab-v3` =
+`pub/main` = `06c57bf`. That history was later re-signed: the published `main` carries
+the same content under new commit IDs (`06c57bf` has the same tree as `c673c00`), and
+the `pub` remote and local `replay/*` refs are no longer used. SHAs in this paragraph
+therefore name local recovery history, not commits on published `main`. Anything whose history reaches the
+first-rewrite tip `2406b58` (kept only in a pre-push backup bundle) or older is not publishable.
 The retained backup bundles, `refs/old/*` and root `main` at `729afde` are recovery-only
 pre-rewrite history. Never push, merge or base new work on them. Use the board carrier
 or the explicitly verified sanitized base; do not reconnect old history.

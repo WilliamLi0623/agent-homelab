@@ -122,7 +122,7 @@ npm --prefix ui run dev
 
 ## 기여하기
 
-시작하기 전에 [CONTRIBUTING.md](CONTRIBUTING.md)와 [AGENTS.md](AGENTS.md)를 읽어 주세요. 모든 변경은 위의 병합 게이트를 통과해야 하며, 커밋에는 서명이 필요합니다.
+시작하기 전에 [CONTRIBUTING.md](CONTRIBUTING.md)를 읽어 주세요. 모든 변경은 위의 병합 게이트를 통과해야 하며, 모든 커밋에는 GitHub noreply 이메일 주소를 사용해야 합니다. [AGENTS.md](AGENTS.md)는 유지 관리자의 코딩 에이전트가 따르는 지침 파일입니다.
 
 ## 라이선스
 

@@ -122,7 +122,7 @@ npm --prefix ui run dev
 
 ## 参与贡献
 
-开始之前，请阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 和 [AGENTS.md](AGENTS.md)。每项更改都须通过上面的合并门禁，并且提交须经过签名。
+开始之前，请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。每项更改都须通过上面的合并门禁，并且每个提交都须使用 GitHub 的 noreply 邮箱地址。[AGENTS.md](AGENTS.md) 是维护者的编程智能体所使用的指令文件。
 
 ## 许可证
 
