@@ -1,7 +1,7 @@
 # WP-ARCH-SIMPLIFY-01 S0 audit — codexctl capability, callers, recovery contract
 
 Date: 2026-10-09. Writer surface:
-`/srv/codex-homelab/.worktrees/muse-codexctl-prep-20261009`,
+`<repo-root>/.worktrees/muse-codexctl-prep-20261009`,
 branch `agent/codexctl-recovery-prep-20261009`, frozen base `9f97439`
 (`fix(sessionruntime): persist attach receipt before continuation readbacks`).
 This record is execution evidence for S0–S2, not a status board; the
