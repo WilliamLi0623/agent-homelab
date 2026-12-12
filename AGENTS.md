@@ -3,7 +3,7 @@
 > **For outside readers.** This is the working instruction file that the maintainer's
 > AI coding agents read at the start of every session. It describes the maintainer's
 > own development workflow and deployment: model routing, named roles and guests,
-> owner decisions and internal gate codes such as B15 or D40 (recorded on the
+> owner decisions and internal codes such as D40 or H-D3 (recorded on the
 > [project board](docs/CURRENT_STATE.md)). It is published as-is for transparency.
 > It is not a contribution requirement and grants no permission to anyone; outside
 > contributors follow [CONTRIBUTING.md](CONTRIBUTING.md), and security reports go
@@ -21,19 +21,14 @@ repository owner's own instructions disagree, the owner's instructions win; plat
 safety and permission rules win over both. Surface a material conflict instead of
 silently choosing a different architecture.
 
-History warning: the second cleanup and D7 replay were independently reviewed and
-adopted locally on 2026-10-05; at 16:50 that day `origin/main` = `origin/codex-homelab-v3` =
-`pub/main` = `06c57bf`. That history was later re-signed: the published `main` carries
-the same content under new commit IDs (`06c57bf` has the same tree as `c673c00`). No
-`pub` remote is configured any more; the local branches `pub/main` (still `06c57bf`) and
-`replay/*` keep the old IDs. SHAs in this paragraph therefore name recovery history, not
-commits on published `main` (GitHub may still serve such objects by SHA). Anything whose
-history reaches the first-rewrite tip `2406b58` (kept only in a pre-push backup bundle) or
-older is not publishable.
-The retained backup bundles and the pre-rewrite root `729afde` are recovery-only
-pre-rewrite history (no `refs/old/*` refs remain; local `main` now points into published
-history). Never push, merge or base new work on them. Use the board carrier
-or the explicitly verified sanitized base; do not reconnect old history.
+History warning: `main` was cleaned and re-signed in October 2026. Only history
+reachable from `origin/main` (or the board carrier, which must itself be based on
+`origin/main`) is publishable. The retained backup bundles and any local `refs/old/*`,
+`refs/backup/*`, `refs/private/*`, `pub/*` and `replay/*` refs are recovery-only
+history, partly from before the rewrite: never push, merge or base work on them, and
+never reconnect them.
+Before any push, `git log --format=%H origin/main..<tip>` must list only the commits of
+your own task; anything else means old history and stops the push.
 
 ## Roles
 
@@ -82,10 +77,10 @@ This supersedes the previous implementation-guest default, dual-reviewer and
 B-only review policies, as well as the older Claude-primary/A-first and
 Muse-primary policies. Superseded routing is retained as history in the guide.
 Configured logins are not proof of quota recovery; do not silently restore old
-routing. All four harnesses still run as `<agent-user>` with unrestricted passwordless
-sudo and the owner-approved Full access/Danger Mode. Separate profile homes
-isolate credentials/sessions, not Unix authority. Keep exactly one implementation
-writer per surface.
+routing. All four harnesses run as one deployment account with owner-approved
+elevated, root-capable authority on their guest. Separate profile homes isolate
+credentials and sessions, not Unix authority; act accordingly. Keep exactly one
+implementation writer per surface.
 Review the actual frozen HEAD/diff/file hashes, keep the candidate stable during
 review, and use an exact separate scratch copy for tests that write files.
 Reviewers must not edit the primary tree. Existing Controller/Session/lifecycle,
@@ -133,8 +128,9 @@ irreversible deletion, credential changes or bypassing acceptance gates.
 - Deleting or converting guests/templates, deleting snapshots, reclaiming a VMID, deleting retained backups
   (including the 2026-10-05 backup directory and bundle).
 - Rewriting, re-authoring or force-pushing any history, deleting remote branches,
-  changing repository visibility, creating a release tag. Pushing anything is gated too
-  until B15 (commit identity) is closed.
+  changing repository visibility, creating a release tag. Every push first passes
+  `bash scripts/check-commit-identity.sh <base>..<tip>` and uses `homelab-git-push`;
+  a failing range is not pushed.
 - Removing a worktree or deleting a branch, archiving or deleting another agent's
   session.
 - Using any credential beyond the ones the task names. Credentials and tokens
@@ -156,8 +152,8 @@ irreversible deletion, credential changes or bypassing acceptance gates.
   store and stash: serialize operations on the same refs and never pop another
   session's stash.
 - New work branches start from the board carrier's tip (or `origin/main` once the
-  carrier is merged and remote publication verified), never from local `main`, the
-  local `pub/main` or `replay/*` branches, or recovery refs.
+  carrier is merged and remote publication verified), never from local `main`,
+  `pub/main`, `replay/*` or recovery refs.
 - Exactly one branch carries edits to `docs/CURRENT_STATE.md` (named on the board), and
   only the orchestrator commits to it. Other agents report their result (commit hash,
   state) in their final message or handoff record; the orchestrator verifies it and
@@ -312,8 +308,10 @@ account emails; refer to them by variable name.
 - Commit metadata is public once pushed. Before any push, `bash
   scripts/check-commit-identity.sh <base>..<tip>` must pass: only GitHub noreply
   addresses (or a bot's noreply) as author and committer. The repository's configured
-  identity is noreply; all 428 adopted target commits passed identity validation
-  (B15 closed for this scope). Retained old refs are excluded and cannot be pushed.
+  identity is noreply. The 428 commits adopted on 2026-10-05 passed identity
+  validation; one later commit on `main` carries a non-noreply address and is accepted
+  public history (owner decision, 2026-12-12). Retained old refs are excluded and
+  cannot be pushed.
   Rewriting requires immediate owner confirmation of the exact operation and
   source SHAs; the handover's general approval is not that confirmation.
 - Prompts sent to reviewers or other agents carry sanitized data only.

@@ -211,3 +211,9 @@ class = "uuid"
 path = "internal/sessionaccount/service_test.go"
 count = 1
 reason = "One fixed synthetic device-login identifier shared by the login tests; it identifies no real login."
+
+[[allow]]
+class = "uuid"
+path = "docs/superpowers/plans/2026-09-30-p28-linux-multi-backend-codex-session-control-plane.md"
+count = 1
+reason = "Message-ID inside a public Proxmox mailing-list URL (lore.proxmox.com); a public reference, not a session or tunnel identifier."
