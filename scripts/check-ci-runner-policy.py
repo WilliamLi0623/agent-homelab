@@ -120,8 +120,12 @@ class BlockYAML:
             # break, which GitHub sees, e.g. as text after a ${{ }} condition.
             if block[2] == "+":
                 self.fail("keep chomping (|+ or >+) is not supported")
+            # A line of only spaces is content when it is longer than the
+            # block's indentation (YAML keeps the extra spaces), and an error
+            # when it comes before the first text line and is longer than it.
             content = []
             content_indent = None
+            leading = []
             while self.pos < len(self.lines):
                 line = self.lines[self.pos]
                 if line.strip():
@@ -130,10 +134,16 @@ class BlockYAML:
                         break
                     if content_indent is None:
                         content_indent = width
+                        if any(length > width for length in leading):
+                            self.fail("leading all-space line longer than the block indentation")
                     if width < content_indent:
                         self.fail("inconsistent block scalar indentation")
                     content.append(line[content_indent:])
+                elif content_indent is not None and len(line) > content_indent:
+                    content.append(line[content_indent:])
                 else:
+                    if content_indent is None:
+                        leading.append(len(line))
                     content.append("")
                 self.pos += 1
             while content and not content[-1]:
@@ -262,14 +272,22 @@ WHO_CONDITION = re.compile(r"\b(?:github\s*\.\s*(?:actor|triggering_actor|event\
 
 
 def check_condition_template(job, value):
-    """Refuse conditions that GitHub turns into an always-true string.
+    """Accept a condition only as a whole: a bare expression, or one ${{ }}.
 
-    Applied to the raw scalar of every job and step `if` in both modes. Text
-    outside a single ${{ }} (a final line break from a | or > block, a space,
-    a second expression) makes the condition a string template; its result is
-    a non-empty string, which GitHub evaluates as true (actionlint if-cond).
+    Applied to every job and step `if` in both modes, to the scalar as YAML
+    yields it (block and folded processing and chomping included; the reader
+    keeps final line breaks and all-space lines as YAML does). Any whitespace
+    at either end, a second expression or other text outside a single ${{ }}
+    makes GitHub treat the condition as a string template whose non-empty
+    result is true (actionlint if-cond). This is decided on the whole value,
+    not by listing spellings.
     """
-    if isinstance(value, str) and "${{" in value:
+    if value is None:
+        return
+    require(isinstance(value, str) and value and value == value.strip(),
+            "job {}: a condition must not be empty or have whitespace around it, "
+            "and must have no text around a ${{{{ }}}}".format(job))
+    if "${{" in value or "}}" in value:
         inner = value[3:-2]
         require(value.startswith("${{") and value.endswith("}}")
                 and "${{" not in inner and "}}" not in inner,

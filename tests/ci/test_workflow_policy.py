@@ -1338,6 +1338,47 @@ class HostedWorkflow(unittest.TestCase):
         self.assertEqual(sorted(runners), ['go', 'go-test', 'python', 'race'])
         self.assertEqual(self.workflow['env']['GOTOOLCHAIN'], 'local')
 
+    def test_whitespace_around_a_condition_is_refused_in_both_modes(self):
+        import tempfile
+        from mutation_sweep import condition_variants
+        # The second reviewer's case: a line of only spaces after the
+        # expression of a block condition is content, so the value is text.
+        manual = MANUAL.read_text()
+        reviewer = manual.replace('github.event.repository.default_branch) }}\n',
+                                  'github.event.repository.default_branch) }}\n          \n', 1)
+        self.assertNotEqual(reviewer, manual)
+        value = parse(reviewer)['jobs']['acceptance']['if']
+        self.assertNotEqual(value, value.strip())
+        with self.assertRaisesRegex(POLICY.PolicyError, 'condition'):
+            POLICY.check_self_hosted(parse(reviewer), MANUAL.name)
+        for source, self_hosted in ((MANUAL, True), (PRESERVED, True), (HOSTED, False)):
+            text = source.read_text()
+            names = [(name, mutant) for name, mutant in condition_variants(text)
+                     if '/ws/' in name or '/quoted-' in name]
+            self.assertGreaterEqual(len(names), 10 if source != HOSTED else 3, source)
+            with tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / source.name
+                for name, mutant in names:
+                    self.assertNotEqual(mutant, text, name)
+                    target.write_text(mutant)
+                    with self.subTest(source=source.name, variant=name), \
+                            self.assertRaises((POLICY.PolicyError, UnicodeError)):
+                        POLICY.check_path(target, self_hosted=self_hosted)
+
+    def test_condition_rule_accepts_only_whole_values(self):
+        accept = ["needs.scope.outputs.full != 'false'", "!cancelled() && steps.a.outcome == 'success'",
+                  '${{ always() }}', '${{ a ||\nb }}']
+        refuse = ['${{ always() }}\n', ' ${{ always() }}', '${{ always() }} ', '\n${{ x }}',
+                  '${{ x }}\n  ', '${{ x }}\t', '${{ x }}\u00a0', 'x ${{ y }}', '${{ x }} y',
+                  '${{ x }} && ${{ y }}', 'always()\n', ' always()', 'always() ', '', '   ',
+                  'a }} b', '${{ x', 'x }}']
+        for value in accept:
+            with self.subTest(accept=value):
+                POLICY.check_condition_template('synthetic', value)
+        for value in refuse:
+            with self.subTest(refuse=value), self.assertRaises(POLICY.PolicyError):
+                POLICY.check_condition_template('synthetic', value)
+
     def test_every_go_test_command_has_an_explicit_timeout(self):
         import re
         commands = [line for job in self.workflow['jobs'].values() for step in job['steps']

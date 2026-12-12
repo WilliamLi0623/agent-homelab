@@ -323,6 +323,7 @@ def condition_variants(text):
                 end += 1
             last = end - 1
             yield label + 'block-text-after', '\n'.join(lines[:last] + [lines[last] + ' x'] + lines[last + 1:])
+            yield from whitespace_variants(lines, index, last, label, value)
             yield label + 'block-text-before', '\n'.join(
                 lines[:index + 1] + [lines[index + 1].replace('${{', 'x ${{', 1)] + lines[index + 2:])
         elif value.startswith("'") and value.endswith("'"):
@@ -334,10 +335,43 @@ def condition_variants(text):
                               ('quoted-text-after', "'${{ " + body + " }}x'"),
                               ('quoted-two-expressions', "'${{ " + body + " }} && ${{ true }}'")):
                 yield label + name + '/' + str(index), swap([prefix + new])
+            for name, new in (('quoted-leading-space', "' ${{ " + body + " }}'"),
+                              ('quoted-tab', "'${{ " + body + " }}\t'"),
+                              ('quoted-nbsp', "'${{ " + body + " }}\u00a0'")):
+                yield label + name + '/' + str(index), swap([prefix + new])
             pad = ' ' * (indent + 2)
             for chomp in ('|', '>'):
                 yield (label + 'block-from-quoted-' + chomp + '/' + str(index),
                        swap([prefix + chomp, pad + '${{ ' + body.replace("''", "'") + ' }}']))
+
+
+def whitespace_variants(lines, index, last, label, value):
+    """Whitespace around a block condition: GitHub sees any of it as text."""
+    first = index + 1
+    content = len(lines[first]) - len(lines[first].lstrip(' '))
+    def insert(at, new):
+        return '\n'.join(lines[:at] + new + lines[at:])
+    def replace(at, new):
+        return '\n'.join(lines[:at] + [new] + lines[at + 1:])
+    other = '|-' if value == '>-' else '>-'
+    yield label + 'ws/spaces-line-after', insert(last + 1, [' ' * (content + 2)])
+    yield label + 'ws/one-space-line-after', insert(last + 1, [' ' * (content + 1)])
+    yield label + 'ws/spaces-line-after-' + other, replace(index, lines[index][:-len(value)] + other)[:0] + \
+        '\n'.join(lines[:index] + [lines[index][:-len(value)] + other] + lines[first:last + 1]
+                  + [' ' * (content + 2)] + lines[last + 1:])
+    yield label + 'ws/blank-then-spaces-after', insert(last + 1, ['', ' ' * (content + 3)])
+    yield label + 'ws/spaces-line-before', insert(first, [' ' * (content + 2)])
+    yield label + 'ws/blank-line-before', insert(first, [''])
+    yield label + 'ws/trailing-spaces', replace(last, lines[last] + '  ')
+    yield label + 'ws/trailing-tab', replace(last, lines[last] + '\t')
+    yield label + 'ws/carriage-return-inside', replace(last, lines[last].replace('}}', '\r}}', 1))
+    yield label + 'ws/nbsp-after', replace(last, lines[last] + '\u00a0')
+    yield label + 'ws/vertical-tab-after', replace(last, lines[last] + '\x0b')
+    yield label + 'ws/form-feed-after', replace(last, lines[last] + '\x0c')
+    yield label + 'ws/comment-line-after', insert(last + 1, [' ' * content + '# note'])
+    yield label + 'ws/comment-line-before', insert(first, [' ' * content + '# note'])
+    for indicator in ('|2', '>2', '|2-', '>-2', '|+2'):
+        yield label + 'ws/indicator-' + indicator, replace(index, lines[index][:-len(value)] + indicator)
 
 
 def text_variants(text):

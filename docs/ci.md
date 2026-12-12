@@ -139,14 +139,20 @@ explains how to rewrite the commits with a GitHub noreply address.
 The directory may contain only `ci.yml` and the scanner's `.gitleaksignore`.
 
 In every workflow file it checks, including the preserved self-hosted ones in
-`deploy/runner/workflows/`, every job and step `if:` that uses `${{ }}` must
-consist of exactly one `${{ }}` with nothing around it. Any other text, such as
-the final line break a `|` or `>` block keeps, a space, or a second
-expression, makes GitHub treat the condition as a string template whose
-result is a non-empty string, which is always true (actionlint's `if-cond`
-rule reports the same). The policy's YAML reader keeps such line breaks as
-YAML does, and refuses `|+`/`>+` blocks and comments without a space before
-`#`.
+`deploy/runner/workflows/`, every job and step `if:` is judged on its whole
+value as a YAML parser yields it (after block or folded processing and
+chomping). The value is accepted only if it has no whitespace of any kind at
+either end (no space, tab, line break, non-breaking space) and is either a
+bare expression without `${{` or `}}`, or exactly one `${{ ... }}` spanning
+the whole value. Anything else, such as the final line break a `|` or `>`
+block keeps, a line of only spaces after the expression (YAML keeps it as
+content), a comment-looking line inside the block, or a second expression,
+makes GitHub treat the condition as a string template whose non-empty result
+is always true (actionlint's `if-cond` rule reports the same), so the policy
+refuses it. The reader itself keeps final line breaks and all-space lines as
+YAML does, and refuses `|+`/`>+`, indentation indicators such as `|2`, tabs,
+carriage returns inside a line, non-ASCII characters and comments without a
+space before `#`.
 
 ## Why a public repository must not use a self-hosted runner
 
