@@ -1,0 +1,73 @@
+# Reviewed exceptions for tools/publish/verify_tree.py (schema 1).
+#
+# Each entry names a finding class, a path glob and a justification. Entries
+# hold no matched values or value hashes. An entry that matches nothing, or
+# whose optional `count` differs from the findings, fails the scan, so stale or
+# widened exceptions are visible. Add an entry only after reading every
+# matched line; prefer fixing the source (for example, documentation values
+# such as example.invalid, 192.0.2.0/24 or a locally administered MAC).
+#
+# Usage, from the repository root on a clean tree of the commit to publish:
+#   python3 -B tools/publish/verify_tree.py --root . \
+#     --allowlist docs/maintainers/tree-scan-allowlist.toml
+schema = 1
+
+[[allow]]
+class = "basic-auth-url"
+path = "*_test.go"
+reason = "Synthetic user:password URLs that the tests feed to URL validators to prove userinfo is rejected or redacted; hosts are example.invalid or documentation values."
+
+[[allow]]
+class = "basic-auth-url"
+path = "tests/provisioning/test_preflight.py"
+count = 1
+reason = "Synthetic userinfo URL on example.invalid; the preflight test asserts that such a source is refused."
+
+[[allow]]
+class = "bearer"
+path = "*_test.go"
+reason = "Literal synthetic bearer strings (synthetic-*, wrong or over-long test tokens) used to test authentication failures; never deployment credentials."
+
+[[allow]]
+class = "upid"
+path = "*_test.go"
+reason = "Synthetic Proxmox task identifiers on the placeholder node pve-node with counter-style fields, used to test task parsing."
+
+[[allow]]
+class = "upid"
+path = "tests/provisioning/*.py"
+reason = "Synthetic Proxmox task identifiers on the placeholder node pve-node, used by offline provisioning tests."
+
+[[allow]]
+class = "uuid"
+path = "internal/codexsession/appserver_login_test.go"
+reason = "One fixed synthetic login identifier shared by the device-login tests; it identifies no real login."
+
+[[allow]]
+class = "uuid"
+path = "internal/api/session_account_operator_test.go"
+count = 2
+reason = "The same fixed synthetic login identifier as the codexsession tests."
+
+[[allow]]
+class = "uuid"
+path = "internal/sessionaccount/service_test.go"
+count = 1
+reason = "The same fixed synthetic login identifier as the codexsession tests."
+
+[[allow]]
+class = "home-path"
+path = "scripts/test-check-scripts.sh"
+reason = "Hygiene-checker regression fixtures under the synthetic user name fixture; they prove the checker rejects concrete home and key paths."
+
+[[allow]]
+class = "home-path"
+path = "internal/agentd/process_test.go"
+count = 1
+reason = "Synthetic Windows path under the user name test, used to test environment handling."
+
+[[allow]]
+class = "home-path"
+path = "deploy/bootstrap/stages/70-connect-webcodex.ps1"
+count = 2
+reason = "Home of the service account of the archived V2 bootstrap (a role name, not a person); the script is frozen and kept for reference."
