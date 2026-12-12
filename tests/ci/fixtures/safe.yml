@@ -671,7 +671,7 @@ jobs:
     needs: 'scope'
     if: 'needs.scope.outputs.full != ''false'''
     runs-on: 'ubuntu-24.04'
-    timeout-minutes: 55
+    timeout-minutes: 60
     steps:
       - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' # v4.4.0
         id: 'checkout'
@@ -683,6 +683,14 @@ jobs:
         timeout-minutes: 3
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: '/bin/bash -p scripts/check-ci-runner-policy.sh'
+      - uses: 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff' # v5.6.0
+        id: 'go_setup'
+        timeout-minutes: 5
+        with:
+          go-version: '1.24.11'
+          check-latest: 'false'
+          cache: 'true'
+          cache-dependency-path: 'go.sum'
       - name: 'Install pinned test parser'
         id: 'parser'
         timeout-minutes: 3

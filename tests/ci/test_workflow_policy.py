@@ -1318,6 +1318,26 @@ class HostedWorkflow(unittest.TestCase):
                             self.assertRaises((POLICY.PolicyError, UnicodeError)):
                         POLICY.check_path(target, self_hosted=self_hosted)
 
+    def test_every_job_running_repository_tests_sets_up_the_pinned_go(self):
+        # Python contract groups build Go binaries (test_reproducible,
+        # test_worker_image) and GOTOOLCHAIN=local refuses any other version,
+        # so the image's preinstalled Go must never be what they use.
+        runners = []
+        for name, job in self.workflow['jobs'].items():
+            steps = job['steps']
+            uses_tests = [i for i, step in enumerate(steps)
+                          if POLICY.RUNS_REPOSITORY_TESTS.search(step.get('run', ''))]
+            if not uses_tests:
+                continue
+            runners.append(name)
+            setups = [i for i, step in enumerate(steps)
+                      if step.get('uses', '').startswith('actions/setup-go@')]
+            with self.subTest(job=name):
+                self.assertTrue(setups and setups[0] < uses_tests[0])
+                self.assertEqual(steps[setups[0]]['with']['go-version'], POLICY.GO_VERSION)
+        self.assertEqual(sorted(runners), ['go', 'go-test', 'python', 'race'])
+        self.assertEqual(self.workflow['env']['GOTOOLCHAIN'], 'local')
+
     def test_every_go_test_command_has_an_explicit_timeout(self):
         import re
         commands = [line for job in self.workflow['jobs'].values() for step in job['steps']
@@ -1506,6 +1526,9 @@ class HostedWorkflow(unittest.TestCase):
             ('timeout-minutes', lambda w: jobs(w)['ui'].update({'timeout-minutes': '${{ vars.T }}'})),
             ('step timeout', lambda w: first(w)[2].update({'timeout-minutes': '1.5'})),
             ('explicit -timeout', lambda w: first(w, 'go')[6].update(run='umask 077\ngo test ./internal/opsmcp -count=1')),
+            ('setup-go', lambda w: jobs(w)['python']['steps'].pop(2)),
+            ('setup-go', lambda w: jobs(w)['go']['steps'].pop(2)),
+            ('setup-go', lambda w: jobs(w)['python']['steps'][2]['with'].update({'go-version': '1.24.10'})),
             ('explicit -timeout', lambda w: first(w, 'race')[4].update(run='go test -race ./... -count=1 # -timeout')),
             ('explicit -timeout', lambda w: first(w, 'go-test')[4].update(
                 run=first(w, 'go-test')[4]['run'].replace(' -timeout=25m', ''))),

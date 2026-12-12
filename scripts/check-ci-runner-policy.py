@@ -219,6 +219,11 @@ FORBIDDEN_JOB_KEYS = frozenset({"uses", "secrets", "container", "services",
 MAX_JOB_MINUTES = 60
 EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.S)
 SECRET_EXPRESSION = re.compile(r"\bsecrets\b|\bgithub\s*\.\s*token\b|\bgithub\s*\[", re.I)
+# Steps that run the repository's Go or Python test suites. The Python
+# contracts also build Go binaries, so such a job must install the pinned Go
+# itself (GOTOOLCHAIN=local refuses any other version) instead of relying on
+# whatever the runner image preinstalls.
+RUNS_REPOSITORY_TESTS = re.compile(r"\bgo\s+(?:build|vet|test|run|list)\b|run-python-contracts\.py")
 PIPE_TO_SHELL = re.compile(r"\|\s*(?:sudo\s+)?(?:\S*/)?(?:ba|da|z|k)?sh\b")
 
 
@@ -319,6 +324,17 @@ def check_step(job, step):
                     "job {}: run scripts must not pipe downloaded content into a shell".format(job))
 
 
+def check_pinned_go(job, steps):
+    setup = False
+    for step in steps:
+        if isinstance(step.get("uses"), str) and step["uses"].startswith("actions/setup-go@"):
+            options = step.get("with")
+            setup = isinstance(options, dict) and options.get("go-version") == GO_VERSION
+        if isinstance(step.get("run"), str) and RUNS_REPOSITORY_TESTS.search(step["run"]):
+            require(setup, "job {}: a job that runs repository tests needs actions/setup-go with "
+                           "go-version {} before them".format(job, GO_VERSION))
+
+
 def check_invariants(workflow, text):
     require(isinstance(workflow, dict), "workflow must be a mapping")
     # Not even a comment, label or expression may name a self-hosted runner.
@@ -356,6 +372,7 @@ def check_invariants(workflow, text):
         require(isinstance(steps, list) and steps, "job {}: steps are required".format(name))
         for step in steps:
             check_step(name, step)
+        check_pinned_go(name, steps)
     # Version comments are not part of the parsed data; read the raw lines.
     for number, line in enumerate(text.replace("\r\n", "\n").split("\n"), 1):
         match = USES_LINE.match(line)
@@ -781,8 +798,8 @@ CI_WORKFLOW = {
             {"name": "Run bounded ops, bridge and scorer race suite", "id": "race", "timeout-minutes": "35",
              "if": after("openssh"), "shell": SHELL,
              "run": "go test -race " + UMASK_PACKAGES + " -count=1 -timeout=30m"}]),
-        "python": heavy("Python and offline contracts (group ${{ matrix.group }})", "55", [
-            checkout(), policy(), parser(),
+        "python": heavy("Python and offline contracts (group ${{ matrix.group }})", "60", [
+            checkout(), policy(), setup_go(), parser(),
             {"name": "Test contract group", "id": "python_contracts", "timeout-minutes": "40",
              "if": after("parser"), "env": {"GROUP": "${{ matrix.group }}"}, "shell": SHELL,
              "run": '"$RUNNER_TEMP/wp9-python/bin/python" scripts/run-python-contracts.py --group "$GROUP"'}],
