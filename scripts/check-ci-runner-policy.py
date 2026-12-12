@@ -1,12 +1,24 @@
 #!/usr/bin/env python3
-"""Fail-closed reader for the two reviewed workflows' block YAML subset.
+"""Fail-closed policy for the repository's GitHub Actions workflows.
 
-No third-party YAML package is guaranteed on the self-hosted CI runner. This is
-intentionally NOT a general YAML parser: two-space block mappings/sequences,
-plain keys, single-line scalars, simple flow lists and block scalars only.
-Quoted keys, escapes, flow mappings, tags, anchors, aliases, merge keys,
-duplicate keys and multiline plain/quoted scalars are rejected, even if guarded.
-Read the whole document so unsupported syntax cannot hide a job or trigger.
+CI runs only on GitHub-hosted runners (see the CI layout document). Two
+layers apply:
+
+1. Generic invariants, checked on every workflow file: hosted runner labels
+   only and no self-hosted label anywhere, no pull_request_target, no secrets
+   in pull_request workflows, GitHub-owned actions pinned by full commit SHA
+   with a version comment, top-level contents: read, no expression
+   interpolation into run scripts, persist-credentials: false on checkout,
+   per-ref cancellation of superseded pull request runs, job timeouts.
+2. The exact reviewed contract of ci.yml, so any workflow change also needs a
+   matching, reviewed change to this file.
+
+No third-party YAML package is required. The reader below is intentionally
+NOT a general YAML parser: two-space block mappings/sequences, plain keys,
+single-line scalars, simple flow lists and block scalars only. Quoted keys,
+escapes, flow mappings, tags, anchors, aliases, merge keys, duplicate keys and
+multiline plain/quoted scalars are rejected, even if guarded. Read the whole
+document so unsupported syntax cannot hide a job or trigger.
 """
 
 import hashlib
@@ -15,6 +27,7 @@ import re
 import stat
 import sys
 from pathlib import Path
+
 
 
 class PolicyError(ValueError):
@@ -98,10 +111,15 @@ class BlockYAML:
             if following and following[0] > indent:
                 return self.block(indent + 2)
             return None
-        if re.fullmatch(r"[>|][+-]? *(?:#.*)?", text):
+        block = re.fullmatch(r"([>|])([+-]?) *(?:#.*)?", text)
+        if block:
             # Preserve block contents as text; the guard matcher permits only
             # whitespace between expression tokens, for both | and > styles.
             # Never scan shell block contents for YAML keys or strip comments.
+            # Chomping follows YAML: the default (clip) keeps one final line
+            # break, which GitHub sees, e.g. as text after a ${{ }} condition.
+            if block[2] == "+":
+                self.fail("keep chomping (|+ or >+) is not supported")
             content = []
             content_indent = None
             while self.pos < len(self.lines):
@@ -118,7 +136,10 @@ class BlockYAML:
                 else:
                     content.append("")
                 self.pos += 1
-            return Scalar("\n".join(content), style=text[0])
+            while content and not content[-1]:
+                content.pop()
+            value = "\n".join(content) + ("\n" if content and not block[2] else "")
+            return Scalar(value, style=text[0])
         return self.scalar(text)
 
     def mapping(self, indent, first=None):
@@ -165,66 +186,180 @@ class BlockYAML:
         return result
 
 
-# Expressions are compared as tokens, preserving whitespace inside quoted strings.
-# This is an allowlist of reviewed syntax, not an Actions expression interpreter.
-TRUST_GUARD = """contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
-contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
-((github.event_name == 'pull_request' &&
-github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
-github.event.pull_request.base.repo.full_name == github.repository &&
-github.event.pull_request.author_association == 'OWNER') ||
-(github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-github.event_name == 'workflow_dispatch')"""
-ACTIVE_GUARD = "always() && (" + TRUST_GUARD + ")"
-HEAVY_GUARD = ACTIVE_GUARD + " && needs.light.outputs.full != 'false'"
-MANUAL_NAME = "Runner reset acceptance"
-MANUAL_FILE = "runner-reset-acceptance.yml"
-WORKFLOW_NAMES = {"ci.yml": "CI", MANUAL_FILE: MANUAL_NAME}
-MANUAL_GUARD = (ACTIVE_GUARD + " && github.event_name == 'workflow_dispatch' && "
-                "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)")
-MANUAL_INPUTS = {
-    "phase": {
-        "description": "Acceptance phase (hold admission until reset before second)",
-        "required": "true", "type": "choice",
-        "options": ["first", "second", "failed-first", "cancel-first"],
-    },
-    "markers": {
-        "description": "For second only, copy the exact comma list from the first job summary",
-        "required": "false", "type": "string", "default": "",
-    },
-}
-# Pin the normalized literal script independently of the file being checked.
-# Blacklisting spellings alone cannot reject indirect shell expansion or a
-# replacement probe that hides reset failures. Script changes require review
-# and an explicit update to this digest; never derive it from workflow input.
-MANUAL_SCRIPT_SHA256 = "9aa439c19df61183c4cecbaf6cfadc12aec76435788e570a136f77181447109e"
-ROOT_KEYS = {"name", "on", "permissions", "concurrency", "jobs"}
-JOB_KEYS = {"name", "needs", "if", "runs-on", "permissions", "env",
-            "steps", "timeout-minutes"}
-# Names and steps are exact contracts tied to the executed scope.
-# The retired Store/Session race scope requires a supported-platform decision.
-JOB_NAMES = {
-    "light": "CI scope and light checks",
-    "event": "Hermes profile structure and UI",
-    "go": "Go build, vet and test",
-    "race": "Go race detector (ops, bridge and scorer packages)",
-    "python-contracts": "Python and offline provisioning contracts",
-}
-WORKERS = set(JOB_NAMES)
-HEAVY = WORKERS - {"light", "event"}
-SCOPE_OUTPUTS = {"full": "${{ steps.decide.outputs.full }}"}
-RUNNERS = (["self-hosted", "Linux", "X64"], ["self-hosted", "homelab-selfhosted"])
+def require(condition, message):
+    if not condition:
+        raise PolicyError(message)
 
 
-# These are reviewed execution contracts, independent of the workflow at runtime.
-# Pin required commands, order, action inputs and environment VALUES as well as
-# keys: deleting a test or changing its scope must not leave a green policy check.
-def after_success(step):
-    return f"always() && steps.{step}.outcome == 'success'"
+def strings(value):
+    if isinstance(value, dict):
+        for child in value.values():
+            yield from strings(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from strings(child)
+    elif isinstance(value, str):
+        yield value
 
 
+# ---------------------------------------------------------------------------
+# Layer 1: generic invariants for every workflow file.
+
+HOSTED_LABELS = frozenset({"ubuntu-24.04"})
+ALLOWED_EVENTS = frozenset({"push", "pull_request", "workflow_dispatch"})
+ALLOWED_ACTION_OWNERS = frozenset({"actions"})
+ACTION_REF = re.compile(r"([A-Za-z0-9_.-]+)/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}")
+USES_LINE = re.compile(r"^ *(?:- +)?uses: +(\S+)(.*)$")
+VERSION_COMMENT = re.compile(r" +# v[0-9]+(?:\.[0-9]+)*$")
+PR_CANCEL = "${{ github.event_name == 'pull_request' }}"
+# Reusable workflows, inherited secrets, containers, services and
+# environments widen what a job can reach; ignored failures hide results.
+FORBIDDEN_JOB_KEYS = frozenset({"uses", "secrets", "container", "services",
+                                "environment", "continue-on-error"})
+MAX_JOB_MINUTES = 60
+EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+SECRET_EXPRESSION = re.compile(r"\bsecrets\b|\bgithub\s*\.\s*token\b|\bgithub\s*\[", re.I)
+PIPE_TO_SHELL = re.compile(r"\|\s*(?:sudo\s+)?(?:\S*/)?(?:ba|da|z|k)?sh\b")
+
+
+def literal_minutes(value, limit):
+    return (isinstance(value, str) and re.fullmatch(r"[1-9][0-9]*", value) is not None
+            and int(value) <= limit)
+
+
+def check_run_scripts(value):
+    """Reject privilege/system-package tokens before contract comparison.
+
+    This is deliberately conservative, including comments and quoted arguments.
+    Join continuations and strip quote/escape characters to expose shell word
+    concatenation. This is not a shell interpreter: the exact contract below
+    remains mandatory for indirect expansion, encoding and every other change.
+    No rejected script or matched value is printed.
+    """
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key == "run" and isinstance(child, str):
+                joined = re.sub(r"\\\r?\n", "", child)
+                unquoted = joined.translate(str.maketrans("", "", "'\"\\"))
+                for script in (child, unquoted):
+                    require(not re.search(r"\b(?:sudo|su|apt(?:-get)?|dpkg|snap|doas|pkexec)\b", script, re.I),
+                            "run scripts forbid privilege escalation or system package installation")
+            check_run_scripts(child)
+    elif isinstance(value, list):
+        for child in value:
+            check_run_scripts(child)
+
+
+# Conditions on who opened or triggered a run would skip the checks of pull
+# requests from forks and fail the required check for every outside contributor.
+WHO_CONDITION = re.compile(r"\b(?:github\s*\.\s*(?:actor|triggering_actor|event\s*\.\s*sender)"
+                           r"|author_association|head\s*\.\s*repo|CI_TRUSTED_ACTORS)\b")
+
+
+def check_condition(job, value):
+    require(not (isinstance(value, str) and WHO_CONDITION.search(value)),
+            "job {}: conditions must not depend on who opened or triggered the run".format(job))
+    # Text outside ${{ }} (even a final line break from a | block) turns the
+    # condition into a non-empty string, which GitHub evaluates as true.
+    if isinstance(value, str) and "${{" in value:
+        require(re.fullmatch(r"\$\{\{.*\}\}", value, re.S) is not None,
+                "job {}: a condition with ${{{{ }}}} must have no text around it".format(job))
+
+
+def check_step(job, step):
+    require(isinstance(step, dict), "job {}: step must be a mapping".format(job))
+    check_condition(job, step.get("if"))
+    require("continue-on-error" not in step, "job {}: steps must not ignore failures".format(job))
+    if "timeout-minutes" in step:
+        require(literal_minutes(step["timeout-minutes"], MAX_JOB_MINUTES),
+                "job {}: step timeout must be a literal number of minutes".format(job))
+    if "uses" in step:
+        uses = step["uses"]
+        match = ACTION_REF.fullmatch(uses) if isinstance(uses, str) else None
+        require(match is not None and match[1] in ALLOWED_ACTION_OWNERS,
+                "job {}: actions must be GitHub-owned and pinned by full commit SHA".format(job))
+        if uses.startswith("actions/checkout@"):
+            options = step.get("with")
+            require(isinstance(options, dict) and options.get("persist-credentials") == "false",
+                    "job {}: checkout must set persist-credentials: false".format(job))
+    if "run" in step:
+        script = step["run"]
+        # Event data, refs and matrix values reach scripts only through env.
+        require(isinstance(script, str) and "${{" not in script,
+                "job {}: run scripts must read expression values from env, never interpolate them".format(job))
+        joined = re.sub(r"\\\r?\n", "", script)
+        for text in (joined, joined.translate(str.maketrans("", "", "'\"\\"))):
+            require(not PIPE_TO_SHELL.search(text),
+                    "job {}: run scripts must not pipe downloaded content into a shell".format(job))
+
+
+def check_invariants(workflow, text):
+    require(isinstance(workflow, dict), "workflow must be a mapping")
+    # Not even a comment, label or expression may name a self-hosted runner.
+    require("self-hosted" not in text.lower(), "workflows must not name a self-hosted runner")
+    events = workflow.get("on")
+    require(isinstance(events, dict) and events and set(events) <= ALLOWED_EVENTS,
+            "triggers are limited to push, pull_request and workflow_dispatch")
+    require(workflow.get("permissions") == {"contents": "read"},
+            "top-level permissions must be exactly contents: read")
+    if "pull_request" in events:
+        concurrency = workflow.get("concurrency")
+        require(isinstance(concurrency, dict) and concurrency.get("cancel-in-progress") == PR_CANCEL
+                and "github.ref" in str(concurrency.get("group", "")),
+                "pull request runs need a per-ref concurrency group that cancels superseded runs")
+        for value in strings(workflow):
+            for body in EXPRESSION.findall(value):
+                require(not SECRET_EXPRESSION.search(body),
+                        "workflows triggered by pull_request must not reference secrets or the token")
+    jobs = workflow.get("jobs")
+    require(isinstance(jobs, dict) and jobs, "workflow needs at least one job")
+    for name, job in jobs.items():
+        require(isinstance(job, dict), "job {}: must be a mapping".format(name))
+        check_condition(name, job.get("if"))
+        require(not FORBIDDEN_JOB_KEYS & set(job),
+                "job {}: reusable workflows, secrets, containers, services, environments "
+                "and ignored failures are not allowed".format(name))
+        require(job.get("permissions", {"contents": "read"}) == {"contents": "read"},
+                "job {}: permissions may not exceed contents: read".format(name))
+        runner = job.get("runs-on")
+        require(isinstance(runner, str) and runner in HOSTED_LABELS,
+                "job {}: runs-on must be a literal pinned GitHub-hosted label".format(name))
+        require(literal_minutes(job.get("timeout-minutes"), MAX_JOB_MINUTES),
+                "job {}: timeout-minutes must be a literal from 1 to {}".format(name, MAX_JOB_MINUTES))
+        steps = job.get("steps")
+        require(isinstance(steps, list) and steps, "job {}: steps are required".format(name))
+        for step in steps:
+            check_step(name, step)
+    # Version comments are not part of the parsed data; read the raw lines.
+    for number, line in enumerate(text.replace("\r\n", "\n").split("\n"), 1):
+        match = USES_LINE.match(line)
+        if match:
+            require(VERSION_COMMENT.search(match[2]) is not None,
+                    "line {}: pinned actions need a version comment such as '# v4.4.0'".format(number))
+
+
+# ---------------------------------------------------------------------------
+# Layer 2: the exact reviewed contract of ci.yml.
+
+RUNNER = "ubuntu-24.04"
+CHECKOUT = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
+SETUP_GO = "actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff"
+SETUP_NODE = "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020"
+GO_VERSION = "1.24.11"
+NODE_VERSION = "22.23.3"
 SHELL = '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
 SUBMITTED_REF = '${{ github.event.pull_request.head.sha || github.sha }}'
+HEAVY_IF = "needs.scope.outputs.full != 'false'"
+GO_TEST_SHARDS = ["1", "2", "3"]
+PYTHON_GROUPS = ["1", "2", "3", "4"]
+
+
+def after(step):
+    # Independent checks keep running after an unrelated failure, but never
+    # after cancellation, and never without their own prerequisite.
+    return "!cancelled() && steps.{}.outcome == 'success'".format(step)
+
+
 HISTORY_REFS_SCRIPT = r'''# Remember graft overrides before clearing every inherited Git setting.
 inherited_grafts=${GIT_GRAFT_FILE+x}
 while IFS= read -r v; do
@@ -278,7 +413,7 @@ full=true
 inert() {
   case "$1" in
     docs/evals/*|docs/runbooks/*|docs/provisioning/*) return 1 ;;
-    docs/*|README.md|AGENTS.md|CLAUDE.md|GEMINI.md|CONTRIBUTING.md|REVIEW.md|SECURITY.md|LICENSE) return 0 ;;
+    docs/*|README.md|README.zh-CN.md|README.zh-TW.md|README.ja.md|README.ko.md|AGENTS.md|CLAUDE.md|GEMINI.md|CONTRIBUTING.md|REVIEW.md|SECURITY.md|LICENSE) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -329,126 +464,78 @@ case "$EVENT_NAME" in
 esac
 printf 'full=%s\n' "$full" >> "$GITHUB_OUTPUT"'''
 
-REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
-         'with': {'persist-credentials': 'false'}},
-        {'name': 'Check self-hosted runner trust policy',
-         'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
-         'run': '/bin/bash -p scripts/check-ci-runner-policy.sh'},
-        {'uses': 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff',
-         'id': 'go_setup',
-         'with': {'go-version': '1.24.11', 'cache': 'true'}},
-        {'name': 'Check OpenSSH test dependencies',
-         'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
-         'run': 'case "${GITHUB_WORKSPACE:-}" in\n'
-                "  *$'\\n'*|*$'\\r'*)\n"
-                "    printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE contains a newline or carriage return.\\n' >&2\n"
-                '    exit 1\n'
-                '    ;;\n'
-                '  /*) ;;\n'
-                '  *)\n'
-                "    printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE must name an absolute directory.\\n' >&2\n"
-                '    exit 1\n'
-                '    ;;\n'
-                'esac\n'
-                '# Suppress the output delimiter; the sentinel preserves path bytes in Bash.\n'
-                '# Append it only on resolver success so printf cannot mask a readlink failure.\n'
-                'if ! workspace=$(/usr/bin/readlink -e -n -- "$GITHUB_WORKSPACE" && printf x); then\n'
-                "  printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE could not be resolved.\\n' >&2\n"
-                '  exit 1\n'
-                'fi\n'
-                'workspace=${workspace%x}\n'
-                'case "$workspace" in\n'
-                "  *$'\\n'*|*$'\\r'*)\n"
-                "    printf 'Cannot check OpenSSH dependencies: resolved GITHUB_WORKSPACE contains a newline or carriage return.\\n' >&2\n"
-                '    exit 1\n'
-                '    ;;\n'
-                'esac\n'
-                'if [ ! -d "$workspace" ]; then\n'
-                "  printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE must resolve to an existing directory.\\n' >&2\n"
-                '  exit 1\n'
-                'fi\n'
-                'for tool in ssh ssh-keygen; do\n'
-                '  if ! resolved=$(/usr/bin/readlink -e -n -- "/usr/bin/$tool" && printf x); then\n'
-                '    printf \'Missing test dependency: /usr/bin/%s could not be resolved; runner image must provide openssh-client.\\n\' "$tool" >&2\n'
-                '    exit 1\n'
-                '  fi\n'
-                '  resolved=${resolved%x}\n'
-                '  case "$resolved" in\n'
-                "    *$'\\n'*|*$'\\r'*)\n"
-                '      printf \'Invalid test dependency: /usr/bin/%s resolves to a path containing a newline or carriage return; runner image must provide openssh-client.\\n\' "$tool" >&2\n'
-                '      exit 1\n'
-                '      ;;\n'
-                '  esac\n'
-                '  if [ ! -f "$resolved" ] || [ ! -x "$resolved" ]; then\n'
-                '    printf \'Missing or non-executable test dependency: /usr/bin/%s must resolve to an executable regular file; runner image must provide openssh-client.\\n\' "$tool" >&2\n'
-                '    exit 1\n'
-                '  fi\n'
-                '  case "$resolved" in\n'
-                '    "$workspace"|"${workspace%/}/"*)\n'
-                '      printf \'Invalid test dependency: /usr/bin/%s resolves inside GITHUB_WORKSPACE; runner image must provide openssh-client outside the workspace.\\n\' "$tool" >&2\n'
-                '      exit 1\n'
-                '      ;;\n'
-                '    /*) ;;\n'
-                '    *)\n'
-                '      printf \'Invalid test dependency: /usr/bin/%s must resolve to an absolute path.\\n\' "$tool" >&2\n'
-                '      exit 1\n'
-                '      ;;\n'
-                '  esac\n'
-                'done'},
-        {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}', 'run': 'go build ./...'},
-        {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}', 'run': 'go vet ./...'},
-        {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
-         'timeout-minutes': '20',
-         'run': 'umask 022\ngo test -p 4 ./... -count=1'},
-        {'name': 'Test supported packages with umask 077',
-         'if': after_success('go_setup'),
-         'timeout-minutes': '11',
-         'run': 'umask 077\n'
-                'go test ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge '
-                './cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 '
-                '-timeout=10m',
-         'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'}],
- 'race': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
-  'with': {'persist-credentials': 'false'}},
- {'name': 'Check self-hosted runner trust policy',
-  'run': '/bin/bash -p scripts/check-ci-runner-policy.sh',
-  'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
- {'uses': 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff',
-  'with': {'cache': 'true', 'go-version': '1.24.11'}},
- {'name': 'Run bounded ops, bridge and scorer race suite',
-  'run': 'go test -race ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge '
-         './cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 '
-         '-timeout=25m',
-  'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'}],
- 'light': [
-        {"uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
-         "with": {"ref": SUBMITTED_REF,
-                  "fetch-depth": "0", "persist-credentials": "false"}},
-        {"name": "Check self-hosted runner trust policy", "id": "trust", "shell": SHELL,
-         "run": "/bin/bash -p scripts/check-ci-runner-policy.sh"},
-        {"name": "Decide full or light suite", "id": "decide",
-         "timeout-minutes": "3",
-         "env": {"EVENT_NAME": "${{ github.event_name }}", "BASE_REF": "${{ github.base_ref }}"},
-         "shell": SHELL, "run": SCOPE_SCRIPT},
-        {'uses': 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff',
-         'id': 'scanner_go',
-         'if': after_success('trust'),
-         'timeout-minutes': '3',
-         'with': {'go-version': '1.24.11', 'cache': 'false'}},
-        {'name': 'Install pinned secret scanner',
-         'id': 'scanner_install',
-         'if': after_success('scanner_go'),
-         'timeout-minutes': '8',
-         'shell': SHELL,
-         'run': 'go install github.com/zricethezav/gitleaks/v8@v8.30.1'},
-        {'name': 'Scan submitted commit range',
-         'if': after_success('scanner_install'),
-         'timeout-minutes': '5',
-         'env': {'EVENT_NAME': '${{ github.event_name }}',
-                 'PUSH_BEFORE': '${{ github.event.before }}',
-                 'BASE_REF': '${{ github.base_ref }}'},
-         'shell': SHELL,
-         'run': HISTORY_REFS_SCRIPT + r'''head_id=$(commit_id HEAD) || exit 1
+OPENSSH_SCRIPT = r'''case "${GITHUB_WORKSPACE:-}" in
+  *$'\n'*|*$'\r'*)
+    printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE contains a newline or carriage return.\n' >&2
+    exit 1
+    ;;
+  /*) ;;
+  *)
+    printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE must name an absolute directory.\n' >&2
+    exit 1
+    ;;
+esac
+# Suppress the output delimiter; the sentinel preserves path bytes in Bash.
+# Append it only on resolver success so printf cannot mask a readlink failure.
+if ! workspace=$(/usr/bin/readlink -e -n -- "$GITHUB_WORKSPACE" && printf x); then
+  printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE could not be resolved.\n' >&2
+  exit 1
+fi
+workspace=${workspace%x}
+case "$workspace" in
+  *$'\n'*|*$'\r'*)
+    printf 'Cannot check OpenSSH dependencies: resolved GITHUB_WORKSPACE contains a newline or carriage return.\n' >&2
+    exit 1
+    ;;
+esac
+if [ ! -d "$workspace" ]; then
+  printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE must resolve to an existing directory.\n' >&2
+  exit 1
+fi
+for tool in ssh ssh-keygen; do
+  if ! resolved=$(/usr/bin/readlink -e -n -- "/usr/bin/$tool" && printf x); then
+    printf 'Missing test dependency: /usr/bin/%s could not be resolved; runner image must provide openssh-client.\n' "$tool" >&2
+    exit 1
+  fi
+  resolved=${resolved%x}
+  case "$resolved" in
+    *$'\n'*|*$'\r'*)
+      printf 'Invalid test dependency: /usr/bin/%s resolves to a path containing a newline or carriage return; runner image must provide openssh-client.\n' "$tool" >&2
+      exit 1
+      ;;
+  esac
+  if [ ! -f "$resolved" ] || [ ! -x "$resolved" ]; then
+    printf 'Missing or non-executable test dependency: /usr/bin/%s must resolve to an executable regular file; runner image must provide openssh-client.\n' "$tool" >&2
+    exit 1
+  fi
+  case "$resolved" in
+    "$workspace"|"${workspace%/}/"*)
+      printf 'Invalid test dependency: /usr/bin/%s resolves inside GITHUB_WORKSPACE; runner image must provide openssh-client outside the workspace.\n' "$tool" >&2
+      exit 1
+      ;;
+    /*) ;;
+    *)
+      printf 'Invalid test dependency: /usr/bin/%s must resolve to an absolute path.\n' "$tool" >&2
+      exit 1
+      ;;
+  esac
+done'''
+
+
+GITLEAKS_SCRIPT = r'''# Download the pinned release and verify it before extracting anything.
+version=8.30.1
+sha256=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+dir=$RUNNER_TEMP/gitleaks
+mkdir -p -- "$dir"
+curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 3 \
+  --output "$dir/gitleaks.tar.gz" \
+  "https://github.com/gitleaks/gitleaks/releases/download/v$version/gitleaks_${version}_linux_x64.tar.gz"
+printf '%s  %s\n' "$sha256" "$dir/gitleaks.tar.gz" | sha256sum --check --strict -
+tar -xzf "$dir/gitleaks.tar.gz" -C "$dir" gitleaks
+[ "$("$dir/gitleaks" version)" = "$version" ]
+printf '%s\n' "$dir" >> "$GITHUB_PATH"'''
+
+SCAN_SCRIPT = HISTORY_REFS_SCRIPT + r'''head_id=$(commit_id HEAD) || exit 1
 case "$EVENT_NAME" in
   pull_request)
     plain_branch "$BASE_REF" || exit 1
@@ -473,126 +560,57 @@ case "$EVENT_NAME" in
     ;;
   *) exit 1 ;;
 esac
-gitleaks git --redact --no-banner --log-opts="$range" --gitleaks-ignore-path=.github/workflows/.gitleaksignore .'''},
-        {'name': 'Check repository public hygiene',
-         'if': after_success('trust'),
-         'timeout-minutes': '3',
-         'shell': SHELL,
-         'run': 'bash scripts/check-public-hygiene.sh'},
-        {'name': 'Check pull request commit identity',
-         'if': after_success('trust') + " && github.event_name == 'pull_request'",
-         'timeout-minutes': '3',
-         'env': {'BASE_REF': '${{ github.base_ref }}'},
-         'shell': SHELL,
-         'run': HISTORY_REFS_SCRIPT + r'''plain_branch "$BASE_REF" || exit 1
+gitleaks git --redact --no-banner --log-opts="$range" --gitleaks-ignore-path=.github/workflows/.gitleaksignore .'''
+
+IDENTITY_SCRIPT = HISTORY_REFS_SCRIPT + r'''plain_branch "$BASE_REF" || exit 1
 base_id=$(commit_id "refs/remotes/origin/$BASE_REF") || exit 1
 head_id=$(commit_id HEAD) || exit 1
 range="$base_id..$head_id"
-bash scripts/check-commit-identity.sh "$range"'''}],
- 'event': [
-        {'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
-         'timeout-minutes': '5',
-         'with': {'persist-credentials': 'false'}},
-        {'name': 'Check self-hosted runner trust policy',
-         'id': 'trust',
-         'shell': SHELL, 'run': '/bin/bash -p scripts/check-ci-runner-policy.sh'},
-        {'name': 'Install pinned test parser',
-         'id': 'profile_parser',
-         'if': after_success('trust'),
-         'timeout-minutes': '3',
-         'run': 'python3 -m venv "$RUNNER_TEMP/wp9-python"\n'
-                '"$RUNNER_TEMP/wp9-python/bin/python" -m pip install '
-                '--disable-pip-version-check -r tests/requirements.txt',
-         'shell': SHELL},
-        {'name': 'Validate Hermes template structure and synthetic artifacts',
-         'if': after_success('profile_parser'),
-         'timeout-minutes': '2',
-         'run': '"$RUNNER_TEMP/wp9-python/bin/python" tests/profiles/validate_templates.py',
-         'shell': SHELL},
-        {'uses': 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020',
-         'id': 'ui_node',
-         'if': after_success('trust'),
-         'with': {'node-version': '22',
-                  'cache': 'npm',
-                  'cache-dependency-path': 'ui/package-lock.json'}},
-        {'shell': SHELL, 'working-directory': 'ui', 'id': 'ui_dependencies',
-         'timeout-minutes': '5',
-         'if': after_success('ui_node'), 'run': 'npm ci --no-audit --no-fund'},
-        {'shell': SHELL, 'working-directory': 'ui', 'timeout-minutes': '4',
-         'if': after_success('ui_dependencies'), 'run': 'npm test -- --run'},
-        {'shell': SHELL, 'working-directory': 'ui', 'timeout-minutes': '5',
-         'if': after_success('ui_dependencies'), 'run': 'npm run build'}],
- 'python-contracts': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
-                       'with': {'persist-credentials': 'false'}},
-                      {'name': 'Check self-hosted runner trust policy',
-                       'run': '/bin/bash -p scripts/check-ci-runner-policy.sh',
-                       'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
-                      {'name': 'Install pinned test parser',
-                       'run': 'python3 -m venv "$RUNNER_TEMP/wp9-python"\n'
-                              '"$RUNNER_TEMP/wp9-python/bin/python" -m pip install '
-                              '--disable-pip-version-check -r tests/requirements.txt',
-                       'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
-                      {'name': 'Test ci contracts',
-                       'run': '"$RUNNER_TEMP/wp9-python/bin/python" scripts/run-python-contracts.py',
-                       'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'}]}
+bash scripts/check-commit-identity.sh "$range"'''
 
-# One acquisition carries the entire run. These logical stage templates retain
-# the reviewed scripts; composition below pins every guard, action and outcome.
-TOOLCHAIN_SCRIPT = r'''# The baseline must contain the exact toolcache entry; never fall back to download.
-cache=${RUNNER_TOOL_CACHE:?runner toolcache required}
-[ -f "$cache/go/1.24.11/x64.complete" ]
-[ "$("$cache/go/1.24.11/x64/bin/go" version)" = 'go version go1.24.11 linux/amd64' ]'''
-HEAVY_STEP = " && steps.decide.outputs.full != 'false'"
+PARSER_SCRIPT = '''python3 -m venv "$RUNNER_TEMP/wp9-python"
+"$RUNNER_TEMP/wp9-python/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r tests/requirements.txt'''
 
+GO_TEST_SCRIPT = r'''umask 022
+# Measured package groups. The last shard runs every package not listed here,
+# so a new package is always tested; a listed package must still exist.
+groups=(
+  'internal/store'
+  'internal/orchestrator internal/sessionruntime'
+)
+case "$SHARD" in
+  1|2|3) ;;
+  *) exit 1 ;;
+esac
+module=$(go list -m)
+mapfile -t packages < <(go list ./...)
+[ "${#packages[@]}" -gt 0 ] || exit 1
+listed=' '
+for group in "${groups[@]}"; do
+  for relative in $group; do
+    printf '%s\n' "${packages[@]}" | grep -qxF -- "$module/$relative" || exit 1
+    listed+="$module/$relative "
+  done
+done
+selected=()
+if [ "$SHARD" -le "${#groups[@]}" ]; then
+  for relative in ${groups[SHARD - 1]}; do
+    selected+=("$module/$relative")
+  done
+else
+  for package in "${packages[@]}"; do
+    case "$listed" in
+      *" $package "*) ;;
+      *) selected+=("$package") ;;
+    esac
+  done
+fi
+[ "${#selected[@]}" -gt 0 ] || exit 1
+go test -p 4 -count=1 "${selected[@]}"'''
 
-def single_run_steps():
-    from copy import deepcopy
-    steps = []
-    def add(stage, index, ident, guard, timeout=None):
-        step = deepcopy(REVIEWED_STEPS[stage][index])
-        step.update(id=ident, **{'if': guard})
-        if timeout is not None:
-            step['timeout-minutes'] = str(timeout)
-        steps.append(step)
-        return step
+UMASK_PACKAGES = ('./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge '
+                  './cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score')
 
-    add('light', 0, 'submitted', '${{ ' + ACTIVE_GUARD + ' }}', 5)
-    add('light', 1, 'trust', after_success('submitted'), 3)
-    add('light', 2, 'decide', after_success('trust'))
-    steps.append({'name': 'Require baked Go toolchain', 'id': 'toolchain',
-                  'if': after_success('trust'), 'timeout-minutes': '1',
-                  'shell': SHELL, 'run': TOOLCHAIN_SCRIPT})
-    setup = add('light', 3, 'scanner_go', after_success('toolchain'))
-    setup['with'].update({'cache': 'true', 'check-latest': 'false'})
-    add('light', 4, 'scanner_install', after_success('scanner_go'))
-    add('light', 5, 'scan', after_success('scanner_install'))
-    add('light', 6, 'hygiene', after_success('trust'))
-    add('light', 7, 'identity', after_success('trust') + " && github.event_name == 'pull_request'")
-    # Head-only history checks precede a fresh checkout of the event merge.
-    add('event', 0, 'merge_checkout', after_success('trust'), 5)
-    add('event', 1, 'merge_trust', after_success('merge_checkout'), 3)
-    add('event', 2, 'profile_parser', after_success('merge_trust'))
-    add('event', 3, 'profile', after_success('profile_parser'))
-    # Longest suite first; all remaining work is in-process step scheduling.
-    add('python-contracts', 3, 'python_contracts', after_success('profile_parser') + HEAVY_STEP, 30)
-    go_guard = after_success('merge_trust') + " && steps.scanner_go.outcome == 'success'" + HEAVY_STEP
-    add('go', 3, 'openssh', go_guard, 1)
-    build_guard = go_guard + " && steps.openssh.outcome == 'success'"
-    for index, ident, timeout in ((4, 'go_build', 5), (5, 'go_vet', 5),
-                                  (6, 'go_test', 20), (7, 'go_umask', 11)):
-        add('go', index, ident, build_guard, timeout)
-    add('race', 3, 'race', build_guard, 30)
-    add('event', 4, 'ui_node', after_success('merge_trust'), 5)
-    add('event', 5, 'ui_dependencies', after_success('ui_node'))
-    add('event', 6, 'ui_test', after_success('ui_dependencies'))
-    add('event', 7, 'ui_build', after_success('ui_dependencies'))
-    return steps
-
-
-CI_STEPS = single_run_steps()
-HEAVY_IDS = ('python_contracts', 'openssh', 'go_build', 'go_vet', 'go_test', 'go_umask', 'race')
-RESULT_ENV = {step['id'].upper(): '${{ steps.' + step['id'] + '.outcome }}' for step in CI_STEPS}
-RESULT_ENV.update(FULL='${{ steps.decide.outputs.full }}', EVENT_NAME='${{ github.event_name }}')
 RESULT_SCRIPT = r'''failed=0
 check() {
   local name=$1 value=$2 optional=$3
@@ -602,228 +620,253 @@ check() {
   esac
   case "$value" in
     failure) printf '%s: failed\n' "$name" >&2 ;;
-    cancelled) printf '%s: cancelled after job acquisition\n' "$name" >&2 ;;
+    cancelled) printf '%s: cancelled\n' "$name" >&2 ;;
     skipped|'') printf '%s: not started or prerequisite unavailable\n' "$name" >&2 ;;
     *) printf '%s: invalid result\n' "$name" >&2 ;;
   esac
   failed=1
 }
-case "$FULL" in true|false) ;; *) failed=1 ;; esac
-for name in SUBMITTED TRUST DECIDE TOOLCHAIN SCANNER_GO SCANNER_INSTALL SCAN HYGIENE MERGE_CHECKOUT MERGE_TRUST PROFILE_PARSER PROFILE UI_NODE UI_DEPENDENCIES UI_TEST UI_BUILD; do
+for name in SCOPE HISTORY UI; do
   check "$name" "${!name}" no
 done
+# Only an explicit docs-only decision from a successful scope job lets the
+# heavy jobs be skipped; anything else requires all of them to succeed.
 optional=no
-case "$EVENT_NAME" in
-  pull_request) ;;
-  push|workflow_dispatch) optional=yes ;;
-  *) failed=1 ;;
+case "$SCOPE:$FULL" in
+  success:true) ;;
+  success:false) optional=yes ;;
+  *) printf 'FULL: no valid scope decision\n' >&2; failed=1 ;;
 esac
-check IDENTITY "$IDENTITY" "$optional"
-optional=no
-[ "$FULL" != false ] || optional=yes
-for name in PYTHON_CONTRACTS OPENSSH GO_BUILD GO_VET GO_TEST GO_UMASK RACE; do
+for name in GO GO_TEST RACE PYTHON; do
   check "$name" "${!name}" "$optional"
 done
 [ "$failed" = 0 ]'''
-CI_STEPS.append({'name': 'Require all reviewed step results', 'id': 'result',
-                 'if': 'always()', 'timeout-minutes': '1', 'shell': SHELL,
-                 'env': RESULT_ENV, 'run': RESULT_SCRIPT})
+
+
+def checkout(submitted=False):
+    options = {"persist-credentials": "false"}
+    if submitted:
+        # History checks read the submitted head with full history; build and
+        # test jobs use the default event merge checkout.
+        options.update({"ref": SUBMITTED_REF, "fetch-depth": "0"})
+    return {"uses": CHECKOUT, "id": "checkout", "timeout-minutes": "5", "with": options}
+
+
+def policy():
+    return {"name": "Check CI workflow policy", "id": "policy", "timeout-minutes": "3",
+            "shell": SHELL, "run": "/bin/bash -p scripts/check-ci-runner-policy.sh"}
+
+
+def setup_go():
+    return {"uses": SETUP_GO, "id": "go_setup", "timeout-minutes": "5",
+            "with": {"go-version": GO_VERSION, "check-latest": "false", "cache": "true",
+                     "cache-dependency-path": "go.sum"}}
+
+
+def openssh():
+    return {"name": "Check OpenSSH test dependencies", "id": "openssh", "timeout-minutes": "1",
+            "if": after("go_setup"), "shell": SHELL, "run": OPENSSH_SCRIPT}
+
+
+def parser():
+    return {"name": "Install pinned test parser", "id": "parser", "timeout-minutes": "3",
+            "if": after("policy"), "shell": SHELL, "run": PARSER_SCRIPT}
+
+
+def heavy(name, timeout, steps, **extra):
+    job = {"name": name, "needs": "scope", "if": HEAVY_IF, "runs-on": RUNNER,
+           "timeout-minutes": timeout, "steps": steps}
+    job.update(extra)
+    return job
+
+
+JOB_IDS = ("scope", "history", "ui", "go", "go-test", "race", "python")
+CI_WORKFLOW = {
+    "name": "CI",
+    "on": {"push": {"branches": ["main"]}, "pull_request": None, "workflow_dispatch": None},
+    "permissions": {"contents": "read"},
+    "concurrency": {
+        "group": "${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}",
+        "cancel-in-progress": PR_CANCEL},
+    "env": {"GOFLAGS": "-mod=readonly", "GOTOOLCHAIN": "local"},
+    "jobs": {
+        "scope": {
+            "name": "CI scope", "runs-on": RUNNER, "timeout-minutes": "12",
+            "outputs": {"full": "${{ steps.decide.outputs.full }}"},
+            "steps": [
+                checkout(submitted=True), policy(),
+                {"name": "Decide full or light suite", "id": "decide", "timeout-minutes": "3",
+                 "env": {"EVENT_NAME": "${{ github.event_name }}", "BASE_REF": "${{ github.base_ref }}"},
+                 "shell": SHELL, "run": SCOPE_SCRIPT}]},
+        "history": {
+            "name": "Secrets, hygiene and commit identity", "runs-on": RUNNER, "timeout-minutes": "25",
+            "steps": [
+                checkout(submitted=True), policy(),
+                {"name": "Install pinned secret scanner", "id": "scanner", "timeout-minutes": "3",
+                 "if": after("policy"), "shell": SHELL, "run": GITLEAKS_SCRIPT},
+                {"name": "Scan submitted commit range", "id": "scan", "timeout-minutes": "5",
+                 "if": after("scanner"),
+                 "env": {"EVENT_NAME": "${{ github.event_name }}",
+                         "PUSH_BEFORE": "${{ github.event.before }}",
+                         "BASE_REF": "${{ github.base_ref }}"},
+                 "shell": SHELL, "run": SCAN_SCRIPT},
+                {"name": "Check repository public hygiene", "id": "hygiene", "timeout-minutes": "3",
+                 "if": after("policy"), "shell": SHELL, "run": "bash scripts/check-public-hygiene.sh"},
+                {"name": "Check pull request commit identity", "id": "identity", "timeout-minutes": "3",
+                 "if": after("policy") + " && github.event_name == 'pull_request'",
+                 "env": {"BASE_REF": "${{ github.base_ref }}"},
+                 "shell": SHELL, "run": IDENTITY_SCRIPT}]},
+        "ui": {
+            "name": "Hermes profiles and UI", "runs-on": RUNNER, "timeout-minutes": "35",
+            "steps": [
+                checkout(), policy(), parser(),
+                {"name": "Validate Hermes template structure and synthetic artifacts", "id": "profile",
+                 "timeout-minutes": "2", "if": after("parser"), "shell": SHELL,
+                 "run": '"$RUNNER_TEMP/wp9-python/bin/python" tests/profiles/validate_templates.py'},
+                {"uses": SETUP_NODE, "id": "node", "timeout-minutes": "5", "if": after("policy"),
+                 "with": {"node-version": NODE_VERSION, "check-latest": "false", "cache": "npm",
+                          "cache-dependency-path": "ui/package-lock.json"}},
+                {"name": "Install UI dependencies", "id": "ui_dependencies", "timeout-minutes": "5",
+                 "if": after("node"), "working-directory": "ui", "shell": SHELL,
+                 "run": "npm ci --no-audit --no-fund"},
+                {"name": "Test UI", "id": "ui_test", "timeout-minutes": "5",
+                 "if": after("ui_dependencies"), "working-directory": "ui", "shell": SHELL,
+                 "run": "npm test -- --run"},
+                {"name": "Build UI", "id": "ui_build", "timeout-minutes": "5",
+                 "if": after("ui_dependencies"), "working-directory": "ui", "shell": SHELL,
+                 "run": "npm run build"}]},
+        "go": heavy("Go build, vet and umask 077 packages", "45", [
+            checkout(), policy(), setup_go(), openssh(),
+            {"name": "Build", "id": "go_build", "timeout-minutes": "8", "if": after("openssh"),
+             "shell": SHELL, "run": "go build ./..."},
+            {"name": "Vet", "id": "go_vet", "timeout-minutes": "8", "if": after("openssh"),
+             "shell": SHELL, "run": "go vet ./..."},
+            {"name": "Test supported packages with umask 077", "id": "go_umask", "timeout-minutes": "12",
+             "if": after("openssh"), "shell": SHELL,
+             "run": "umask 077\ngo test " + UMASK_PACKAGES + " -count=1 -timeout=10m"}]),
+        "go-test": heavy("Go test (shard ${{ matrix.shard }})", "45", [
+            checkout(), policy(), setup_go(), openssh(),
+            {"name": "Test package shard with umask 022", "id": "go_test", "timeout-minutes": "30",
+             "if": after("openssh"), "env": {"SHARD": "${{ matrix.shard }}"}, "shell": SHELL,
+             "run": GO_TEST_SCRIPT}],
+            strategy={"fail-fast": "false", "matrix": {"shard": GO_TEST_SHARDS}}),
+        "race": heavy("Go race detector (ops, bridge and scorer packages)", "50", [
+            checkout(), policy(), setup_go(), openssh(),
+            {"name": "Run bounded ops, bridge and scorer race suite", "id": "race", "timeout-minutes": "35",
+             "if": after("openssh"), "shell": SHELL,
+             "run": "go test -race " + UMASK_PACKAGES + " -count=1 -timeout=30m"}]),
+        "python": heavy("Python and offline contracts (group ${{ matrix.group }})", "45", [
+            checkout(), policy(), parser(),
+            {"name": "Test contract group", "id": "python_contracts", "timeout-minutes": "30",
+             "if": after("parser"), "env": {"GROUP": "${{ matrix.group }}"}, "shell": SHELL,
+             "run": '"$RUNNER_TEMP/wp9-python/bin/python" scripts/run-python-contracts.py --group "$GROUP"'}],
+            strategy={"fail-fast": "false", "matrix": {"group": PYTHON_GROUPS}}),
+        "required": {
+            # The single required status check. It never needs a checkout.
+            "name": "CI required result", "needs": list(JOB_IDS), "if": "always()",
+            "runs-on": RUNNER, "timeout-minutes": "5",
+            "steps": [{"name": "Require every job result", "id": "result", "timeout-minutes": "1",
+                       "shell": SHELL,
+                       "env": {"SCOPE": "${{ needs.scope.result }}",
+                               "FULL": "${{ needs.scope.outputs.full }}",
+                               "HISTORY": "${{ needs.history.result }}",
+                               "UI": "${{ needs.ui.result }}",
+                               "GO": "${{ needs.go.result }}",
+                               "GO_TEST": "${{ needs.go-test.result }}",
+                               "RACE": "${{ needs.race.result }}",
+                               "PYTHON": "${{ needs.python.result }}"},
+                       "run": RESULT_SCRIPT}]},
+    },
+}
 
 UNSAFE_ENV = frozenset({"SHELLOPTS", "BASHOPTS", "BASH_ENV", "ENV", "PS4",
                         "PROMPT_COMMAND", "IFS", "LD_PRELOAD", "LD_LIBRARY_PATH"})
 
 
-def needs_list(value):
-    if isinstance(value, str):
-        return [value]
-    require(isinstance(value, list) and all(isinstance(v, str) for v in value),
-            "needs must be a literal job list")
-    require(len(value) == len(set(value)), "duplicate needs")
-    return value
+def normalized(workflow):
+    """Copy the parsed workflow with literal run scripts stripped of edge whitespace."""
+    if isinstance(workflow, dict):
+        result = {}
+        for key, value in workflow.items():
+            if key == "run" and isinstance(value, str):
+                # The reader preserves block newlines; folded run blocks have
+                # different shell semantics (a comment can swallow validation).
+                require(getattr(value, "style", None) != ">", "folded run scripts are unsupported")
+                result[key] = value.strip()
+            else:
+                result[key] = normalized(value)
+        return result
+    if isinstance(workflow, list):
+        return [normalized(value) for value in workflow]
+    return workflow
 
 
-def normalized_steps(steps):
-    require(isinstance(steps, list) and steps, "missing required steps")
-    result = []
-    for step in steps:
-        require(isinstance(step, dict), "step must be a mapping")
-        normalized = dict(step)
-        if "run" in step:
-            require(isinstance(step["run"], str), "run must be a literal script")
-            # The subset reader preserves block newlines; folded run blocks have
-            # different shell semantics (e.g. a comment swallowing validation).
-            require(getattr(step["run"], "style", None) != ">", "folded run scripts are unsupported")
-            normalized["run"] = step["run"].strip()
-        result.append(normalized)
-    return result
+def check(workflow, text=None):
+    """Check one parsed CI workflow against both layers.
 
-
-def require(condition, message):
-    if not condition:
-        raise PolicyError(message)
-
-
-def expression(value):
-    require(isinstance(value, str), "if must be an explicit expression")
-    value = value.strip()
-    if value.startswith("${{") and value.endswith("}}"):
-        value = value[3:-2].strip()
-    tokens = []
-    while value:
-        match = re.match(r"\s*('(?:[^']|'')*'|[A-Za-z_][A-Za-z0-9_.-]*|&&|\|\||==|!=|[(),])", value)
-        require(match is not None, "unsupported expression syntax")
-        tokens.append(match[1])
-        value = value[match.end():].lstrip()
-    return tokens
-
-
-def guarded(value, job):
-    return expression(value) == expression(HEAVY_GUARD if job in HEAVY else ACTIVE_GUARD)
-
-
-def strings(value):
-    if isinstance(value, dict):
-        for child in value.values():
-            yield from strings(child)
-    elif isinstance(value, list):
-        for child in value:
-            yield from strings(child)
-    elif isinstance(value, str):
-        yield value
-
-
-def check_run_scripts(value):
-    """Reject privilege/system-package tokens even before contract comparison.
-
-    This is deliberately conservative, including comments and quoted arguments.
-    Join continuations and strip quote/escape characters to expose shell word
-    concatenation. This is not a shell interpreter: exact script pins below
-    remain mandatory for indirect expansion, encoding and every other change.
-    No rejected script or matched value is printed.
+    Without the raw text, comments cannot be inspected: the self-hosted label
+    rule then covers every key and value, and version comments are skipped.
+    check_file always supplies the text.
     """
-    if isinstance(value, dict):
-        for key, child in value.items():
-            if key == "run" and isinstance(child, str):
-                joined = re.sub(r"\\\r?\n", "", child)
-                unquoted = joined.translate(str.maketrans("", "", "'\"\\"))
-                for script in (child, unquoted):
-                    require(not re.search(r"\b(?:sudo|su|apt(?:-get)?|dpkg|snap|doas|pkexec)\b", script, re.I),
-                            "run scripts forbid privilege escalation or system package installation")
-            check_run_scripts(child)
-    elif isinstance(value, list):
-        for child in value:
-            check_run_scripts(child)
-
-
-def check_runner(fields):
-    """No hosted exception or expression routing: admit only literal label lists."""
-    runner = fields.get("runs-on")
-    require(isinstance(runner, list) and runner in RUNNERS,
-            "runner must use approved explicit self-hosted labels")
-
-
-def check_steps(job, fields):
-    # Equality also rejects unknown step keys, changed conditions, shell changes,
-    # extra environment, action substitutions and setup before policy validation.
-    require(normalized_steps(fields.get("steps")) == REVIEWED_STEPS[job],
-            "job {}: steps must match the reviewed execution/environment contract".format(job))
-
-
-def check_ci(workflow):
     check_run_scripts(workflow)
-    require(isinstance(workflow, dict) and set(workflow) == ROOT_KEYS, "unsupported workflow mapping")
-    require(workflow['name'] == 'CI', 'workflow name must remain CI')
-    require(workflow['permissions'] == {'contents': 'read'}, 'workflow needs only contents: read')
-    require(workflow['on'] == {'push': {'branches': ['main']}, 'pull_request': None, 'workflow_dispatch': None},
-            'triggers must remain main push, pull_request and workflow_dispatch')
-    require(workflow['concurrency'] == {
-        'group': 'ci-${{ github.workflow }}-${{ github.run_id }}', 'cancel-in-progress': 'false'},
-        'unreviewed cancellation grouping')
-    jobs = workflow['jobs']
-    require(isinstance(jobs, dict) and set(jobs) == {'required'}, 'one job per run is required')
-    job = jobs['required']
-    require(set(job) == {'name', 'if', 'runs-on', 'permissions', 'timeout-minutes', 'env', 'steps'},
-            'unreviewed job contract fields')
-    require(job['name'] == 'CI required result' and job['if'] == 'always()', 'required result must always run')
-    check_runner(job)
-    require(job['permissions'] == {'contents': 'read'}, 'job needs only contents: read')
-    require(job['timeout-minutes'] == '180', 'unreviewed job timeout')
-    require(job['env'] == {'GOFLAGS': '-mod=readonly', 'GOTOOLCHAIN': 'local'}, 'unreviewed job environment')
-    # Exact equality covers expressions as well as commands; no submitted
-    # expression, environment value, new step or outcome can escape this pin.
-    require(normalized_steps(job['steps']) == CI_STEPS, 'steps must match the reviewed execution/environment contract')
-
-
-def check_manual(workflow):
-    check_run_scripts(workflow)
-    require(isinstance(workflow, dict) and set(workflow) == {"name", "on", "permissions", "jobs"},
-            "manual workflow must have only the reviewed root fields")
-    require(workflow["name"] == MANUAL_NAME, "manual workflow name must remain fixed")
-    require(workflow["on"] == {"workflow_dispatch": {"inputs": MANUAL_INPUTS}},
-            "manual workflow requires workflow_dispatch only, with the reviewed inputs")
-    require(workflow["permissions"] == {"contents": "read"},
-            "manual workflow needs only contents: read")
-    jobs = workflow["jobs"]
-    require(isinstance(jobs, dict) and set(jobs) == {"acceptance"},
-            "manual workflow must contain only the acceptance job")
-    fields = jobs["acceptance"]
-    require(isinstance(fields, dict) and
-            set(fields) == {"if", "runs-on", "timeout-minutes", "steps"},
-            "manual job must have only the reviewed execution fields")
-    # Preserve CI's guard verbatim as tokens, including its same-repository PR
-    # comparison. The appended clauses deny every non-manual/non-default ref.
-    # No other field may use PR-head, head_ref, secret or credential contexts:
-    # all remaining values are exact literals/contracts, including the script.
-    require(expression(fields["if"]) == expression(MANUAL_GUARD),
-            "manual job requires the exact trust, dispatch and default-branch guards")
-    # The same literal self-hosted selector policy applies to both workflows.
-    check_runner(fields)
-    timeout = fields["timeout-minutes"]
-    require(isinstance(timeout, str) and re.fullmatch(r"(?:[1-9]|1[0-5])", timeout),
-            "manual timeout must be a literal integer from 1 to 15 minutes")
-    steps = normalized_steps(fields["steps"])
-    require(len(steps) == 1 and set(steps[0]) == {"name", "shell", "env", "run"},
-            "manual workflow requires exactly one inline step; actions are forbidden")
-    step = steps[0]
-    require(step["name"] == "Write or verify synthetic reset markers" and
-            step["shell"] == SHELL and
-            step["env"] == {"RESET_PHASE": "${{ inputs.phase }}", "RESET_MARKERS": "${{ inputs.markers }}"},
-            "manual step must match the reviewed name, shell and input environment contract")
-    require(hashlib.sha256(step["run"].encode("utf-8")).hexdigest() == MANUAL_SCRIPT_SHA256,
-            "manual script must match the reviewed reset-marker contract")
-
-
-def check(workflow):
-    if isinstance(workflow, dict) and workflow.get("name") == MANUAL_NAME:
-        check_manual(workflow)
+    if text is None:
+        names = []
+        def collect(value):
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    names.append(str(key))
+                    collect(child)
+            elif isinstance(value, list):
+                for child in value:
+                    collect(child)
+            else:
+                names.append(str(value))
+        collect(workflow)
+        require("self-hosted" not in "\n".join(names).lower(),
+                "workflows must not name a self-hosted runner")
+        check_invariants(workflow, "")
     else:
-        check_ci(workflow)
+        check_invariants(workflow, text)
+    # Exact equality covers expressions as well as commands; no submitted
+    # expression, environment value, new step or job can escape this pin.
+    require(normalized(workflow) == normalized(CI_WORKFLOW),
+            "ci.yml must match the reviewed workflow contract in scripts/check-ci-runner-policy.py")
+
+
+# Test dependency inventory: one exact, hash-pinned line.
+REQUIREMENTS = ("PyYAML==6.0.3"
+                " --hash=sha256:ba1cc08a7ccde2d2ec775841541641e4548226580ab850948cbfda66a1befcdc"
+                " --hash=sha256:0f29edc409a6392443abf94b9cf89ce99889a1dd5376d94316ae5145dfedd5d6"
+                " --hash=sha256:c458b6d084f9b935061bc36216e8a69a7e293a2f1e68bf956dcd9e6cbcd143f5"
+                " --hash=sha256:d76623373421df22fb4cf8817020cbb7ef15c725b9d5e45f17e189bfc384190f")
 
 
 def check_requirements(path):
     # A dependency addition/version change needs the same policy review as a job.
     lines = [line.strip() for line in Path(path).read_text().splitlines()
              if line.strip() and not line.lstrip().startswith("#")]
-    require(lines == ["PyYAML==6.0.3"], "test dependencies must match the exact reviewed parser pin")
+    require(lines == [REQUIREMENTS], "test dependencies must match the exact reviewed, hash-pinned parser")
 
 
-def check_file(path):
+def parse_file(path):
     # lstat rejects links, directories and FIFOs before read_bytes can follow or
     # block on them. Do not filter the inventory by suffix or regular-file type.
     require(stat.S_ISREG(path.lstat().st_mode), "workflow must be a regular file, not a symlink")
-    reader = BlockYAML(path.read_bytes().decode("utf-8"))
+    text = path.read_bytes().decode("utf-8")
+    reader = BlockYAML(text)
     workflow = reader.block()
     require(reader.peek() is None, "unsupported trailing YAML document")
-    check_run_scripts(workflow)
-    expected_name = WORKFLOW_NAMES.get(path.name, "CI")
-    require(isinstance(workflow, dict) and workflow.get("name") == expected_name,
-            "workflow filename must select its own reviewed contract")
-    check(workflow)
+    return workflow, text
 
 
-# Hash pins the complete launcher: selection, concurrency, environment, waiting
-# and failure propagation require the same review as the workflow's inline text.
-PYTHON_CONTRACTS_SHA256 = 'dcd0b9bb06e71951dd24231c6d6d4437c8332dd34c506b8a429a178eae6b59a5'
+def check_file(path):
+    workflow, text = parse_file(path)
+    check(workflow, text)
+
+
+# Hash pins the complete launcher: selection, grouping, concurrency,
+# environment, waiting and failure propagation need the same review as ci.yml.
+PYTHON_CONTRACTS_SHA256 = 'a7d26b8e9e9626cfaf02b56ed3d4d9bac42e777ca29cb68afc9c747c8977f8cd'
 
 
 def check_python_contracts(root):
@@ -838,7 +881,7 @@ def check_python_contracts(root):
     literals = {node.targets[0].id: ast.literal_eval(node.value)
                 for node in ast.parse(source).body if isinstance(node, ast.Assign)
                 and isinstance(node.targets[0], ast.Name)
-                and node.targets[0].id in ('CI_SHARDS', 'SUITE_MODULES')}
+                and node.targets[0].id in ('CI_SHARDS', 'SUITE_MODULES', 'CI_GROUPS')}
     groups = literals['CI_SHARDS']
     inventories = {'ci': tuple(name for group in groups for name in group), **literals['SUITE_MODULES']}
     require(set(inventories) == {'ci', 'profiles', 'provisioning', 'contracts'},
@@ -851,29 +894,83 @@ def check_python_contracts(root):
         require(bool(discovered) and all(count == 1 for count in Counter(modules).values())
                 and set(modules) == discovered,
                 f'{suite} inventory must cover every test module exactly once')
+    # The workflow matrix names exactly the runner's hosted task groups.
+    require([str(i + 1) for i in range(len(literals['CI_GROUPS']))] == PYTHON_GROUPS,
+            'workflow contract groups must match the contract runner groups')
 
 
-def check_path(path):
-    check_requirements(Path(__file__).resolve().parents[1] / "tests/requirements.txt")
+WORKFLOW_FILE = "ci.yml"
+# The scanner's exact-fingerprint ignore list is the only non-workflow entry.
+WORKFLOW_METADATA = ".gitleaksignore"
+
+# Mode for .github/workflows. It is "hosted" in this repository and must stay
+# so: a public repository must never route a job to a self-hosted runner. Only
+# a PRIVATE repository that enables deploy/runner/workflows changes this one
+# reviewed line to "self-hosted" (see the README beside those workflows).
+ACTIVE_WORKFLOW_MODE = "hosted"
+
+# Preserved self-hosted workflows, checked against the contracts they ran under.
+SELF_HOSTED_DIRECTORY = ("deploy", "runner", "workflows")
+SELF_HOSTED_FILES = {"ci.yml": "CI", "runner-reset-acceptance.yml": "Runner reset acceptance"}
+SELF_HOSTED_README = "README.md"
+
+
+def self_hosted_contracts():
+    import types
+    path = Path(__file__).resolve().parent / "check-ci-runner-policy-self-hosted.py"
+    require(stat.S_ISREG(path.lstat().st_mode), "self-hosted contract module must be a regular file")
+    # Compile directly: an import would write bytecode into the checkout.
+    module = types.ModuleType("ci_policy_self_hosted")
+    exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)
+    module.PolicyError = PolicyError
+    return module
+
+
+def check_self_hosted(workflow, name="ci.yml"):
+    """Check one parsed preserved workflow; its filename selects the contract."""
+    require(isinstance(workflow, dict) and workflow.get("name") == SELF_HOSTED_FILES.get(name, "CI"),
+            "workflow filename must select its own reviewed contract")
+    self_hosted_contracts().check(workflow)
+
+
+def check_self_hosted_file(path):
+    workflow, _ = parse_file(path)
+    check_self_hosted(workflow, path.name)
+
+
+def check_directory(directory, required, optional, check_one):
+    require(not directory.is_symlink(), "workflow directory symlinks are unsupported")
+    files = {p.name: p for p in directory.iterdir()}
+    require(set(required) <= set(files) <= set(required) | set(optional),
+            "unreviewed workflow file: the inventory is exactly " + ", ".join(sorted(required)))
+    require(all(stat.S_ISREG(p.lstat().st_mode) for p in files.values()),
+            "workflow inventory entries must be regular files, not symlinks")
+    for name in sorted(required):
+        check_one(files[name])
+
+
+def check_path(path, self_hosted=False):
+    root = Path(__file__).resolve().parents[1]
+    check_requirements(root / "tests/requirements.txt")
+    check_python_contracts(root)
     path = Path(path)
+    in_github = path.parent.name == "workflows" and path.parent.parent.name == ".github"
+    if in_github:
+        require(not path.parent.parent.is_symlink(), "workflow parent symlinks are unsupported")
+        self_hosted = self_hosted or ACTIVE_WORKFLOW_MODE == "self-hosted"
+    if self_hosted:
+        check_self_hosted_file(path)
+        if path.parent.name == "workflows":
+            optional = {WORKFLOW_METADATA} if in_github else {SELF_HOSTED_README}
+            check_directory(path.parent, SELF_HOSTED_FILES, optional, check_self_hosted_file)
+        return
     check_file(path)
-    check_python_contracts(Path(__file__).resolve().parents[1])
-    if path.parent.name == "workflows":
-        require(not path.parent.is_symlink(), "workflow directory symlinks are unsupported")
-        require(not (path.parent.parent.name == ".github" and path.parent.parent.is_symlink()),
-                "workflow parent symlinks are unsupported")
-        files = {p.name: p for p in path.parent.iterdir()}
-        # CI's unchanged scanner uses this existing metadata file. It is the
-        # sole non-workflow exception, must be regular if present, and does not
-        # permit arbitrary dotfiles, extensions or subdirectories.
-        require(set(WORKFLOW_NAMES) <= set(files) <= set(WORKFLOW_NAMES) | {".gitleaksignore"},
-                "unreviewed workflow file: inventory requires exactly ci.yml and " + MANUAL_FILE)
-        require(all(stat.S_ISREG(p.lstat().st_mode) for p in files.values()),
-                "workflow inventory entries must be regular files, not symlinks")
-        # Both entry paths check both contracts. The no-argument shell wrapper
-        # selects ci.yml and therefore cannot miss a mutated manual workflow.
-        for name in WORKFLOW_NAMES:
-            check_file(files[name])
+    if in_github:
+        check_directory(path.parent, {WORKFLOW_FILE}, {WORKFLOW_METADATA}, check_file)
+        # The preserved self-hosted files travel with the hosted workflow.
+        preserved = path.parent.parent.parent.joinpath(*SELF_HOSTED_DIRECTORY)
+        if preserved.exists() or preserved.is_symlink():
+            check_directory(preserved, SELF_HOSTED_FILES, {SELF_HOSTED_README}, check_self_hosted_file)
 
 
 def main():
@@ -882,8 +979,11 @@ def main():
         # and BASH_ENV cannot suppress this check before Python starts. Do not
         # print values: even a rejected environment may contain sensitive data.
         require(not (UNSAFE_ENV & set(os.environ)), "unsafe inherited environment")
-        require(len(sys.argv) == 2, "expected one workflow path")
-        check_path(sys.argv[1])
+        arguments = sys.argv[1:]
+        self_hosted = arguments[:1] == ["--self-hosted"]
+        arguments = arguments[1:] if self_hosted else arguments
+        require(len(arguments) == 1, "expected [--self-hosted] and one workflow path")
+        check_path(arguments[0], self_hosted)
     except (OSError, UnicodeError, PolicyError, RecursionError) as error:
         print("FAIL: CI runner policy: {}".format(error), file=sys.stderr)
         return 1

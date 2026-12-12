@@ -313,37 +313,49 @@ def cases(base):
     for path in leaves(base):
         yield 'field/change/' + '/'.join(map(str, path)), changed(path, 'unreviewed')
         yield 'field/remove/' + '/'.join(map(str, path)), changed(path, remove=True)
-    steps = base['jobs']['required']['steps']
-    for i, step in enumerate(steps):
-        path = ('jobs', 'required', 'steps', i)
-        yield 'step/remove/' + step['id'], changed(path, remove=True)
-        for key, value in (('continue-on-error','true'), ('env',{'BASH_ENV':'synthetic'}),
-                           ('if','always()'), ('shell','bash')):
-            if step.get(key) != value:
-                yield 'step/bypass/' + step['id'] + '/' + key, changed(path + (key,), value)
-        script = step.get('run', '')
-        families = []
-        if step['id'] == 'openssh': families.append(openssh_script_mutations)
-        if step['id'] == 'decide': families.extend((scope_script_mutations, history_guard_mutations))
-        if step['id'] in ('scan','identity'): families.append(history_script_mutations)
-        for family in families:
-            for label, mutant in family(script):
-                yield 'script/' + step['id'] + '/' + label, changed(path + ('run',), mutant)
-        if script:
-            for k, mutant in enumerate(PRIVILEGED_SCRIPTS + INDIRECT_PRIVILEGED_SCRIPTS):
-                yield 'privileged/' + step['id'] + '/' + str(k), changed(path + ('run',), mutant)
-    for runner in ('ubuntu-latest', '${{ matrix.runner }}', ['self-hosted'], ['Linux','X64']):
-        yield 'routing/' + str(runner), changed(('jobs','required','runs-on'), runner)
+    seen = set()
+    for job, fields in base['jobs'].items():
+        for i, step in enumerate(fields['steps']):
+            path = ('jobs', job, 'steps', i)
+            label = job + '/' + step['id']
+            yield 'step/remove/' + label, changed(path, remove=True)
+            for key, value in (('continue-on-error','true'), ('env',{'BASH_ENV':'synthetic'}),
+                               ('if','always()'), ('shell','bash')):
+                if step.get(key) != value:
+                    yield 'step/bypass/' + label + '/' + key, changed(path + (key,), value)
+            # Shared steps repeat in several jobs: run script families once per id.
+            if step['id'] in seen:
+                continue
+            seen.add(step['id'])
+            script = step.get('run', '')
+            families = []
+            if step['id'] == 'openssh': families.append(openssh_script_mutations)
+            if step['id'] == 'decide': families.extend((scope_script_mutations, history_guard_mutations))
+            if step['id'] in ('scan','identity'): families.append(history_script_mutations)
+            for family in families:
+                for name, mutant in family(script):
+                    yield 'script/' + label + '/' + name, changed(path + ('run',), mutant)
+            if script:
+                for k, mutant in enumerate(PRIVILEGED_SCRIPTS + INDIRECT_PRIVILEGED_SCRIPTS):
+                    yield 'privileged/' + label + '/' + str(k), changed(path + ('run',), mutant)
+        for runner in ('ubuntu-latest', 'ubuntu-22.04', '${{ matrix.runner }}', '${{ vars.CI_RUNNER }}',
+                       ['self-hosted'], ['Linux','X64'], ['ubuntu-24.04']):
+            if fields.get('runs-on') != runner:
+                yield 'routing/' + job + '/' + str(runner), changed(('jobs', job, 'runs-on'), runner)
+        for key, value in (('strategy',{'matrix':{'runner':['ubuntu-latest']}}),
+                           ('needs',['nonexistent']), ('environment','synthetic'),
+                           ('container','synthetic'), ('continue-on-error','true'),
+                           ('permissions', {'contents': 'write'}), ('secrets', 'inherit')):
+            yield 'job/extra/' + job + '/' + key, changed(('jobs', job, key), value)
     for event in ('push','pull_request'):
         for key in ('paths','paths-ignore'):
             value = dict(base['on'][event] or {}, **{key: ['docs/**']})
             yield 'filter/' + event + '/' + key, changed(('on',event), value)
-    for key, value in (('strategy',{'matrix':{'runner':['ubuntu-latest']}}),
-                       ('needs',['nonexistent']), ('environment','synthetic'),
-                       ('container','synthetic'), ('continue-on-error','true')):
-        yield 'job/extra/' + key, changed(('jobs','required',key), value)
+    for event in ('pull_request_target', 'workflow_run', 'issue_comment', 'schedule'):
+        yield 'trigger/' + event, changed(('on', event), None)
     yield 'script/folded-run', yaml(base).replace('run: |', 'run: >', 1)
-    yield 'job/extra', changed(('jobs','surprise'), copy.deepcopy(base['jobs']['required']))
+    first = next(iter(base['jobs']))
+    yield 'job/extra', changed(('jobs','surprise'), copy.deepcopy(base['jobs'][first]))
 
 
 def python_contract_mutations(source):
@@ -619,27 +631,32 @@ def backup_reaper_behavior_results():
 
 
 def run():
-    source = (ROOT / '.github/workflows/ci.yml').read_text()
-    base = parse(source)
+    hosted = parse((ROOT / '.github/workflows/ci.yml').read_text())
+    preserved = parse((ROOT / 'deploy/runner/workflows/ci.yml').read_text())
+    assert all(fields['runs-on'] == 'ubuntu-24.04' for fields in hosted['jobs'].values()), \
+        'every active job must run on the pinned hosted label'
     assert all(fields['runs-on'] == ['self-hosted', 'Linux', 'X64']
-               for fields in base['jobs'].values()), 'baseline must route every job to self-hosted'
-    POLICY.check(base)
-    POLICY.check(parse(yaml(base)))
+               for fields in preserved['jobs'].values()), 'the preserved layout stays self-hosted'
+    POLICY.check(hosted)
+    POLICY.check(parse(yaml(hosted)))
+    POLICY.check_self_hosted(preserved)
+    POLICY.check_self_hosted(parse(yaml(preserved)))
     results = (python_contract_results() + python_contract_behavior_results()
                + backup_reaper_behavior_results())
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / 'workflow.yml'
-        for name, text in cases(base):
-            if parseable_equal(text, base):
-                raise AssertionError('ineffective mutation: ' + name)
-            path.write_text(text)
-            try:
-                POLICY.check_path(path)
-            except POLICY.PolicyError:
-                rejected = True
-            else:
-                rejected = False
-            results.append({'case': name, 'rejected': rejected})
+        for prefix, base, self_hosted in (('hosted', hosted, False), ('preserved', preserved, True)):
+            for name, text in cases(base):
+                if parseable_equal(text, base):
+                    raise AssertionError('ineffective mutation: ' + name)
+                path.write_text(text)
+                try:
+                    POLICY.check_path(path, self_hosted=self_hosted)
+                except POLICY.PolicyError:
+                    rejected = True
+                else:
+                    rejected = False
+                results.append({'case': prefix + '/' + name, 'rejected': rejected})
     return results
 
 

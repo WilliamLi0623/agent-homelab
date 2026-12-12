@@ -51,6 +51,22 @@ TASK_TIMEOUT_SECONDS = 20 * 60
 TERMINATE_GRACE_SECONDS = .5
 CLEANUP_TIMEOUT_SECONDS = 10
 MAX_CLEANUP_PASSES = 256
+# Hosted CI runs the tasks in four parallel jobs (`--group N`). Measured
+# groups: each long fixture pool leads its own group; every task is listed
+# exactly once; with --group, validate_groups refuses a missing or duplicate name.
+CI_GROUPS = (
+    ('Test ci contracts (shard 4)', 'Test ci contracts (shard 11)', 'Test ci contracts (shard 12)',
+     'Test ci contracts (shard 13)', 'Test ci contracts (shard 14)', 'Test ci contracts (shard 15)',
+     'Test ci contracts (shard 16)'),
+    ('Test ci contracts (shard 3)', 'Test ci contracts (shard 17)', 'Test ci contracts (shard 18)',
+     'Test ci contracts (shard 19)', 'Test ci contracts (shard 20)', 'Test ci contracts (shard 21)'),
+    ('Test ci contracts (shard 1)', 'Test ci contracts (shard 2)', 'Test ci contracts (shard 5)',
+     'Test ci contracts (shard 6)', 'Test ci contracts (shard 7)'),
+    ('Test ci contracts (shard 8)', 'Test ci contracts (shard 9)', 'Test ci contracts (shard 10)',
+     'Test provisioning contracts',
+     'Test profiles contracts', 'Test recovery contracts', 'Offline synthetic site a',
+     'Offline synthetic site b'),
+)
 
 
 def validate_partition(root):
@@ -68,6 +84,14 @@ def validate_partition(root):
             raise ValueError(f'{suite} inventory must cover every test module exactly once')
     if len(CI_SHARDS) != len(CI_SLOTS) or any(n not in (1, 2) for n in CI_SLOTS):
         raise ValueError('CI shard slot inventory is invalid')
+
+
+def validate_groups(tasks):
+    names = [name for name, _, _ in tasks]
+    grouped = [name for group in CI_GROUPS for name in group]
+    if (not CI_GROUPS or any(not group for group in CI_GROUPS)
+            or len(grouped) != len(set(grouped)) or sorted(grouped) != sorted(names)):
+        raise ValueError('CI task groups must list every contract task exactly once')
 
 
 def contract_tasks():
@@ -371,15 +395,20 @@ def main():
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument('--ci-shard', type=int, choices=range(1, len(CI_SHARDS) + 1))
     selection.add_argument('--suite', choices=tuple(SUITE_MODULES))
+    selection.add_argument('--group', type=int, choices=range(1, len(CI_GROUPS) + 1))
     args = parser.parse_args()
     validate_partition(ROOT)
     if args.ci_shard is not None:
         return run_ci_shard(args.ci_shard - 1)
     if args.suite is not None:
         return run_suite(args.suite, SUITE_MODULES[args.suite])
+    tasks = contract_tasks()
+    if args.group is not None:
+        validate_groups(tasks)
+        tasks = [task for task in tasks if task[0] in CI_GROUPS[args.group - 1]]
     output = Path(tempfile.mkdtemp(prefix='python-contracts-'))
     print(f'Contract logs: {output}', flush=True)
-    return run_tasks(contract_tasks(), ROOT, output)
+    return run_tasks(tasks, ROOT, output)
 
 
 if __name__ == '__main__':

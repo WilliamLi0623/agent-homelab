@@ -85,8 +85,7 @@ def decide(repo, step, event, base_ref='main', path=None):
 class ScopeDecisionTests(unittest.TestCase):
     def setUp(self):
         jobs = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']
-        self.assertEqual(set(jobs), {'required'}, 'one runner acquisition is required')
-        self.step = next(step for step in jobs['required']['steps'] if step.get('id') == 'decide')
+        self.step = next(step for step in jobs['scope']['steps'] if step.get('id') == 'decide')
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.repo = SyntheticRepo(Path(temp.name))
@@ -105,12 +104,14 @@ class ScopeDecisionTests(unittest.TestCase):
     def test_pr_inert_allowlist_and_deny_by_default(self):
         inert = ['docs/guide.md', 'docs/nested/anything', 'README.md', 'AGENTS.md',
                  'CLAUDE.md', 'GEMINI.md', 'CONTRIBUTING.md', 'REVIEW.md',
-                 'SECURITY.md', 'LICENSE', 'docs/runbooks-lookalike/guide.md']
+                 'SECURITY.md', 'LICENSE', 'docs/runbooks-lookalike/guide.md',
+                 'README.zh-CN.md', 'README.zh-TW.md', 'README.ja.md', 'README.ko.md']
         active = ['docs/evals/input.json', 'docs/runbooks/guide.md',
                   'docs/provisioning/guide.md', 'internal/new.go', 'tests/new.py',
                   'tools/new.py', 'scripts/new.sh', 'ui/README.md', 'deploy/README.md',
                   '.github/workflows/ci.yml', '.superpowers/plan.md', 'readme.md',
-                  'nested/README.md', 'README.md.bak', 'unknown', 'docs']
+                  'nested/README.md', 'README.md.bak', 'unknown', 'docs',
+                  'README.fr.md', 'README.zh-cn.md', 'README.ja.md.bak', 'ui/README.ko.md']
         for name in inert + active:
             with self.subTest(path=name):
                 tree = self.repo.tree('seed', name)
