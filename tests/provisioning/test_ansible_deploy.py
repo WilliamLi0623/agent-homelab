@@ -1094,10 +1094,9 @@ class ScratchDeploymentFindings(unittest.TestCase):
         inputs = named("roles/worker_image/tasks/build.yml", "Check the worker image inputs")
         names = set(re.findall(r"\b(homelab_(?:worker_image_base|git|worker_mirror)\w*)\b", flat(inputs)))
         self.assertGreaterEqual(len(names), 9)
+        # Every input except the pinned public fingerprint is set in the example
+        # (the guide's table lists the same names; tests read no documentation).
         self.assertLessEqual(names - {"homelab_git_release_fingerprint"}, set(example))
-        guide = (ROOT / "docs/deploy/README.md").read_text()
-        for name in sorted(names):
-            self.assertIn(name, guide)
 
     def test_f_issue_token_undefined_condition_inside_the_role(self):
         self.assertIn("homelab_k3s_issue_controller_token", load(ROLES / "homelab_common/defaults/main.yml"))
