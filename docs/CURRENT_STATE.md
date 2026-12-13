@@ -12,13 +12,14 @@ remain in force.
 
 - 2026-12-07/08: the Controller, the MCP gateway and the UI backend were
   installed from `main` at `40be8b4` (clean shutdown, stricter start-up checks,
-  `KillMode=mixed`, and the UI audit fixes of #220). A worker image built from that tree was activated (template
-  disk copy, pointer switch, Controller image by digest). The owner had approved
-  decisions D1-D6 of the worker image procedure.
+  `KillMode=mixed`, and the UI audit fixes of #220). A worker image built from
+  that tree was activated (template disk copy, pointer switch, Controller image
+  by digest). The owner had approved decisions D1-D6 of the worker image
+  procedure.
 - 2026-12-11: the UI backend became reachable through the existing tunnel behind
-  Cloudflare Access (the owner chose Access; #221).
-  All three binaries were installed from `1517911` (#222: typed setup-failure
-  detail, tool preflight in agentd, checkout optimisation, `-self-test-source`).
+  Cloudflare Access (the owner chose Access; #221). All three binaries were
+  installed from `1517911` (#222: typed setup-failure detail, tool preflight in
+  agentd, checkout optimisation, `-self-test-source`).
 - 2026-12-11: intake was opened on the owner's instruction, and the owner
   delegated the first test task's submission to the orchestrator. Every
   platform-side acceptance cell passed (clone with the Controller's token, image
@@ -27,11 +28,12 @@ remain in force.
   the image's Git (2.39) lacks `--attr-source`, which is required because the
   pinned tree has a `.gitattributes`, and agentd discarded the error. The
   mid-run Controller restart cell was not observed.
-- The fix: #222 surfaces the error and adds the preflight; #223 revises the image
-  procedure (Git 2.56.1 built from the signed upstream tarball as its own layer,
-  and a mandatory in-image gate); #226 adds the image tools to the repository
-  (`tools/provisioning/worker_image_*.py`, including a root-filesystem assembler
-  confined to its output directory). The owner approved D7-D13 on 2026-12-12.
+- The fix: #222 surfaces the error and adds the preflight; #223 revises the
+  image procedure (Git 2.56.1 built from the signed upstream tarball as its own
+  layer, and a mandatory in-image gate); #226 adds the image tools to the
+  repository (`tools/provisioning/worker_image_*.py`, including a
+  root-filesystem assembler confined to its output directory). The owner
+  approved D7-D13 on 2026-12-12.
 - 2026-12-12: the image was rebuilt and activated per the procedure: build
   commit `1517911`, 14 layers, in-image gate G0-G7 passed offline including a
   real source checkout; intake was paused first; a mount inspection confirmed
@@ -42,10 +44,10 @@ remain in force.
   second test task through the gateway on the Controller guest, under the same
   delegation as the first task (the owner had replied "open intake" to the
   orchestrator's offer to open intake and submit one minimal read-only test task
-  itself). It SUCCEEDED. All cells were observed and passed, including setup inside the
-  worker, the model call on the fixed route, the mandatory mid-run Controller
-  restart with durable state intact, validation, release and verified stop.
-  Submission to release took about 2 minutes 17 seconds.
+  itself). It SUCCEEDED. All cells were observed and passed, including setup
+  inside the worker, the model call on the fixed route, the mandatory mid-run
+  Controller restart with durable state intact, validation, release and verified
+  stop. Submission to release took about 2 minutes 17 seconds.
 - Intake has stayed open since. Who can reach it: the Controller and the MCP
   gateway listen on loopback on the Controller guest; the secure MCP tunnel is
   gone (see Publication); the task console's backend is reachable from outside
@@ -75,8 +77,8 @@ remain in force.
     running. Cluster DNS still relies on the live toleration patch until the
     durable addon configuration of #196 is rolled out (OPEN).
 - On the owner's instruction, the previous template disks were moved to the
-  backup storage pool with hash verification (2026-12-11 and 2026-12-13). Only the current disk
-  remains on the template's storage.
+  backup storage pool with hash verification (2026-12-11 and 2026-12-13). Only
+  the current disk remains on the template's storage.
 
 Open findings from the successful run:
 
@@ -111,8 +113,9 @@ Open findings from the successful run:
   Python jobs, a whitespace variant of an always-true condition, a red test).
   Finding recorded: the old trusted-actor gate was a block scalar whose trailing
   newline made the condition always true, so it never restricted anything; as
-  far as the run history shows, all earlier runs were the owner's. The first hosted run: 13 jobs green, about 6
-  minutes wall time (36-40 minutes on the self-hosted runner).
+  far as the run history shows, all earlier runs were the owner's. The first
+  hosted run: 13 jobs green, about 6 minutes wall time (36-40 minutes on the
+  self-hosted runner).
 - Self-hosted runner (supersedes every earlier statement that the runner is in
   service, the baseline 17/18 plans and #214's pending guest deployment, which
   is moot for this repository): the registration was removed from the
@@ -132,9 +135,10 @@ Open findings from the successful run:
   ruleset on `main` (no deletion, no force-push, required check).
 - On the owner's instructions of 2026-12-12 and 2026-12-13, the remote branches
   were reduced to `main` plus the branches of the pull requests open at that
-  time; branches of pull requests merged since are deleted as they merge. Local
-  backup refs and one verified bundle hold the deleted unmerged
-  tips; the bundle also exists on the backup storage pool.
+  time; branches of pull requests merged since then are deleted after merge, and
+  the branches of #234, #235 and #236 were deleted on 2026-12-13. Local backup
+  refs and one verified bundle hold the deleted unmerged tips; the bundle also
+  exists on the backup storage pool.
 - The secure MCP tunnel that served the retired ChatGPT entry: its identifier is
   in published history. The owner deleted the tunnel and revoked its key on the
   provider side; the tunnel unit on the Controller guest is disabled. This is
@@ -156,8 +160,8 @@ Open findings from the successful run:
   after four review rounds. Safety model: no deletion, no adoption, an identity
   check per run, create-if-absent tokens and roles. It is validated by lint,
   contract tests, local runs and a mock Proxmox API only. A from-scratch test in
-  a nested Proxmox VM was approved by the owner on 2026-12-13 and is in progress;
-  its result is not part of this checkpoint.
+  a nested Proxmox VM was approved by the owner on 2026-12-13 and is in
+  progress; its result is not part of this checkpoint.
 - Hosted CI flakes, each passed on rerun (OPEN): Python group 1 "leaked
   descendants at task exit" with all tasks passing;
   `TestX4NativePreflightAndPollBound`; `TestW3ForkChainQuiescence`.
