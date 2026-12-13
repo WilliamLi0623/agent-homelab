@@ -23,7 +23,7 @@ ZERO = '0' * 40
 
 class HistoryRangeTests(unittest.TestCase):
     def setUp(self):
-        steps = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['required']['steps']
+        steps = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['history']['steps']
         self.steps = {s['name']: s for s in steps if s.get('name') in (SCAN, IDENTITY)}
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -133,7 +133,7 @@ class HistoryRangeTests(unittest.TestCase):
                 (SCAN, 'workflow_dispatch', self.repo.base))
 
     def scope_step(self):
-        steps = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['required']['steps']
+        steps = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['scope']['steps']
         return next(step for step in steps if step.get('id') == 'decide')
 
     def round_two_old_script(self, script):
@@ -761,7 +761,7 @@ class HistoryRangeTests(unittest.TestCase):
         from mutation_sweep import history_script_mutations, yaml
         workflow = parse((ROOT / '.github/workflows/ci.yml').read_text())
         counts = []
-        for index, step in enumerate(workflow['jobs']['required']['steps']):
+        for index, step in enumerate(workflow['jobs']['history']['steps']):
             if step.get('name') not in (SCAN, IDENTITY):
                 continue
             seen = set()
@@ -771,7 +771,7 @@ class HistoryRangeTests(unittest.TestCase):
                     seen.add(name)
                     self.assertNotEqual(script, step['run'])
                     candidate = copy.deepcopy(workflow)
-                    candidate['jobs']['required']['steps'][index]['run'] = script
+                    candidate['jobs']['history']['steps'][index]['run'] = script
                     with self.assertRaises(POLICY.PolicyError):
                         POLICY.check(parse(yaml(candidate)))
             self.assertTrue({'abbreviated-range', 'drop-ref-status', 'narrow-range',

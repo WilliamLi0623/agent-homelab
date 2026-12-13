@@ -903,6 +903,8 @@ assert "identity output hides the addresses" \
   '! printf "%s" "$out" | grep -qF -e "$short" -e "$two" -e "$inmsg" -e "corp.example"'
 assert "identity reports author, committer and message" \
   'printf "%s" "$out" | grep -q author && printf "%s" "$out" | grep -q committer && printf "%s" "$out" | grep -q message'
+assert "identity tells a contributor how to fix refused addresses" \
+  'printf "%s" "$out" | grep -q "noreply address" && printf "%s" "$out" | grep -q -- "--reset-author" && printf "%s" "$out" | grep -q "Signed-off-by"'
 
 echo two > two.txt
 setup git add two.txt
@@ -914,6 +916,7 @@ assert "identity passes on noreply addresses" '[ "$rc" -eq 0 ]'
 out=$(PATH="$tmp/bin-log:$PATH" bash scripts/check-commit-identity.sh HEAD~1..HEAD 2>&1); rc=$?
 assert "identity fails when a commit message cannot be read" '[ "$rc" -ne 0 ]'
 assert "identity does not print OK when a read fails" '! printf "%s" "$out" | grep -q "identity: OK"'
+assert "identity prints no address help for a read failure" '! printf "%s" "$out" | grep -q -- "--reset-author"'
 
 # The address extractor (grep -oE) failing must not look like "no addresses found".
 real_grep=$(command -v grep)
@@ -1291,6 +1294,15 @@ assert "legacy guard does not report OK after enumeration failure" '! printf "%s
 policy="$here/check-ci-runner-policy.sh"
 out=$(bash "$policy" 2>&1); rc=$?
 assert "CI workflow has explicit trust and credential policy" '[ "$rc" -eq 0 ]'
+preserved="$here/../deploy/runner/workflows"
+out=$(bash "$policy" --self-hosted "$preserved/ci.yml" 2>&1); rc=$?
+assert "preserved self-hosted CI passes its own contract" '[ "$rc" -eq 0 ]'
+out=$(bash "$policy" --self-hosted "$preserved/runner-reset-acceptance.yml" 2>&1); rc=$?
+assert "preserved reset acceptance passes its own contract" '[ "$rc" -eq 0 ]'
+out=$(bash "$policy" "$preserved/ci.yml" 2>&1); rc=$?
+assert "preserved self-hosted CI fails the hosted-only rules" '[ "$rc" -ne 0 ]'
+out=$(bash "$policy" --self-hosted "$here/../.github/workflows/ci.yml" 2>&1); rc=$?
+assert "hosted CI fails the preserved self-hosted contract" '[ "$rc" -ne 0 ]'
 out=$(python3 -m unittest discover -s "$here/../tests/ci" -p test_workflow_policy.py 2>&1); rc=$?
 assert "CI policy regression and mutation tests" '[ "$rc" -eq 0 ]'
 if [ "$rc" -ne 0 ]; then
@@ -1318,6 +1330,8 @@ out=$(bash "$policy" "$tmp/missing.yml" 2>&1); rc=$?
 assert "runner policy rejects a missing workflow" '[ "$rc" -ne 0 ]'
 out=$(bash "$policy" "$workflow" "$workflow" 2>&1); rc=$?
 assert "runner policy rejects extra arguments" '[ "$rc" -eq 2 ]'
+out=$(bash "$policy" --self-hosted "$workflow" "$workflow" 2>&1); rc=$?
+assert "runner policy rejects extra self-hosted arguments" '[ "$rc" -eq 2 ]'
 
 mkdir "$tmp/no-python"
 bash_path=$(command -v bash)

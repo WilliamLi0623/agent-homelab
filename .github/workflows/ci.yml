@@ -1,4 +1,8 @@
-# One runner acquisition per run; every repository step retains explicit trust prerequisites.
+# GitHub-hosted CI only; see docs/ci.md. Every job runs on a pinned hosted
+# image, needs no secrets and is safe for pull requests from forks. A docs-only
+# change skips the heavy jobs; "CI required result" is the one required check.
+# Any change here also needs the matching change to the reviewed contract in
+# scripts/check-ci-runner-policy.py.
 name: 'CI'
 on:
   push:
@@ -9,45 +13,32 @@ on:
 permissions:
   contents: 'read'
 concurrency:
-  group: 'ci-${{ github.workflow }}-${{ github.run_id }}'
-  cancel-in-progress: false
+  group: '${{ github.workflow }}-${{ github.event_name == ''pull_request'' && github.ref || github.run_id }}'
+  cancel-in-progress: '${{ github.event_name == ''pull_request'' }}'
+env:
+  GOFLAGS: '-mod=readonly'
+  GOTOOLCHAIN: 'local'
 jobs:
-  required:
-    name: 'CI required result'
-    if: 'always()'
-    runs-on:
-      - 'self-hosted'
-      - 'Linux'
-      - 'X64'
-    permissions:
-      contents: 'read'
-    timeout-minutes: 180
-    env:
-      GOFLAGS: '-mod=readonly'
-      GOTOOLCHAIN: 'local'
+  # Decides full or docs-only scope from the submitted head's full history.
+  scope:
+    name: 'CI scope'
+    runs-on: 'ubuntu-24.04'
+    timeout-minutes: 12
+    outputs:
+      full: '${{ steps.decide.outputs.full }}'
     steps:
-      - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262'
+      - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' # v4.4.0
+        id: 'checkout'
+        timeout-minutes: 5
         with:
+          persist-credentials: 'false'
           ref: '${{ github.event.pull_request.head.sha || github.sha }}'
           fetch-depth: '0'
-          persist-credentials: 'false'
-        id: 'submitted'
-        if: |
-          ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
-          contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
-          ((github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
-          github.event.pull_request.base.repo.full_name == github.repository &&
-          github.event.pull_request.author_association == 'OWNER') ||
-          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-          github.event_name == 'workflow_dispatch')) }}
-        timeout-minutes: 5
-      - name: 'Check self-hosted runner trust policy'
-        id: 'trust'
+      - name: 'Check CI workflow policy'
+        id: 'policy'
+        timeout-minutes: 3
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: '/bin/bash -p scripts/check-ci-runner-policy.sh'
-        if: 'always() && steps.submitted.outcome == ''success'''
-        timeout-minutes: 3
       - name: 'Decide full or light suite'
         id: 'decide'
         timeout-minutes: 3
@@ -78,7 +69,7 @@ jobs:
           inert() {
             case "$1" in
               docs/evals/*|docs/runbooks/*|docs/provisioning/*) return 1 ;;
-              docs/*|README.md|AGENTS.md|CLAUDE.md|GEMINI.md|CONTRIBUTING.md|REVIEW.md|SECURITY.md|LICENSE) return 0 ;;
+              docs/*|README.md|README.zh-CN.md|README.zh-TW.md|README.ja.md|README.ko.md|AGENTS.md|CLAUDE.md|GEMINI.md|CONTRIBUTING.md|REVIEW.md|SECURITY.md|LICENSE) return 0 ;;
               *) return 1 ;;
             esac
           }
@@ -128,34 +119,45 @@ jobs:
             *) exit 1 ;;
           esac
           printf 'full=%s\n' "$full" >> "$GITHUB_OUTPUT"
-        if: 'always() && steps.trust.outcome == ''success'''
-      - name: 'Require baked Go toolchain'
-        id: 'toolchain'
-        if: 'always() && steps.trust.outcome == ''success'''
-        timeout-minutes: 1
+  history:
+    name: 'Secrets, hygiene and commit identity'
+    runs-on: 'ubuntu-24.04'
+    timeout-minutes: 25
+    steps:
+      - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' # v4.4.0
+        id: 'checkout'
+        timeout-minutes: 5
+        with:
+          persist-credentials: 'false'
+          ref: '${{ github.event.pull_request.head.sha || github.sha }}'
+          fetch-depth: '0'
+      - name: 'Check CI workflow policy'
+        id: 'policy'
+        timeout-minutes: 3
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: '/bin/bash -p scripts/check-ci-runner-policy.sh'
+      - name: 'Install pinned secret scanner'
+        id: 'scanner'
+        timeout-minutes: 3
+        if: '!cancelled() && steps.policy.outcome == ''success'''
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: |
-          # The baseline must contain the exact toolcache entry; never fall back to download.
-          cache=${RUNNER_TOOL_CACHE:?runner toolcache required}
-          [ -f "$cache/go/1.24.11/x64.complete" ]
-          [ "$("$cache/go/1.24.11/x64/bin/go" version)" = 'go version go1.24.11 linux/amd64' ]
-      - uses: 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff'
-        id: 'scanner_go'
-        if: 'always() && steps.toolchain.outcome == ''success'''
-        timeout-minutes: 3
-        with:
-          go-version: '1.24.11'
-          cache: 'true'
-          check-latest: 'false'
-      - name: 'Install pinned secret scanner'
-        id: 'scanner_install'
-        if: 'always() && steps.scanner_go.outcome == ''success'''
-        timeout-minutes: 8
-        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        run: 'go install github.com/zricethezav/gitleaks/v8@v8.30.1'
+          # Download the pinned release and verify it before extracting anything.
+          version=8.30.1
+          sha256=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+          dir=$RUNNER_TEMP/gitleaks
+          mkdir -p -- "$dir"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 3 \
+            --output "$dir/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v$version/gitleaks_${version}_linux_x64.tar.gz"
+          printf '%s  %s\n' "$sha256" "$dir/gitleaks.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$dir/gitleaks.tar.gz" -C "$dir" gitleaks
+          [ "$("$dir/gitleaks" version)" = "$version" ]
+          printf '%s\n' "$dir" >> "$GITHUB_PATH"
       - name: 'Scan submitted commit range'
-        if: 'always() && steps.scanner_install.outcome == ''success'''
+        id: 'scan'
         timeout-minutes: 5
+        if: '!cancelled() && steps.scanner.outcome == ''success'''
         env:
           EVENT_NAME: '${{ github.event_name }}'
           PUSH_BEFORE: '${{ github.event.before }}'
@@ -218,16 +220,16 @@ jobs:
             *) exit 1 ;;
           esac
           gitleaks git --redact --no-banner --log-opts="$range" --gitleaks-ignore-path=.github/workflows/.gitleaksignore .
-        id: 'scan'
       - name: 'Check repository public hygiene'
-        if: 'always() && steps.trust.outcome == ''success'''
+        id: 'hygiene'
         timeout-minutes: 3
+        if: '!cancelled() && steps.policy.outcome == ''success'''
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: 'bash scripts/check-public-hygiene.sh'
-        id: 'hygiene'
       - name: 'Check pull request commit identity'
-        if: 'always() && steps.trust.outcome == ''success'' && github.event_name == ''pull_request'''
+        id: 'identity'
         timeout-minutes: 3
+        if: '!cancelled() && steps.policy.outcome == ''success'' && github.event_name == ''pull_request'''
         env:
           BASE_REF: '${{ github.base_ref }}'
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
@@ -267,40 +269,94 @@ jobs:
           head_id=$(commit_id HEAD) || exit 1
           range="$base_id..$head_id"
           bash scripts/check-commit-identity.sh "$range"
-        id: 'identity'
-      - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262'
+  ui:
+    name: 'Hermes profiles and UI'
+    runs-on: 'ubuntu-24.04'
+    timeout-minutes: 35
+    steps:
+      - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' # v4.4.0
+        id: 'checkout'
         timeout-minutes: 5
         with:
           persist-credentials: 'false'
-        id: 'merge_checkout'
-        if: 'always() && steps.trust.outcome == ''success'''
-      - name: 'Check self-hosted runner trust policy'
-        id: 'merge_trust'
+      - name: 'Check CI workflow policy'
+        id: 'policy'
+        timeout-minutes: 3
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: '/bin/bash -p scripts/check-ci-runner-policy.sh'
-        if: 'always() && steps.merge_checkout.outcome == ''success'''
-        timeout-minutes: 3
       - name: 'Install pinned test parser'
-        id: 'profile_parser'
-        if: 'always() && steps.merge_trust.outcome == ''success'''
+        id: 'parser'
         timeout-minutes: 3
+        if: '!cancelled() && steps.policy.outcome == ''success'''
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: |
           python3 -m venv "$RUNNER_TEMP/wp9-python"
-          "$RUNNER_TEMP/wp9-python/bin/python" -m pip install --disable-pip-version-check -r tests/requirements.txt
-        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+          "$RUNNER_TEMP/wp9-python/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r tests/requirements.txt
       - name: 'Validate Hermes template structure and synthetic artifacts'
-        if: 'always() && steps.profile_parser.outcome == ''success'''
-        timeout-minutes: 2
-        run: '"$RUNNER_TEMP/wp9-python/bin/python" tests/profiles/validate_templates.py'
-        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         id: 'profile'
-      - name: 'Test ci contracts'
-        run: '"$RUNNER_TEMP/wp9-python/bin/python" scripts/run-python-contracts.py'
+        timeout-minutes: 2
+        if: '!cancelled() && steps.parser.outcome == ''success'''
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        id: 'python_contracts'
-        if: 'always() && steps.profile_parser.outcome == ''success'' && steps.decide.outputs.full != ''false'''
-        timeout-minutes: 30
+        run: '"$RUNNER_TEMP/wp9-python/bin/python" tests/profiles/validate_templates.py'
+      - uses: 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020' # v4.4.0
+        id: 'node'
+        timeout-minutes: 5
+        if: '!cancelled() && steps.policy.outcome == ''success'''
+        with:
+          node-version: '22.23.3'
+          check-latest: 'false'
+          cache: 'npm'
+          cache-dependency-path: 'ui/package-lock.json'
+      - name: 'Install UI dependencies'
+        id: 'ui_dependencies'
+        timeout-minutes: 5
+        if: '!cancelled() && steps.node.outcome == ''success'''
+        working-directory: 'ui'
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: 'npm ci --no-audit --no-fund'
+      - name: 'Test UI'
+        id: 'ui_test'
+        timeout-minutes: 5
+        if: '!cancelled() && steps.ui_dependencies.outcome == ''success'''
+        working-directory: 'ui'
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: 'npm test -- --run'
+      - name: 'Build UI'
+        id: 'ui_build'
+        timeout-minutes: 5
+        if: '!cancelled() && steps.ui_dependencies.outcome == ''success'''
+        working-directory: 'ui'
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: 'npm run build'
+  go:
+    name: 'Go build, vet and umask 077 packages'
+    needs: 'scope'
+    if: 'needs.scope.outputs.full != ''false'''
+    runs-on: 'ubuntu-24.04'
+    timeout-minutes: 45
+    steps:
+      - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' # v4.4.0
+        id: 'checkout'
+        timeout-minutes: 5
+        with:
+          persist-credentials: 'false'
+      - name: 'Check CI workflow policy'
+        id: 'policy'
+        timeout-minutes: 3
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: '/bin/bash -p scripts/check-ci-runner-policy.sh'
+      - uses: 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff' # v5.6.0
+        id: 'go_setup'
+        timeout-minutes: 5
+        with:
+          go-version: '1.24.11'
+          check-latest: 'false'
+          cache: 'true'
+          cache-dependency-path: 'go.sum'
       - name: 'Check OpenSSH test dependencies'
+        id: 'openssh'
+        timeout-minutes: 1
+        if: '!cancelled() && steps.go_setup.outcome == ''success'''
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: |
           case "${GITHUB_WORKSPACE:-}" in
@@ -359,98 +415,334 @@ jobs:
                 ;;
             esac
           done
-        id: 'openssh'
-        if: 'always() && steps.merge_trust.outcome == ''success'' && steps.scanner_go.outcome == ''success'' && steps.decide.outputs.full != ''false'''
-        timeout-minutes: 1
-      - shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        run: 'go build ./...'
+      - name: 'Build'
         id: 'go_build'
-        if: 'always() && steps.merge_trust.outcome == ''success'' && steps.scanner_go.outcome == ''success'' && steps.decide.outputs.full != ''false'' && steps.openssh.outcome == ''success'''
-        timeout-minutes: 5
-      - shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        run: 'go vet ./...'
+        timeout-minutes: 8
+        if: '!cancelled() && steps.openssh.outcome == ''success'''
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: 'go build ./...'
+      - name: 'Vet'
         id: 'go_vet'
-        if: 'always() && steps.merge_trust.outcome == ''success'' && steps.scanner_go.outcome == ''success'' && steps.decide.outputs.full != ''false'' && steps.openssh.outcome == ''success'''
-        timeout-minutes: 5
-      - shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        timeout-minutes: 20
-        run: |
-          umask 022
-          go test -p 4 ./... -count=1
-        id: 'go_test'
-        if: 'always() && steps.merge_trust.outcome == ''success'' && steps.scanner_go.outcome == ''success'' && steps.decide.outputs.full != ''false'' && steps.openssh.outcome == ''success'''
+        timeout-minutes: 8
+        if: '!cancelled() && steps.openssh.outcome == ''success'''
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: 'go vet ./...'
       - name: 'Test supported packages with umask 077'
-        if: 'always() && steps.merge_trust.outcome == ''success'' && steps.scanner_go.outcome == ''success'' && steps.decide.outputs.full != ''false'' && steps.openssh.outcome == ''success'''
-        timeout-minutes: 11
+        id: 'go_umask'
+        timeout-minutes: 12
+        if: '!cancelled() && steps.openssh.outcome == ''success'''
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: |
           umask 077
           go test ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge ./cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 -timeout=10m
-        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        id: 'go_umask'
-      - name: 'Run bounded ops, bridge and scorer race suite'
-        run: 'go test -race ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge ./cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 -timeout=25m'
-        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        id: 'race'
-        if: 'always() && steps.merge_trust.outcome == ''success'' && steps.scanner_go.outcome == ''success'' && steps.decide.outputs.full != ''false'' && steps.openssh.outcome == ''success'''
-        timeout-minutes: 30
-      - uses: 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020'
-        id: 'ui_node'
-        if: 'always() && steps.merge_trust.outcome == ''success'''
+  go-test:
+    name: 'Go test (shard ${{ matrix.shard }})'
+    needs: 'scope'
+    if: 'needs.scope.outputs.full != ''false'''
+    runs-on: 'ubuntu-24.04'
+    timeout-minutes: 45
+    steps:
+      - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' # v4.4.0
+        id: 'checkout'
+        timeout-minutes: 5
         with:
-          node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: 'ui/package-lock.json'
+          persist-credentials: 'false'
+      - name: 'Check CI workflow policy'
+        id: 'policy'
+        timeout-minutes: 3
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: '/bin/bash -p scripts/check-ci-runner-policy.sh'
+      - uses: 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff' # v5.6.0
+        id: 'go_setup'
         timeout-minutes: 5
-      - shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        working-directory: 'ui'
-        id: 'ui_dependencies'
+        with:
+          go-version: '1.24.11'
+          check-latest: 'false'
+          cache: 'true'
+          cache-dependency-path: 'go.sum'
+      - name: 'Check OpenSSH test dependencies'
+        id: 'openssh'
+        timeout-minutes: 1
+        if: '!cancelled() && steps.go_setup.outcome == ''success'''
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: |
+          case "${GITHUB_WORKSPACE:-}" in
+            *$'\n'*|*$'\r'*)
+              printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE contains a newline or carriage return.\n' >&2
+              exit 1
+              ;;
+            /*) ;;
+            *)
+              printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE must name an absolute directory.\n' >&2
+              exit 1
+              ;;
+          esac
+          # Suppress the output delimiter; the sentinel preserves path bytes in Bash.
+          # Append it only on resolver success so printf cannot mask a readlink failure.
+          if ! workspace=$(/usr/bin/readlink -e -n -- "$GITHUB_WORKSPACE" && printf x); then
+            printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE could not be resolved.\n' >&2
+            exit 1
+          fi
+          workspace=${workspace%x}
+          case "$workspace" in
+            *$'\n'*|*$'\r'*)
+              printf 'Cannot check OpenSSH dependencies: resolved GITHUB_WORKSPACE contains a newline or carriage return.\n' >&2
+              exit 1
+              ;;
+          esac
+          if [ ! -d "$workspace" ]; then
+            printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE must resolve to an existing directory.\n' >&2
+            exit 1
+          fi
+          for tool in ssh ssh-keygen; do
+            if ! resolved=$(/usr/bin/readlink -e -n -- "/usr/bin/$tool" && printf x); then
+              printf 'Missing test dependency: /usr/bin/%s could not be resolved; runner image must provide openssh-client.\n' "$tool" >&2
+              exit 1
+            fi
+            resolved=${resolved%x}
+            case "$resolved" in
+              *$'\n'*|*$'\r'*)
+                printf 'Invalid test dependency: /usr/bin/%s resolves to a path containing a newline or carriage return; runner image must provide openssh-client.\n' "$tool" >&2
+                exit 1
+                ;;
+            esac
+            if [ ! -f "$resolved" ] || [ ! -x "$resolved" ]; then
+              printf 'Missing or non-executable test dependency: /usr/bin/%s must resolve to an executable regular file; runner image must provide openssh-client.\n' "$tool" >&2
+              exit 1
+            fi
+            case "$resolved" in
+              "$workspace"|"${workspace%/}/"*)
+                printf 'Invalid test dependency: /usr/bin/%s resolves inside GITHUB_WORKSPACE; runner image must provide openssh-client outside the workspace.\n' "$tool" >&2
+                exit 1
+                ;;
+              /*) ;;
+              *)
+                printf 'Invalid test dependency: /usr/bin/%s must resolve to an absolute path.\n' "$tool" >&2
+                exit 1
+                ;;
+            esac
+          done
+      - name: 'Test package shard with umask 022'
+        id: 'go_test'
+        timeout-minutes: 30
+        if: '!cancelled() && steps.openssh.outcome == ''success'''
+        env:
+          SHARD: '${{ matrix.shard }}'
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: |
+          umask 022
+          # Measured package groups. The last shard runs every package not listed here,
+          # so a new package is always tested; a listed package must still exist.
+          groups=(
+            'internal/store'
+            'internal/orchestrator internal/sessionruntime'
+          )
+          case "$SHARD" in
+            1|2|3) ;;
+            *) exit 1 ;;
+          esac
+          module=$(go list -m)
+          mapfile -t packages < <(go list ./...)
+          [ "${#packages[@]}" -gt 0 ] || exit 1
+          listed=' '
+          for group in "${groups[@]}"; do
+            for relative in $group; do
+              printf '%s\n' "${packages[@]}" | grep -qxF -- "$module/$relative" || exit 1
+              listed+="$module/$relative "
+            done
+          done
+          selected=()
+          if [ "$SHARD" -le "${#groups[@]}" ]; then
+            for relative in ${groups[SHARD - 1]}; do
+              selected+=("$module/$relative")
+            done
+          else
+            for package in "${packages[@]}"; do
+              case "$listed" in
+                *" $package "*) ;;
+                *) selected+=("$package") ;;
+              esac
+            done
+          fi
+          [ "${#selected[@]}" -gt 0 ] || exit 1
+          go test -p 4 -count=1 -timeout=25m "${selected[@]}"
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - '1'
+          - '2'
+          - '3'
+  race:
+    name: 'Go race detector (ops, bridge and scorer packages)'
+    needs: 'scope'
+    if: 'needs.scope.outputs.full != ''false'''
+    runs-on: 'ubuntu-24.04'
+    timeout-minutes: 50
+    steps:
+      - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' # v4.4.0
+        id: 'checkout'
         timeout-minutes: 5
-        if: 'always() && steps.ui_node.outcome == ''success'''
-        run: 'npm ci --no-audit --no-fund'
-      - shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        working-directory: 'ui'
-        timeout-minutes: 4
-        if: 'always() && steps.ui_dependencies.outcome == ''success'''
-        run: 'npm test -- --run'
-        id: 'ui_test'
-      - shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        working-directory: 'ui'
+        with:
+          persist-credentials: 'false'
+      - name: 'Check CI workflow policy'
+        id: 'policy'
+        timeout-minutes: 3
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: '/bin/bash -p scripts/check-ci-runner-policy.sh'
+      - uses: 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff' # v5.6.0
+        id: 'go_setup'
         timeout-minutes: 5
-        if: 'always() && steps.ui_dependencies.outcome == ''success'''
-        run: 'npm run build'
-        id: 'ui_build'
-      - name: 'Require all reviewed step results'
+        with:
+          go-version: '1.24.11'
+          check-latest: 'false'
+          cache: 'true'
+          cache-dependency-path: 'go.sum'
+      - name: 'Check OpenSSH test dependencies'
+        id: 'openssh'
+        timeout-minutes: 1
+        if: '!cancelled() && steps.go_setup.outcome == ''success'''
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: |
+          case "${GITHUB_WORKSPACE:-}" in
+            *$'\n'*|*$'\r'*)
+              printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE contains a newline or carriage return.\n' >&2
+              exit 1
+              ;;
+            /*) ;;
+            *)
+              printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE must name an absolute directory.\n' >&2
+              exit 1
+              ;;
+          esac
+          # Suppress the output delimiter; the sentinel preserves path bytes in Bash.
+          # Append it only on resolver success so printf cannot mask a readlink failure.
+          if ! workspace=$(/usr/bin/readlink -e -n -- "$GITHUB_WORKSPACE" && printf x); then
+            printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE could not be resolved.\n' >&2
+            exit 1
+          fi
+          workspace=${workspace%x}
+          case "$workspace" in
+            *$'\n'*|*$'\r'*)
+              printf 'Cannot check OpenSSH dependencies: resolved GITHUB_WORKSPACE contains a newline or carriage return.\n' >&2
+              exit 1
+              ;;
+          esac
+          if [ ! -d "$workspace" ]; then
+            printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE must resolve to an existing directory.\n' >&2
+            exit 1
+          fi
+          for tool in ssh ssh-keygen; do
+            if ! resolved=$(/usr/bin/readlink -e -n -- "/usr/bin/$tool" && printf x); then
+              printf 'Missing test dependency: /usr/bin/%s could not be resolved; runner image must provide openssh-client.\n' "$tool" >&2
+              exit 1
+            fi
+            resolved=${resolved%x}
+            case "$resolved" in
+              *$'\n'*|*$'\r'*)
+                printf 'Invalid test dependency: /usr/bin/%s resolves to a path containing a newline or carriage return; runner image must provide openssh-client.\n' "$tool" >&2
+                exit 1
+                ;;
+            esac
+            if [ ! -f "$resolved" ] || [ ! -x "$resolved" ]; then
+              printf 'Missing or non-executable test dependency: /usr/bin/%s must resolve to an executable regular file; runner image must provide openssh-client.\n' "$tool" >&2
+              exit 1
+            fi
+            case "$resolved" in
+              "$workspace"|"${workspace%/}/"*)
+                printf 'Invalid test dependency: /usr/bin/%s resolves inside GITHUB_WORKSPACE; runner image must provide openssh-client outside the workspace.\n' "$tool" >&2
+                exit 1
+                ;;
+              /*) ;;
+              *)
+                printf 'Invalid test dependency: /usr/bin/%s must resolve to an absolute path.\n' "$tool" >&2
+                exit 1
+                ;;
+            esac
+          done
+      - name: 'Run bounded ops, bridge and scorer race suite'
+        id: 'race'
+        timeout-minutes: 35
+        if: '!cancelled() && steps.openssh.outcome == ''success'''
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: 'go test -race ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge ./cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 -timeout=30m'
+  python:
+    name: 'Python and offline contracts (group ${{ matrix.group }})'
+    needs: 'scope'
+    if: 'needs.scope.outputs.full != ''false'''
+    runs-on: 'ubuntu-24.04'
+    timeout-minutes: 60
+    steps:
+      - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' # v4.4.0
+        id: 'checkout'
+        timeout-minutes: 5
+        with:
+          persist-credentials: 'false'
+      - name: 'Check CI workflow policy'
+        id: 'policy'
+        timeout-minutes: 3
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: '/bin/bash -p scripts/check-ci-runner-policy.sh'
+      - uses: 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff' # v5.6.0
+        id: 'go_setup'
+        timeout-minutes: 5
+        with:
+          go-version: '1.24.11'
+          check-latest: 'false'
+          cache: 'true'
+          cache-dependency-path: 'go.sum'
+      - name: 'Install pinned test parser'
+        id: 'parser'
+        timeout-minutes: 3
+        if: '!cancelled() && steps.policy.outcome == ''success'''
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/wp9-python"
+          "$RUNNER_TEMP/wp9-python/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r tests/requirements.txt
+      - name: 'Test contract group'
+        id: 'python_contracts'
+        timeout-minutes: 40
+        if: '!cancelled() && steps.parser.outcome == ''success'''
+        env:
+          GROUP: '${{ matrix.group }}'
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: '"$RUNNER_TEMP/wp9-python/bin/python" scripts/run-python-contracts.py --group "$GROUP"'
+    strategy:
+      fail-fast: false
+      matrix:
+        group:
+          - '1'
+          - '2'
+          - '3'
+          - '4'
+  # The single required status check; it never needs a checkout.
+  required:
+    name: 'CI required result'
+    needs:
+      - 'scope'
+      - 'history'
+      - 'ui'
+      - 'go'
+      - 'go-test'
+      - 'race'
+      - 'python'
+    if: 'always()'
+    runs-on: 'ubuntu-24.04'
+    timeout-minutes: 5
+    steps:
+      - name: 'Require every job result'
         id: 'result'
-        if: 'always()'
         timeout-minutes: 1
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         env:
-          SUBMITTED: '${{ steps.submitted.outcome }}'
-          TRUST: '${{ steps.trust.outcome }}'
-          DECIDE: '${{ steps.decide.outcome }}'
-          TOOLCHAIN: '${{ steps.toolchain.outcome }}'
-          SCANNER_GO: '${{ steps.scanner_go.outcome }}'
-          SCANNER_INSTALL: '${{ steps.scanner_install.outcome }}'
-          SCAN: '${{ steps.scan.outcome }}'
-          HYGIENE: '${{ steps.hygiene.outcome }}'
-          IDENTITY: '${{ steps.identity.outcome }}'
-          MERGE_CHECKOUT: '${{ steps.merge_checkout.outcome }}'
-          MERGE_TRUST: '${{ steps.merge_trust.outcome }}'
-          PROFILE_PARSER: '${{ steps.profile_parser.outcome }}'
-          PROFILE: '${{ steps.profile.outcome }}'
-          PYTHON_CONTRACTS: '${{ steps.python_contracts.outcome }}'
-          OPENSSH: '${{ steps.openssh.outcome }}'
-          GO_BUILD: '${{ steps.go_build.outcome }}'
-          GO_VET: '${{ steps.go_vet.outcome }}'
-          GO_TEST: '${{ steps.go_test.outcome }}'
-          GO_UMASK: '${{ steps.go_umask.outcome }}'
-          RACE: '${{ steps.race.outcome }}'
-          UI_NODE: '${{ steps.ui_node.outcome }}'
-          UI_DEPENDENCIES: '${{ steps.ui_dependencies.outcome }}'
-          UI_TEST: '${{ steps.ui_test.outcome }}'
-          UI_BUILD: '${{ steps.ui_build.outcome }}'
-          FULL: '${{ steps.decide.outputs.full }}'
-          EVENT_NAME: '${{ github.event_name }}'
+          SCOPE: '${{ needs.scope.result }}'
+          FULL: '${{ needs.scope.outputs.full }}'
+          HISTORY: '${{ needs.history.result }}'
+          UI: '${{ needs.ui.result }}'
+          GO: '${{ needs.go.result }}'
+          GO_TEST: '${{ needs.go-test.result }}'
+          RACE: '${{ needs.race.result }}'
+          PYTHON: '${{ needs.python.result }}'
         run: |
           failed=0
           check() {
@@ -461,26 +753,24 @@ jobs:
             esac
             case "$value" in
               failure) printf '%s: failed\n' "$name" >&2 ;;
-              cancelled) printf '%s: cancelled after job acquisition\n' "$name" >&2 ;;
+              cancelled) printf '%s: cancelled\n' "$name" >&2 ;;
               skipped|'') printf '%s: not started or prerequisite unavailable\n' "$name" >&2 ;;
               *) printf '%s: invalid result\n' "$name" >&2 ;;
             esac
             failed=1
           }
-          case "$FULL" in true|false) ;; *) failed=1 ;; esac
-          for name in SUBMITTED TRUST DECIDE TOOLCHAIN SCANNER_GO SCANNER_INSTALL SCAN HYGIENE MERGE_CHECKOUT MERGE_TRUST PROFILE_PARSER PROFILE UI_NODE UI_DEPENDENCIES UI_TEST UI_BUILD; do
+          for name in SCOPE HISTORY UI; do
             check "$name" "${!name}" no
           done
+          # Only an explicit docs-only decision from a successful scope job lets the
+          # heavy jobs be skipped; anything else requires all of them to succeed.
           optional=no
-          case "$EVENT_NAME" in
-            pull_request) ;;
-            push|workflow_dispatch) optional=yes ;;
-            *) failed=1 ;;
+          case "$SCOPE:$FULL" in
+            success:true) ;;
+            success:false) optional=yes ;;
+            *) printf 'FULL: no valid scope decision\n' >&2; failed=1 ;;
           esac
-          check IDENTITY "$IDENTITY" "$optional"
-          optional=no
-          [ "$FULL" != false ] || optional=yes
-          for name in PYTHON_CONTRACTS OPENSSH GO_BUILD GO_VET GO_TEST GO_UMASK RACE; do
+          for name in GO GO_TEST RACE PYTHON; do
             check "$name" "${!name}" "$optional"
           done
           [ "$failed" = 0 ]
