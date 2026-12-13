@@ -18,10 +18,20 @@ homelab_pve_node: "pve-node"
 homelab_pve_operator_token_user: "ansible@pve"
 homelab_pve_operator_token_id: "deploy"
 homelab_pve_operator_token_secret: "{{ vault_homelab_pve_operator_token_secret }}"
-# Validate the API certificate. Set a CA file when the node uses its own CA.
-homelab_pve_validate_certs: true
-# Directory storage that holds the guests' and the template's root disks,
-# its path on the host, and the bridge the guests attach to.
+# The API certificate is always verified (there is no switch to turn that
+# off). A fresh node's certificate is issued by its own cluster CA: name the
+# CA file here. With homelab_pve_ca_fetch the playbooks copy the node's
+# /etc/pve/pve-root-ca.pem there over the SSH connection to the node (trust
+# rests on the node's SSH host key you pinned) and print its sha256; compare
+# it with `sha256sum /etc/pve/pve-root-ca.pem` on the node's console. Empty
+# file name: the control node's system CAs (a publicly trusted certificate).
+homelab_pve_ca_file: "{{ inventory_dir }}/pve-root-ca.crt"
+homelab_pve_ca_fetch: true
+# Directory storage that holds the guests' and the template's root disks
+# (raw image files: content types rootdir and images), its path on the host,
+# and the bridge the guests attach to (the worker template and the workers
+# take their address by DHCP on it). See docs/deploy/README.md, "Prepare the
+# Proxmox VE node".
 homelab_pve_storage: "local"
 homelab_pve_storage_path: "/var/lib/vz"
 homelab_pve_bridge: "vmbr0"
@@ -32,10 +42,17 @@ homelab_pve_ostemplate: "local:vztmpl/ubuntu-24.04-standard_24.04-2_amd64.tar.zs
 homelab_pve_worker_pool: "codex-workers"
 homelab_pve_controller_user: "codex-controller@pve"
 homelab_pve_controller_token_id: "controller"
-# The Controller's API token, user@realm!tokenid=<secret> in the vault.
+# The Controller's API token, user@realm!tokenid=<secret> as one string. One source only:
+# the file proxmox.yml writes when it creates the token
+# (group_vars/all/pve_controller_token.vault.yml), or vault.yml when you
+# created the token by hand. Never both.
 homelab_pve_controller_token: "{{ vault_homelab_pve_controller_token }}"
 # Template the Controller clones (3900-3902 only).
 homelab_worker_template_vmid: 3900
+
+# Root-only directory on the Proxmox host for preload archives and the
+# template upgrade's mount point; on storage with several GiB free.
+homelab_pve_record_dir: "/var/lib/homelab-records"
 
 # Root steps on the Proxmox host over SSH (pct create/set/start/stop/template)
 # for the PRIVILEGED guests (K3s server, worker template), which an API token
@@ -78,6 +95,26 @@ homelab_kueue_manifest_sha256: "<sha256-of-kueue-manifests.yaml>"
 # Reference the Controller puts into every worker Job, by digest. Produced by
 # worker-image.yml; copy the printed digest here.
 homelab_worker_image: "localhost/codex-worker@sha256:<manifest-digest>"
+# Inputs of worker-image.yml (docs/deploy/README.md, "Worker image").
+# The base image: an OCI layout archive on the build host, its sha256, its
+# manifest digest and its layer count (docs/deploy/README.md, "The worker
+# base image").
+homelab_worker_image_base_archive: "/srv/codex-images/worker-base.tar"
+homelab_worker_image_base_sha256: "<sha256-of-the-base-archive>"
+homelab_worker_image_base_manifest: "sha256:<manifest-digest-of-the-base-image>"
+homelab_worker_image_base_layers: 12
+# Git, built offline from the signed upstream release (the build verifies the
+# tarball sha256 and the signature against the pinned release key
+# fingerprint homelab_git_release_fingerprint).
+homelab_git_version: "2.56.1"
+homelab_git_tarball_url: "https://<kernel-archive-host>/pub/software/scm/git/git-2.56.1.tar.xz"
+homelab_git_tarball_sha256: "f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f"
+homelab_git_signature_url: "https://<kernel-archive-host>/pub/software/scm/git/git-2.56.1.tar.sign"
+homelab_git_release_key_url: "https://<kernel-git-host>/pub/scm/docs/kernel/pgpkeys.git/plain/keys/20D04E5A713660A7.asc"
+# A BARE clone of this repository (git clone --bare) on the build host, and
+# the commit its refs/heads/main must name; it becomes the image's mirror.
+homelab_worker_mirror_source: "/srv/codex-mirror/agent-homelab.git"
+homelab_worker_mirror_commit: "<40-hex-commit-of-refs-heads-main>"
 
 # --- Controller -----------------------------------------------------------
 # Worker route: cmd/controller accepts a single provider only as this fixed
@@ -97,10 +134,12 @@ homelab_controller_repositories:
   example/repo:
     Transport: "https"
     Location: "https://git.example.invalid/example/repo.git"
+# The worker's Location is fixed by the image: its mirror is always at
+# /opt/codex-repositories/agent-homelab.git (worker-image.yml checks this).
 homelab_worker_repositories:
   example/repo:
     Transport: "file"
-    Location: "/srv/mirror/repo.git"
+    Location: "/opt/codex-repositories/agent-homelab.git"
     AllowFile: true
 # GitHub noreply identity that authors worker result commits.
 homelab_worker_result_author_name: "Example Worker"

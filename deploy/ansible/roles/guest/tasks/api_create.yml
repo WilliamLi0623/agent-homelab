@@ -15,17 +15,22 @@
 - name: Create the guest with its ownership tags
   community.proxmox.proxmox:
     api_host: "{{ homelab_pve_api_host }}"
+    api_port: "{{ homelab_pve_api_port }}"
     api_user: "{{ homelab_pve_operator_token_user }}"
     api_token_id: "{{ homelab_pve_operator_token_id }}"
     api_token_secret: "{{ homelab_pve_operator_token_secret }}"
-    validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+    validate_certs: true
+    ca_path: "{{ homelab_pve_ca_file | default(omit, true) }}"
     node: "{{ homelab_pve_node }}"
     vmid: "{{ homelab_verified_vmid }}"
     hostname: "{{ homelab_identity_guest.guest_hostname }}"
     ostemplate: "{{ homelab_pve_ostemplate }}"
     ostype: ubuntu
     storage: "{{ homelab_pve_storage }}"
-    disk: "{{ homelab_identity_guest.disk_gib | string }}"
+    # <storage>:<GiB> makes Proxmox VE allocate a new volume. A bare number
+    # is sent as rootfs=<n>, which Proxmox VE 9 reads as a host path and
+    # refuses for an API token ("Only root can pass arbitrary filesystem paths").
+    disk: "{{ homelab_pve_storage }}:{{ homelab_identity_guest.disk_gib | int }}"
     cores: "{{ homelab_identity_guest.cores }}"
     memory: "{{ homelab_identity_guest.memory }}"
     swap: "{{ homelab_identity_guest.swap }}"
@@ -59,10 +64,12 @@
 - name: Start the guest
   community.proxmox.proxmox:
     api_host: "{{ homelab_pve_api_host }}"
+    api_port: "{{ homelab_pve_api_port }}"
     api_user: "{{ homelab_pve_operator_token_user }}"
     api_token_id: "{{ homelab_pve_operator_token_id }}"
     api_token_secret: "{{ homelab_pve_operator_token_secret }}"
-    validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+    validate_certs: true
+    ca_path: "{{ homelab_pve_ca_file | default(omit, true) }}"
     node: "{{ homelab_pve_node }}"
     vmid: "{{ homelab_verified_vmid }}"
     state: started

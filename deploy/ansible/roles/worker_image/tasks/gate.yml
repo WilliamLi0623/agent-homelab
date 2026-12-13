@@ -6,7 +6,7 @@
   ansible.builtin.include_tasks: assemble.yml
   vars:
     homelab_assemble_name: rootfs
-    homelab_assemble_archive: "{{ homelab_wi }}/worker-image.tar"
+    homelab_assemble_archive: "{{ homelab_wi_receipt.output }}"
     homelab_assemble_manifest: "{{ homelab_wi_receipt.manifest }}"
     homelab_assemble_layers: "{{ homelab_worker_image_base_layers | int + 2 }}"
     homelab_assemble_sha256: [usr/local/bin/codex-agentd, usr/bin/git]
@@ -85,7 +85,7 @@
   changed_when: false
   failed_when: >-
     homelab_wi_g5.rc != 0
-    or homelab_wi_g5.stdout is not match('^self-test: pass source_checkout [0-9]+\.[0-9]{3}$')
+    or homelab_wi_g5.stdout is not match('^self-test: pass source_checkout [0-9]+[.][0-9]{3}$')
     or (homelab_wi_g5.stdout.split()[-1] | float) > (homelab_worker_selftest_max_seconds | float)
 
 - name: G7 tools of the configured route  # homelab-allow-templated-argv: the program runs inside the fixed bwrap sandbox command of this file.
@@ -102,6 +102,7 @@
     mode: "0600"
     content: >-
       {{ {'manifest': homelab_wi_receipt.manifest, 'tag': homelab_worker_image_tag, 'inputs': homelab_wi_inputs,
+          'image': homelab_wi_receipt.output, 'image_receipt': homelab_wi_receipt_file,
           'git_version': homelab_wi_g1.stdout, 'agentd_sha256': homelab_wi_agentd_sha256,
           'selftest': homelab_wi_g5.results | map(attribute='stdout') | list,
           'passed': ['G0', 'G1', 'G3', 'G5', 'G7']} | to_nice_json }}

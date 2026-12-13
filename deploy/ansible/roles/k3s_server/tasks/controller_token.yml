@@ -1,24 +1,36 @@
 ---
 # Read the codex-controller service account token from its Secret. The token
 # controller fills the Secret asynchronously, so this waits. Used by
-# k3s-server.yml and, on every run, by controller.yml.
-- name: Read the issued token
-  kubernetes.core.k8s_info:
-    kubeconfig: "{{ homelab_k3s_kubeconfig }}"
-    kind: Secret
-    namespace: "{{ homelab_k3s_namespace }}"
-    name: "{{ homelab_k3s_controller_sa }}-token"
-  register: homelab_k3s_token_read
-  until: >-
-    homelab_k3s_token_read.resources | length == 1
-    and (homelab_k3s_token_read.resources[0].data | default({})).token is defined
-  retries: 30
-  delay: 2
-  when: not ansible_check_mode
-  no_log: true
+# k3s-server.yml and, on every run, by controller.yml. The condition lives
+# here (not on the caller's include_role): a role default is not visible
+# where the caller's `when:` is evaluated.
+- name: Read the issued Controller token
+  when: homelab_k3s_issue_controller_token | bool
+  block:
+    # Read-only, so it also runs in check mode; check mode does not wait for
+    # a Secret that only an apply run creates.
+    - name: Read the issued token
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ homelab_k3s_kubeconfig }}"
+        kind: Secret
+        namespace: "{{ homelab_k3s_namespace }}"
+        name: "{{ homelab_k3s_controller_sa }}-token"
+      register: homelab_k3s_token_read
+      until: >-
+        ansible_check_mode
+        or (homelab_k3s_token_read.resources | default([]) | length == 1
+            and (homelab_k3s_token_read.resources[0].data | default({})).token is defined)
+      retries: 30
+      delay: 2
+      # A fresh guest in check mode has no cluster yet: not a failure there.
+      failed_when: homelab_k3s_token_read.resources is not defined and not ansible_check_mode
+      check_mode: false
+      no_log: true
 
-- name: Keep the token in memory for the controller play
-  ansible.builtin.set_fact:
-    homelab_kubernetes_token_issued: "{{ homelab_k3s_token_read.resources[0].data.token | b64decode }}"
-  when: not ansible_check_mode
-  no_log: true
+    - name: Keep the token in memory for the controller play
+      ansible.builtin.set_fact:
+        homelab_kubernetes_token_issued: "{{ homelab_k3s_token_read.resources[0].data.token | b64decode }}"
+      when: >-
+        homelab_k3s_token_read.resources | default([]) | length == 1
+        and (homelab_k3s_token_read.resources[0].data | default({})).token is defined
+      no_log: true

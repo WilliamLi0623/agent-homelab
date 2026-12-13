@@ -17,10 +17,14 @@
 # Proxmox VE API token secret (the UUID part only) of the operator identity
 # that Ansible uses for guest creation (homelab_pve_operator_token_user!id).
 vault_homelab_pve_operator_token_secret: "<operator-token-uuid>"
-# The Controller's own token in the form user@realm!tokenid=<secret> as one string.
-# proxmox_prereqs can create it (homelab_pve_create_controller_token: true)
-# and writes it encrypted to a separate vars file; see docs/deploy/README.md.
-vault_homelab_pve_controller_token: "<controller-token>"
+# The Controller's own token, user@realm!tokenid=<secret> as one string, is NOT in this file
+# by default: proxmox.yml creates it (homelab_pve_create_controller_token: true)
+# and writes it, encrypted, to group_vars/all/pve_controller_token.vault.yml,
+# which is then its only source. A second definition here would shadow that
+# file (group_vars files load alphabetically), so proxmox.yml and
+# controller.yml refuse a differing value. Only if you created the token by
+# hand instead, add here:
+#   vault_homelab_pve_controller_token: "<controller-token>"
 # K3s agent join token (workers and the template carry only this one).
 vault_homelab_k3s_agent_token: "<k3s-agent-join-token>"
 # Kubernetes bearer token of the codex-controller service account (only when

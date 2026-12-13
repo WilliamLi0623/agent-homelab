@@ -2,3 +2,14 @@
 # verify.yml is read-only: every probe reads, nothing is changed. Each row is
 # PASS or FAIL; the play fails at the end if any row failed.
 homelab_verify_rows: []
+# How many checks each component reports. A component that reports fewer
+# rows (its play matched no host, or a check was skipped) FAILS the run: a
+# missing check is never a PASS.
+homelab_verify_expected_rows:
+  proxmox: 6
+  k3s: 13
+  controller: 7
+# Components deliberately not verified in this run, for example [controller]
+# before controller.yml has run. Their identity check and rows are skipped
+# and the summary names them as SKIPPED; they are not counted as PASS.
+homelab_verify_skip: []

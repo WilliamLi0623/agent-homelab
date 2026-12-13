@@ -32,28 +32,43 @@
         checksum: "sha256:{{ homelab_kueue_manifest_sha256 }}"
         mode: "0600"
 
-    - name: Apply the Kueue manifest (server side; its CRDs are too large for client-side apply)
+    - name: Look for the downloaded Kueue manifest
+      ansible.builtin.stat:
+        path: "/root/kueue-{{ homelab_kueue_version }}.yaml"
+      register: homelab_kueue_manifest_file
+
+    - name: Read the pinned Kueue manifest (checked above against its sha256)
+      ansible.builtin.slurp:
+        src: "/root/kueue-{{ homelab_kueue_version }}.yaml"
+      register: homelab_kueue_manifest_read
+      when: homelab_kueue_manifest_file.stat.exists
+
+    # The upstream manager has no toleration for the server's control taint
+    # (render_k3s_addons.py does the same for the packaged addons). Adding it
+    # to the applied object, not patching it afterwards, keeps one field
+    # manager and one apply per run.
+    - name: Apply the Kueue manifest with the control-taint toleration (server side; its CRDs are too large for client-side apply)
       kubernetes.core.k8s:
         kubeconfig: "{{ homelab_k3s_kubeconfig }}"
-        src: "/root/kueue-{{ homelab_kueue_version }}.yaml"
+        definition: "{{ homelab_kueue_documents }}"
         apply: true
         server_side_apply:
           field_manager: agent-homelab
           force_conflicts: false
         state: present
+      vars:
+        homelab_kueue_upstream: >-
+          {{ homelab_kueue_manifest_read.content | b64decode | ansible.builtin.from_yaml_all | select | list }}
+        homelab_kueue_documents: >-
+          {{ homelab_kueue_upstream | rejectattr('kind', 'equalto', 'Deployment') | list
+             + (homelab_kueue_upstream | selectattr('kind', 'equalto', 'Deployment')
+                | map('combine', {'spec': {'template': {'spec': {'tolerations': [homelab_k3s_control_toleration]}}}},
+                      recursive=True, list_merge='append_rp') | list) }}
       when: not ansible_check_mode
 
-    - name: Look for the Kueue API (absent before the first apply)
-      kubernetes.core.k8s_info:
-        kubeconfig: "{{ homelab_k3s_kubeconfig }}"
-        kind: ClusterQueue
-        api_version: kueue.x-k8s.io/v1beta2
-      register: homelab_kueue_crd
-
-    # In check mode on a fresh cluster the Kueue API does not exist yet, so
-    # the two steps below are reported as skipped instead of failing.
+    # Mandatory after every apply: the queues below are admitted by the
+    # controller's webhooks, so they can only be applied once it runs.
     - name: Wait for the Kueue controller
-      when: homelab_kueue_crd.resources | length == 1
       kubernetes.core.k8s_info:
         kubeconfig: "{{ homelab_k3s_kubeconfig }}"
         kind: Deployment
@@ -63,17 +78,80 @@
         wait_condition:
           type: Available
           status: "True"
-        wait_timeout: 300
+        wait_timeout: "{{ homelab_kueue_wait_seconds | int }}"
+      register: homelab_kueue_manager
+      when: not ansible_check_mode
 
+    - name: Require an available Kueue controller
+      ansible.builtin.assert:
+        that: homelab_kueue_manager.resources | default([]) | length == 1
+        fail_msg: >-
+          kueue-controller-manager is not Available after {{ homelab_kueue_wait_seconds }} s; see
+          `k3s kubectl -n kueue-system describe pod` (an untolerated taint shows up there).
+      when: not ansible_check_mode
+
+    # Whether the API exists (api_found), not how many ClusterQueues there
+    # are: on a fresh cluster there are none, and that skipped the queues.
+    # The API is absent only in check mode before the first apply.
+    - name: Look for the Kueue API
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ homelab_k3s_kubeconfig }}"
+        api_version: kueue.x-k8s.io/v1beta2
+        kind: ClusterQueue
+      register: homelab_kueue_api
+      check_mode: false
+
+    - name: Report the queues an apply run would create
+      ansible.builtin.debug:
+        msg: Check mode before the first Kueue apply; an apply run creates the queues from deploy/kueue.
+      changed_when: true
+      when: ansible_check_mode and not (homelab_kueue_api.api_found | default(false) | bool)
+
+- name: Apply the Controller's queues
+  when: >-
+    homelab_kueue_install | bool
+    and (not ansible_check_mode or homelab_kueue_api.api_found | default(false) | bool)
+  vars:
+    homelab_kueue_queue_documents: >-
+      {{ lookup('ansible.builtin.file', homelab_repo_root ~ '/deploy/kueue/codex-queues.yaml')
+         | ansible.builtin.from_yaml_all | select | list }}
+  block:
+    - name: Read the queue objects before the apply
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ homelab_k3s_kubeconfig }}"
+        api_version: "{{ item.apiVersion }}"
+        kind: "{{ item.kind }}"
+        namespace: "{{ item.metadata.namespace | default(omit) }}"
+        name: "{{ item.metadata.name }}"
+      loop: "{{ homelab_kueue_queue_documents }}"
+      loop_control:
+        label: "{{ item.kind }}/{{ item.metadata.name }}"
+      register: homelab_kueue_queues_before
+      check_mode: false
+
+    # Server-side apply is idempotent on the server, but the module reports a
+    # change whenever anything in the object differs (managed fields, status),
+    # so the first rerun after creation reported a change. A change here
+    # means: the object was absent or its spec differs.
     - name: Apply the Controller's queues from deploy/kueue
-      when: homelab_kueue_crd.resources | length == 1
       kubernetes.core.k8s:
         kubeconfig: "{{ homelab_k3s_kubeconfig }}"
-        definition: "{{ lookup('ansible.builtin.file', homelab_repo_root ~ '/deploy/kueue/codex-queues.yaml') | ansible.builtin.from_yaml_all | list }}"
+        definition: "{{ item.0 }}"
         apply: true
         server_side_apply:
           field_manager: agent-homelab
         state: present
+      loop: "{{ homelab_kueue_queue_documents | zip(homelab_kueue_queues_before.results) | list }}"
+      loop_control:
+        label: "{{ item.0.kind }}/{{ item.0.metadata.name }}"
+      register: homelab_kueue_queue_applied
+      # The controller's webhook can take a moment to answer after it is Available.
+      retries: 12
+      delay: 5
+      until: homelab_kueue_queue_applied is not failed
+      changed_when: >-
+        item.1.resources | default([]) | length == 0
+        or (item.1.resources[0].spec | default({})) != (homelab_kueue_queue_applied.result.spec | default({}))
 
 - name: Create the model route and worker policy Secrets
   kubernetes.core.k8s:

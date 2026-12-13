@@ -72,7 +72,8 @@
     mode: "0644"
     owner: "{{ homelab_file_owner }}"
     group: "{{ homelab_file_group }}"
-  loop: "{{ homelab_controller_extra_ca | dict2items(key_name='name', value_name='cert') }}"
+  # An empty certificate exists only in check mode before K3s is installed.
+  loop: "{{ homelab_controller_extra_ca | dict2items(key_name='name', value_name='cert') | rejectattr('cert', 'equalto', '') | list }}"
   loop_control:
     label: "{{ item.name }}"
   notify: [Update CA certificates, Restart controller]

@@ -36,6 +36,11 @@
     ansible_connection: "{{ homelab_guest_connection }}"
     ansible_host: "{{ hostvars[groups['proxmox_nodes'][0]]['ansible_host'] }}"
     ansible_user: "{{ hostvars[groups['proxmox_nodes'][0]]['ansible_user'] | default('root') }}"
+    # The connection to the guests is the SSH connection to the node: same
+    # port and key. Its host key is checked against the known-hosts file of
+    # the user running Ansible, or the system-wide one (docs/deploy/README.md).
+    ansible_port: "{{ hostvars[groups['proxmox_nodes'][0]]['ansible_port'] | default(omit) }}"
+    ansible_private_key_file: "{{ hostvars[groups['proxmox_nodes'][0]]['ansible_private_key_file'] | default(omit) }}"
     proxmox_vmid: "{{ homelab_verified_vmid }}"
     homelab_guest_component: "{{ homelab_identity_guest.component }}"
     homelab_guest_nonce: "{{ homelab_identity_verified[homelab_identity_guest.component].nonce }}"

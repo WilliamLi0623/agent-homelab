@@ -1,0 +1,62 @@
+---
+# Trust for the Proxmox VE API (runs on the Proxmox host's inventory entry;
+# every file task is delegated to the control node). Certificate
+# verification stays on; this only provides the CA file it verifies with.
+- name: Refuse the removed switch that turned certificate verification off
+  ansible.builtin.assert:
+    that: homelab_pve_validate_certs | default(true) | bool
+    fail_msg: >-
+      The setting 'homelab_pve_validate_certs' was removed: the Proxmox VE API certificate is always verified.
+      Delete the setting and set homelab_pve_ca_file to the node's CA (docs/deploy/README.md,
+      "The Proxmox VE API certificate").
+
+- name: Look for the Proxmox VE CA file on the control node
+  ansible.builtin.stat:
+    path: "{{ homelab_pve_ca_file }}"
+  register: homelab_pve_ca_stat
+  delegate_to: localhost
+  when: homelab_pve_ca_file | length > 0
+
+- name: Fetch the node's CA certificate over the pinned SSH connection (public certificate)
+  when:
+    - homelab_pve_ca_file | length > 0
+    - homelab_pve_ca_fetch | bool
+    - not homelab_pve_ca_stat.stat.exists
+  block:
+    - name: Read /etc/pve/pve-root-ca.pem on the node
+      ansible.builtin.slurp:
+        src: /etc/pve/pve-root-ca.pem
+      register: homelab_pve_ca_read
+      check_mode: false
+
+    - name: Write the CA file on the control node (never over an existing file)
+      ansible.builtin.copy:
+        content: "{{ homelab_pve_ca_read.content | b64decode }}"
+        dest: "{{ homelab_pve_ca_file }}"
+        mode: "0644"
+        force: false
+      delegate_to: localhost
+
+- name: Hash the CA file
+  ansible.builtin.stat:
+    path: "{{ homelab_pve_ca_file }}"
+    checksum_algorithm: sha256
+  register: homelab_pve_ca_hash
+  delegate_to: localhost
+  when: homelab_pve_ca_file | length > 0
+
+- name: Require the CA file when one is configured
+  ansible.builtin.assert:
+    that: homelab_pve_ca_hash.stat.exists or ansible_check_mode
+    fail_msg: >-
+      {{ homelab_pve_ca_file }} does not exist. Copy the node's /etc/pve/pve-root-ca.pem there
+      (or set homelab_pve_ca_fetch: true) and compare its sha256 with `sha256sum /etc/pve/pve-root-ca.pem`
+      on the node's console (docs/deploy/README.md, "The Proxmox VE API certificate").
+  when: homelab_pve_ca_file | length > 0
+
+- name: Show the CA file's sha256 (compare it with the node's console)
+  ansible.builtin.debug:
+    msg: >-
+      Proxmox VE API CA {{ homelab_pve_ca_file }} sha256
+      {{ homelab_pve_ca_hash.stat.checksum | default('(not yet written: check mode)') }}
+  when: homelab_pve_ca_file | length > 0

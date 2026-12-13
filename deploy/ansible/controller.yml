@@ -63,11 +63,12 @@
       ansible.builtin.include_role:
         name: k3s_server
         tasks_from: controller_token.yml
-      when: homelab_k3s_issue_controller_token | bool
     - name: Read the cluster CA certificate (public)
       ansible.builtin.slurp:
         src: /var/lib/rancher/k3s/server/tls/server-ca.crt
       register: homelab_k3s_ca_read
+      # Check mode on a K3s guest that k3s-server.yml has not installed yet.
+      failed_when: homelab_k3s_ca_read.content is not defined and not ansible_check_mode
 
 - name: Controller, MCP gateway and task UI backend
   hosts: "{{ (hostvars[groups['proxmox_nodes'][0]]['homelab_verified_group'] | default({})).get('controller', 'all:!all') }}"
@@ -83,7 +84,7 @@
       homelab-pve-root-ca: "{{ hostvars[groups['proxmox_nodes'][0]]['homelab_pve_ca_read']['content'] | b64decode }}"
       homelab-k3s-ca: >-
         {{ hostvars[groups[hostvars[groups['proxmox_nodes'][0]]['homelab_verified_group']['k3s']][0]]
-           ['homelab_k3s_ca_read']['content'] | b64decode }}
+           ['homelab_k3s_ca_read']['content'] | default('') | b64decode }}
   roles:
     - role: controller
     - role: ui_access

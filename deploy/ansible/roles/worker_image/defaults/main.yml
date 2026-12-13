@@ -1,7 +1,11 @@
 ---
 # Worker image build (worker-image.yml). Long-running and never part of
-# site.yml. Every step writes into one work directory per build and is
-# guarded by creates:, so a rerun resumes after the last finished step.
+# site.yml. One work directory per build (homelab_worker_image_workdir, named
+# after every input). Restartable: each step writes into its own numbered
+# attempt directory (<step>-<n>) and is finished only when its completion
+# receipt <step>-<n>.json exists; a rerun reuses finished steps and starts
+# an unfinished step in a new attempt directory. Nothing is ever deleted:
+# remove abandoned attempt directories by hand if you need the space.
 # The domain logic is the repository's tested tools:
 #   tools/provisioning/worker_image_rootfs.py   assemble a rootfs offline
 #   tools/provisioning/worker_image_layers.py   Git layer, worker layer, manifests
@@ -10,13 +14,19 @@
 # Ansible only orders them, checks their outputs and stops on any failure.
 
 
-# Base image: an OCI layout archive of the worker base (Debian userland with
-# the codex CLI, Git's build dependencies, prlimit). This repository does not
-# yet ship a recipe for it; supply the archive, its sha256 and its manifest
-# digest (docs/deploy/README.md, "What is not automated").
+# Base image: an OCI image layout archive (index.json, blobs/sha256/...) of a
+# linux/amd64 Debian 12 (bookworm) userland with the Codex CLI, Node.js,
+# Git's build dependencies (gcc-12, make, zlib and PCRE2 headers), prlimit
+# and ldd. docs/deploy/README.md, "The worker base image", says how to make it
+# from a public image pinned by digest. Supply the archive path, its sha256,
+# its manifest digest and its layer count.
 homelab_worker_image_base_archive: ""
 homelab_worker_image_base_sha256: ""
 homelab_worker_image_base_layers: 12
+# Files of the base whose sha256 the build root records (the compiler that
+# builds Git). Regular files only: in Debian bookworm usr/bin/gcc-12 is a
+# symbolic link to this file, and the rootfs tool hashes no final link.
+homelab_worker_image_build_root_sha256: [usr/bin/x86_64-linux-gnu-gcc-12]
 
 # Git built from the signed upstream release tarball (procedure section 0.3).
 homelab_git_tarball_url: ""
@@ -34,10 +44,12 @@ homelab_git_tree_manifest_sha256: ""
 homelab_git_build_jobs: 4
 
 # Worker layer inputs: codex-agentd of the same release as the Controller and
-# a source repository whose refs/heads/main is the pinned commit (it becomes
-# the bare mirror inside the image).
+# a BARE Git repository (git clone --bare) whose refs/heads/main is the pinned
+# commit; its objects become the mirror inside the image, always at
+# homelab_worker_image_mirror_path (fixed by tools/provisioning/worker_image_layers.py).
 homelab_worker_agentd: "{{ homelab_artifact_root }}/{{ homelab_release_tree }}/bin/codex-agentd"
 homelab_worker_mirror_source: ""
+homelab_worker_image_mirror_path: /opt/codex-repositories/agent-homelab.git
 
 # Gate G (offline, in the assembled image, procedure section 0.4).
 homelab_worker_selftest_repository: "{{ homelab_worker_repositories.keys() | first }}"

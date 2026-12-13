@@ -23,28 +23,44 @@
     - {api: kueue.x-k8s.io/v1beta2, kind: LocalQueue, ns: "{{ homelab_k3s_namespace }}", name: "{{ homelab_kueue_queue }}"}
     - {api: v1, kind: Secret, ns: "{{ homelab_k3s_namespace }}", name: "{{ homelab_worker_policy_secret_name }}"}
     - {api: v1, kind: Secret, ns: "{{ homelab_k3s_namespace }}", name: "{{ homelab_controller_routes[homelab_controller_route_name].secret_name }}"}
+    - {api: kueue.x-k8s.io/v1beta2, kind: ClusterQueue, name: codex}
+    - {api: kueue.x-k8s.io/v1beta2, kind: ResourceFlavor, name: default-flavor}
   loop_control:
     label: "{{ item.kind }}/{{ item.name }}"
   register: homelab_verify_objects
   failed_when: false
   no_log: true
 
+- name: Read the Kueue controller
+  kubernetes.core.k8s_info:
+    kubeconfig: /etc/rancher/k3s/k3s.yaml
+    kind: Deployment
+    namespace: kueue-system
+    name: kueue-controller-manager
+  register: homelab_verify_kueue
+  failed_when: false
+
 - name: Record the K3s node rows
   ansible.builtin.set_fact:
     homelab_verify_rows: >-
       {{ homelab_verify_rows + [
-           {'check': 'K3s server node Ready', 'ok': ready | length > 0},
-           {'check': 'K3s server keeps the codex-control NoSchedule taint',
-            'ok': taints | selectattr('key', 'equalto', 'codex-control') | selectattr('effect', 'equalto', 'NoSchedule') | list | length == 1}] }}
+           {'component': 'k3s', 'check': 'K3s server node Ready', 'ok': ready | length > 0},
+           {'component': 'k3s', 'check': 'K3s server keeps the codex-control NoSchedule taint',
+            'ok': taints | selectattr('key', 'equalto', 'codex-control') | selectattr('effect', 'equalto', 'NoSchedule') | list | length == 1},
+           {'component': 'k3s', 'check': 'Kueue controller available (admits worker Jobs)',
+            'ok': kueue_available | length > 0}] }}
   vars:
     node: "{{ homelab_verify_nodes.resources | default([]) | first | default({}) }}"
     ready: "{{ node.status.conditions | default([]) | selectattr('type', 'equalto', 'Ready') | selectattr('status', 'equalto', 'True') | list }}"
     taints: "{{ node.spec.taints | default([]) }}"
+    kueue_available: >-
+      {{ (homelab_verify_kueue.resources | default([]) | first | default({})).status.conditions | default([])
+         | selectattr('type', 'equalto', 'Available') | selectattr('status', 'equalto', 'True') | list }}
 
 - name: Record one row per Kubernetes object (presence only)
   ansible.builtin.set_fact:
     homelab_verify_rows: >-
-      {{ homelab_verify_rows + [{'check': item.item.kind ~ ' ' ~ item.item.name ~ ' exists',
+      {{ homelab_verify_rows + [{'component': 'k3s', 'check': item.item.kind ~ ' ' ~ item.item.name ~ ' exists',
                                  'ok': (item.resources | default([]) | length) == 1}] }}
   loop: "{{ homelab_verify_objects.results }}"
   loop_control:

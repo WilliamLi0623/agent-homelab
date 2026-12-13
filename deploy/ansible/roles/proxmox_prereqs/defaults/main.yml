@@ -14,7 +14,6 @@ homelab_pve_prereqs_mode: verify
 # homelab_pve_token_vault_file. A rerun after a successful creation finds that
 # file and changes nothing.
 homelab_pve_create_controller_token: false
-homelab_pve_token_vault_file: "{{ inventory_dir }}/group_vars/all/pve_controller_token.vault.yml"
 homelab_pve_vault_password_file: ""
 # Token expiry as a fixed Unix time (0 = never; a bounded lifetime is
 # recommended).

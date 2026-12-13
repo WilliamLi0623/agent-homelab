@@ -1,0 +1,37 @@
+---
+# Find a finished attempt of one build step, or name a new attempt directory.
+# Input: homelab_attempt_name. Output: homelab_attempt with
+#   reuse: the completion receipt of a finished attempt (or none),
+#   dir:   the new attempt directory to use when there is none.
+# A step is finished only when its receipt <name>-<n>.json exists; it is
+# written after the step succeeded. A directory without its receipt (an
+# interrupted or failed attempt) is never reused and never deleted.
+- name: Find the finished attempts of {{ homelab_attempt_name }}
+  ansible.builtin.find:
+    paths: "{{ homelab_wi }}"
+    patterns: ["{{ homelab_attempt_name }}-*.json"]
+  register: homelab_attempt_receipts
+
+- name: Find every attempt directory of {{ homelab_attempt_name }}
+  ansible.builtin.find:
+    paths: "{{ homelab_wi }}"
+    patterns: ["{{ homelab_attempt_name }}-*"]
+    file_type: directory
+  register: homelab_attempt_dirs
+
+- name: Read the receipts of {{ homelab_attempt_name }}
+  ansible.builtin.slurp:
+    src: "{{ item.path }}"
+  loop: "{{ homelab_attempt_receipts.files | sort(attribute='path') }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  register: homelab_attempt_receipt_read
+
+- name: Choose a finished attempt, or a new attempt directory, of {{ homelab_attempt_name }}
+  ansible.builtin.set_fact:
+    homelab_attempt:
+      reuse: >-
+        {{ homelab_attempt_receipt_read.results | map(attribute='content') | map('b64decode') | map('from_json')
+           | selectattr('inputs_sha256', 'defined') | selectattr('inputs_sha256', 'equalto', homelab_wi_inputs_sha256)
+           | first | default(none) }}
+      dir: "{{ homelab_wi }}/{{ homelab_attempt_name }}-{{ homelab_attempt_dirs.matched + 1 }}"

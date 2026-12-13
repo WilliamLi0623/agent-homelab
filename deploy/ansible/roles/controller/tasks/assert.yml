@@ -5,12 +5,48 @@
 # tests/provisioning/test_ansible_deploy.py checks the same rule table.
 - name: Resolve the Kubernetes token and the principal records
   ansible.builtin.set_fact:
+    # With issuance on (the default) the token comes only from the cluster
+    # (read in this run); the vault value is used only with issuance off.
     homelab_kubernetes_token_effective: >-
-      {{ (hostvars[(groups[homelab_verified_groups.k3s | default('homelab_no_verified_guest')] | default(['none']))[0]]
-          | default({})).homelab_kubernetes_token_issued
-         | default(homelab_kubernetes_token, true) }}
+      {{ ((hostvars[(groups[homelab_verified_groups.k3s | default('homelab_no_verified_guest')] | default(['none']))[0]]
+           | default({})).homelab_kubernetes_token_issued | default(''))
+         if homelab_k3s_issue_controller_token | bool else homelab_kubernetes_token }}
     homelab_controller_principal_records: []
   no_log: true
+
+- name: Note whether the Kubernetes token is still to be issued (no value shown)
+  ansible.builtin.set_fact:
+    homelab_kubernetes_token_missing: "{{ homelab_kubernetes_token_effective | length == 0 }}"
+  no_log: true
+
+- name: Note a Kubernetes token that only an apply run can read
+  ansible.builtin.debug:
+    msg: >-
+      Check mode: the Controller's Kubernetes token is not issued yet (run k3s-server.yml); an apply
+      run reads it from the cluster. The token checks below accept its absence in check mode only.
+  when:
+    - ansible_check_mode
+    - homelab_k3s_issue_controller_token | bool
+    - homelab_kubernetes_token_missing | bool
+
+# One precedence rule: when proxmox.yml wrote the token file, it is the only
+# source of vault_homelab_pve_controller_token (see homelab_common).
+- name: Compare the effective Proxmox token with the token file (no values shown)
+  ansible.builtin.set_fact:
+    homelab_pve_token_sources_agree: >-
+      {{ (lookup('ansible.builtin.file', homelab_pve_token_vault_file) | from_yaml).vault_homelab_pve_controller_token
+         == (vault_homelab_pve_controller_token | default('')) }}
+  when: homelab_pve_token_vault_file is file
+  no_log: true
+
+- name: Require one source for the Controller's Proxmox token
+  ansible.builtin.assert:
+    that: homelab_pve_token_sources_agree | bool
+    fail_msg: >-
+      {{ homelab_pve_token_vault_file }} holds the token proxmox.yml created, but the effective
+      vault_homelab_pve_controller_token differs (vault.yml or another group_vars file also defines it
+      and wins). Remove it from every other file (docs/deploy/README.md, "Secrets").
+  when: homelab_pve_token_vault_file is file
 
 - name: Build the principal records (name, sha256 of the token, scopes)
   ansible.builtin.set_fact:
@@ -44,7 +80,9 @@
       - homelab_gateway_token != homelab_gateway_controller_token
       # Proxmox token form user@realm!tokenid=<secret>; a Kubernetes token is set.
       - homelab_pve_controller_token is match('^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+![A-Za-z0-9._-]+=[A-Za-z0-9-]+$')
-      - homelab_kubernetes_token_effective | length > 0
+      - >-
+        homelab_kubernetes_token_effective | length > 0
+        or (ansible_check_mode and homelab_k3s_issue_controller_token | bool)
       - "'<' not in homelab_kubernetes_token_effective"
     fail_msg: >-
       Every bearer credential must be at least {{ homelab_token_min_length }} characters of
@@ -80,6 +118,14 @@
       executable line: their own message calls it "retired and frozen". Set
       homelab_controller_retirement_optin: true if you accept that (docs/deploy/README.md, "Status").
 
+- name: Require a built release (build.yml writes its receipt)
+  ansible.builtin.assert:
+    that: homelab_release_tree | length > 0
+    fail_msg: >-
+      No release to install: {{ homelab_release_receipt_file }} does not exist. Run build.yml first
+      (it writes that receipt after a complete build), or set homelab_release_tree to a tree that is
+      still in {{ homelab_artifact_root }} (rollback).
+
 - name: Check the platform endpoints and the worker settings
   ansible.builtin.assert:
     that:
@@ -102,10 +148,11 @@
       - homelab_controller_routes[homelab_controller_route_name].base_url is match('^https://')
       - homelab_controller_routes[homelab_controller_route_name].secret_name is match('^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$')
       - homelab_controller_routes[homelab_controller_route_name].secret_key is match('^[-._a-zA-Z0-9]+$')
-      - homelab_worker_result_author_email is match('^[0-9]+\+[A-Za-z0-9-]+@users\.noreply\.github\.com$')
+      - homelab_worker_result_author_email is match('^[0-9]+[+][A-Za-z0-9-]+@users[.]noreply[.]github[.]com$')
       - homelab_controller_repositories | length > 0
       - homelab_controller_intake_paused | string | lower in ['true', 'false', 'yes', 'no', '1', '0']
       - homelab_release_tree is match('^[0-9a-f]{40}([0-9a-f]{24})?$')
+      # A missing build is reported by "Require a built release" above.
     fail_msg: >-
       Proxmox and Kubernetes URLs must be https (http only on loopback), the Proxmox
       token user@realm!id=<secret>, the template VMID 3900-3902, the worker image
@@ -118,7 +165,7 @@
 - name: Check that every listener is loopback
   ansible.builtin.assert:
     that:
-      - item is match('^(127\.[0-9]+\.[0-9]+\.[0-9]+|\[::1\]|localhost):[0-9]+$')
+      - item is match('^(127[.][0-9]+[.][0-9]+[.][0-9]+|[[]::1[]]|localhost):[0-9]+$')
     fail_msg: "{{ item }}: the Controller, the gateway and the UI backend listen on loopback only."
     quiet: true
   loop:

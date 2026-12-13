@@ -33,7 +33,7 @@
   ansible.builtin.set_fact:
     homelab_verify_rows: >-
       {{ homelab_verify_rows
-         + [{'check': homelab_controller_unit ~ ' active',
+         + ([{'check': homelab_controller_unit ~ ' active',
              'ok': (ansible_facts.services[homelab_controller_unit ~ '.service'].state | default('')) == 'running'},
             {'check': homelab_gateway_unit ~ ' active', 'ok': (ansible_facts.services[homelab_gateway_unit ~ '.service'].state | default('')) == 'running'},
             {'check': homelab_ui_unit ~ ' active', 'ok': (ansible_facts.services[homelab_ui_unit ~ '.service'].state | default('')) == 'running'},
@@ -44,11 +44,12 @@
              'ok': homelab_verify_files.results | rejectattr('stat.exists') | list | length == 0
                    and homelab_verify_files.results | map(attribute='stat') | rejectattr('mode', 'equalto', '0600') | list | length == 0
                    and homelab_verify_files.results | map(attribute='stat') | rejectattr('pw_name', 'equalto', 'root') | list | length == 0
-                   and homelab_verify_files.results | map(attribute='stat') | rejectattr('nlink', 'equalto', 1) | list | length == 0}] }}
+                   and homelab_verify_files.results | map(attribute='stat') | rejectattr('nlink', 'equalto', 1) | list | length == 0}]
+            | map('combine', {'component': 'controller'}) | list) }}
   vars:
     expected_intake: "{{ 'paused' if homelab_controller_intake_paused | bool else 'open' }}"
     ports: "{{ [homelab_controller_listen, homelab_gateway_listen, homelab_ui_listen] | map('split', ':') | map('last') | list }}"
     exposed: >-
       {{ homelab_verify_ss.stdout_lines | map('split') | map(attribute=3)
          | select('search', ':(' ~ (ports | join('|')) ~ ')$')
-         | reject('match', '^(127\.|\[::1\])') | list }}
+         | reject('match', '^(127[.]|[[]::1[]])') | list }}
