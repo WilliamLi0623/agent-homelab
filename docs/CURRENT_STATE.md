@@ -38,7 +38,11 @@ remain in force.
   the old Git files are hidden; new template disk copy, pointer switch,
   Controller image by digest. No rollback; nothing deleted.
 - 2026-12-12: on the owner's instruction ("open intake") intake was reopened
-  after the rebuild and the second test task was submitted; it SUCCEEDED. All cells were observed and passed, including setup inside the
+  after the rebuild, and the orchestrator's operator session submitted the
+  second test task through the gateway on the Controller guest, under the same
+  delegation as the first task (the owner had replied "open intake" to the
+  orchestrator's offer to open intake and submit one minimal read-only test task
+  itself). It SUCCEEDED. All cells were observed and passed, including setup inside the
   worker, the model call on the fixed route, the mandatory mid-run Controller
   restart with durable state intact, validation, release and verified stop.
   Submission to release took about 2 minutes 17 seconds.
