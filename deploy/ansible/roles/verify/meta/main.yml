@@ -1,0 +1,12 @@
+---
+galaxy_info:
+  role_name: verify
+  author: agent-homelab contributors
+  description: Read-only PASS/FAIL checks of a deployment.
+  license: MIT
+  min_ansible_version: "2.17"
+  platforms:
+    - name: Ubuntu
+      versions: [all]
+dependencies:
+  - role: homelab_common

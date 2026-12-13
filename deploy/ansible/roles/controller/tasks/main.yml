@@ -1,0 +1,25 @@
+---
+# Runs inside the Controller guest (group controller). Order: validate every
+# input, install the release tree, render configuration, check the rendered
+# files, then (re)start only the services whose files changed and read back.
+- name: Validate the inputs
+  ansible.builtin.import_tasks: assert.yml
+  # Always: every later step (also --tags intake) needs the validated facts.
+  tags: [always]
+
+- name: Install the release
+  ansible.builtin.import_tasks: install.yml
+  tags: [controller, controller-install]
+
+- name: Render the configuration
+  ansible.builtin.import_tasks: config.yml
+  tags: [controller, controller-config, intake]
+
+- name: Install the units
+  ansible.builtin.import_tasks: units.yml
+  tags: [controller, controller-units, intake]
+
+- name: Read back the running services
+  ansible.builtin.import_tasks: verify.yml
+  tags: [controller, controller-verify, intake]
+  when: homelab_manage_system | bool and not ansible_check_mode

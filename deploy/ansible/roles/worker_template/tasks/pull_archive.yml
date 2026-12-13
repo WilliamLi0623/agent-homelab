@@ -1,0 +1,34 @@
+---
+# Proxmox host: fetch the gated preload archive from the K3s server into the
+# record directory (once).
+- name: Check the record directory
+  ansible.builtin.assert:
+    that: homelab_pve_record_dir is match('^/') and homelab_pve_record_dir not in ['/', '/tmp', '/root']
+    fail_msg: Set homelab_pve_record_dir to a root-only directory on large storage of the Proxmox host.
+
+- name: Create the record directory
+  ansible.builtin.file:
+    path: "{{ homelab_pve_record_dir }}"
+    state: directory
+    mode: "0700"
+    owner: root
+    group: root
+
+- name: Assert the K3s guest's identity before reading from it
+  ansible.builtin.include_role:
+    name: guest
+    tasks_from: identity.yml
+  vars:
+    homelab_identity_guest: "{{ homelab_k3s_guest }}"
+
+- name: Pull the preload archive from the K3s server (once)
+  vars:
+    homelab_identity_guest: "{{ homelab_k3s_guest }}"
+  ansible.builtin.command:
+    argv:
+      - pct
+      - pull
+      - "{{ homelab_verified_vmid }}"
+      - "{{ homelab_worker_image_pinned_archive }}"
+      - "{{ homelab_pve_record_dir }}/{{ homelab_worker_image_build_id }}-pinned.tar"
+    creates: "{{ homelab_pve_record_dir }}/{{ homelab_worker_image_build_id }}-pinned.tar"

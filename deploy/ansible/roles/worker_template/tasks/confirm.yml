@@ -1,0 +1,13 @@
+---
+# Input: homelab_confirm_value (what the operator passed) and
+# homelab_confirm_expected (what this step requires, naming the exact VMID
+# and action). A generic value such as "yes" can never match.
+- name: Require the exact confirmation for this target and action
+  ansible.builtin.assert:
+    that:
+      - homelab_worker_template_vmid | int >= 3900 and homelab_worker_template_vmid | int <= 3902
+      - homelab_confirm_value | string == homelab_confirm_expected | string
+    fail_msg: >-
+      This step changes template guest {{ homelab_worker_template_vmid }} ({{ homelab_confirm_action }}).
+      Rerun with -e {{ homelab_confirm_variable }}={{ homelab_confirm_expected }} after reading
+      docs/deploy/README.md.

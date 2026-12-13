@@ -1,0 +1,118 @@
+---
+# Read-back after a (re)start. Prints no credential: every task that sends or
+# reads one is no_log, and only derived facts (status codes, key names,
+# match/mismatch) are shown.
+- name: Wait for the Controller's health endpoint
+  ansible.builtin.uri:
+    url: "{{ homelab_controller_url }}/v1/health"
+    return_content: true
+  register: homelab_health
+  until: homelab_health.status == 200
+  retries: "{{ (homelab_controller_start_timeout | int / 3) | int }}"
+  delay: 3
+
+- name: Read the Controller's readiness
+  ansible.builtin.uri:
+    url: "{{ homelab_controller_url }}/v1/ready"
+    status_code: [200, 503]
+  register: homelab_ready
+
+- name: Ask the UI backend for the task list (operator token)
+  ansible.builtin.uri:
+    url: "{{ 'http://' ~ homelab_ui_listen }}/ui/api/tasks"
+    headers:
+      Authorization: "Bearer {{ homelab_ui_operator_token }}"
+    status_code: [200, 401, 403, 502, 503]
+  register: homelab_ui_probe
+  until: homelab_ui_probe.status != 503
+  retries: 10
+  delay: 3
+  no_log: true
+
+- name: Initialise an MCP session with the gateway (gateway token)
+  ansible.builtin.uri:
+    url: "{{ 'http://' ~ homelab_gateway_listen }}/mcp"
+    method: POST
+    body_format: json
+    body:
+      jsonrpc: "2.0"
+      id: 1
+      method: initialize
+      params:
+        protocolVersion: "2025-06-18"
+        capabilities: {}
+        clientInfo: {name: homelab-verify, version: "1"}
+    headers:
+      Authorization: "Bearer {{ homelab_gateway_token }}"
+    status_code: [200, 401, 403]
+  register: homelab_gateway_probe
+  retries: 10
+  delay: 3
+  until: homelab_gateway_probe.status is defined
+  no_log: true
+
+- name: List the listening TCP sockets
+  ansible.builtin.command:
+    argv: [ss, -ltnH]
+  register: homelab_listeners
+  changed_when: false
+
+- name: Read the Controller's main process ID
+  ansible.builtin.command:
+    argv: [systemctl, show, -p, MainPID, --value, "{{ homelab_controller_unit }}"]
+  register: homelab_controller_pid
+  changed_when: false
+
+- name: Read the running Controller's environment
+  ansible.builtin.slurp:
+    src: "/proc/{{ homelab_controller_pid.stdout }}/environ"
+  register: homelab_controller_environ
+  no_log: true
+
+- name: Compare the running environment with the rendered one (no values shown)
+  ansible.builtin.set_fact:
+    homelab_env_lines: >-
+      {{ (homelab_controller_environ.content | b64decode).split('\x00') | select | list }}
+  no_log: true
+
+- name: Summarise the read-back
+  ansible.builtin.set_fact:
+    homelab_controller_readback:
+      health: "{{ homelab_health.status }}"
+      intake: "{{ homelab_health.json.intake | default('?') }}"
+      intake_expected: "{{ 'paused' if homelab_controller_intake_paused | bool else 'open' }}"
+      ready: "{{ homelab_ready.status }}"
+      ui_operator_probe: "{{ homelab_ui_probe.status }}"
+      gateway_initialize: "{{ homelab_gateway_probe.status }}"
+      worker_image_matches: "{{ ('KUBERNETES_WORKER_IMAGE=' ~ homelab_worker_image) in homelab_env_lines }}"
+      template_matches: "{{ ('PROXMOX_TEMPLATE_VMID=' ~ homelab_worker_template_vmid) in homelab_env_lines }}"
+      intake_env_matches: >-
+        {{ ('CODEX_CONTROLLER_INTAKE_PAUSED=' ~ ('1' if homelab_controller_intake_paused | bool else '0')) in homelab_env_lines }}
+      running_keys: >-
+        {{ homelab_env_lines | map('regex_replace', '=.*$', '')
+           | select('match', '^(CODEX|PROXMOX|KUBERNETES|KUEUE|HOMELAB)_') | sort }}
+      non_loopback_listeners: >-
+        {{ homelab_listeners.stdout_lines | map('split') | map(attribute=3)
+           | select('search', ':(' ~ ([homelab_controller_listen, homelab_gateway_listen, homelab_ui_listen]
+                                      | map('split', ':') | map('last') | join('|')) ~ ')$')
+           | reject('match', '^(127\\.|\\[::1\\])') | list }}
+  no_log: true
+
+- name: Show the read-back
+  ansible.builtin.debug:
+    var: homelab_controller_readback
+
+- name: Require the expected read-back
+  ansible.builtin.assert:
+    that:
+      - homelab_controller_readback.health | int == 200
+      - homelab_controller_readback.intake == homelab_controller_readback.intake_expected
+      - homelab_controller_readback.ui_operator_probe | int == 200
+      - homelab_controller_readback.gateway_initialize | int == 200
+      - homelab_controller_readback.worker_image_matches | bool
+      - homelab_controller_readback.template_matches | bool
+      - homelab_controller_readback.intake_env_matches | bool
+      - homelab_controller_readback.non_loopback_listeners | length == 0
+    fail_msg: >-
+      The services started but the read-back differs (see the summary above).
+      /v1/ready 503 alone is reported, not failed: it means no dispatcher yet.

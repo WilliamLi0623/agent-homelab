@@ -1,0 +1,165 @@
+---
+# Assert a guest's identity before anything changes it. Everything here reads
+# only; it runs on the Proxmox host (delegated) and requires:
+#   - the VMID in the documented range of its component;
+#   - the expected host name, privilege mode and template state;
+#   - the tags homelab-managed and homelab-<component>;
+#   - inside the guest, /etc/homelab-managed naming the component and VMID
+#     (written only by the play that created the guest);
+# unless the VMID is listed in homelab_adopt_vmids (deliberate, dangerous).
+# On success it records a fresh per-run proof: a random nonce written to the
+# control node (homelab_identity_nonce_dir/<component>.nonce, 0600) and kept
+# in homelab_identity_verified[<component>]. Changing tasks get the VMID only
+# through homelab_verified_vmid, which fails unless this proof exists and
+# matches, and guests are reachable only after verified_host.yml added them.
+# Inputs: homelab_identity_guest, homelab_identity_template (true/false/""),
+# homelab_identity_allow_absent, homelab_identity_created_this_run.
+- name: Read the guest configuration on the Proxmox host
+  ansible.builtin.slurp:
+    src: "{{ homelab_pve_lxc_config_dir }}/{{ homelab_identity_guest.vmid }}.conf"
+  delegate_to: "{{ groups['proxmox_nodes'][0] }}"
+  register: homelab_identity_conf
+  failed_when: false
+  check_mode: false
+
+- name: Parse the guest configuration
+  ansible.builtin.set_fact:
+    homelab_identity_present: "{{ homelab_identity_conf.content is defined }}"
+    homelab_identity_config: >-
+      {{ dict((homelab_identity_conf.content | default('') | b64decode).split('[')[0]
+              | regex_findall('(?m)^([A-Za-z0-9_.-]+):[ \t]*(.*)$'))
+         if homelab_identity_conf.content is defined else {} }}
+
+- name: Require the guest to exist unless this step creates it
+  ansible.builtin.assert:
+    that: homelab_identity_present | bool or homelab_identity_allow_absent | bool
+    fail_msg: >-
+      Guest {{ homelab_identity_guest.vmid }} ({{ homelab_identity_guest.component }}) does not exist.
+      Create it first (docs/deploy/README.md, "Guests").
+
+- name: Require the documented VMID range for the component
+  ansible.builtin.assert:
+    that: >-
+      (homelab_identity_guest.component == 'template'
+       and homelab_identity_guest.vmid | int >= 3900 and homelab_identity_guest.vmid | int <= 3902)
+      or (homelab_identity_guest.component != 'template'
+          and homelab_identity_guest.vmid | int >= 100
+          and (homelab_identity_guest.vmid | int < 3000 or homelab_identity_guest.vmid | int > 4999))
+    fail_msg: >-
+      VMID {{ homelab_identity_guest.vmid }} is outside the range of a {{ homelab_identity_guest.component }}
+      guest: templates use 3900-3902; persistent guests stay outside 3000-4999.
+
+- name: Require the guest's configuration to be this project's
+  ansible.builtin.assert:
+    that:
+      - >-
+        ('homelab-managed' in homelab_identity_tags and ('homelab-' ~ homelab_identity_guest.component) in homelab_identity_tags)
+        or homelab_identity_adopted | bool
+      - homelab_identity_config.hostname | default('') == homelab_identity_guest.guest_hostname
+      - (homelab_identity_config.unprivileged | default('0') == '1') == (homelab_identity_guest.unprivileged | bool)
+      - >-
+        (homelab_identity_template | string) == ''
+        or ((homelab_identity_config.template | default('0') == '1') == (homelab_identity_template | bool))
+    fail_msg: >-
+      Guest {{ homelab_identity_guest.vmid }} is not the expected {{ homelab_identity_guest.component }} guest
+      of this deployment (expected host name {{ homelab_identity_guest.guest_hostname }}, tags homelab-managed
+      and homelab-{{ homelab_identity_guest.component }}, unprivileged={{ homelab_identity_guest.unprivileged }}).
+      Nothing was changed. A guest this playbook did not create is never adopted implicitly; see
+      homelab_adopt_vmids in docs/deploy/README.md.
+  vars:
+    homelab_identity_tags: "{{ (homelab_identity_config.tags | default('')).split(';') | map('trim') | list }}"
+    homelab_identity_adopted: "{{ (homelab_identity_guest.vmid | int) in (homelab_adopt_vmids | map('int') | list) }}"
+  when: homelab_identity_present | bool
+
+- name: Read the guest's run state
+  ansible.builtin.command:
+    argv: [pct, status, "{{ homelab_identity_guest.vmid }}"]
+  delegate_to: "{{ groups['proxmox_nodes'][0] }}"
+  register: homelab_identity_status
+  changed_when: false
+  check_mode: false
+  when: homelab_identity_present | bool
+
+- name: Read the ownership marker inside the running guest
+  ansible.builtin.command:
+    argv: [pct, exec, "{{ homelab_identity_guest.vmid }}", --, cat, "{{ homelab_guest_marker_file }}"]
+  delegate_to: "{{ groups['proxmox_nodes'][0] }}"
+  register: homelab_identity_marker_live
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when:
+    - homelab_identity_present | bool
+    - "'status: running' in homelab_identity_status.stdout"
+
+# A stopped guest or a template: read the marker from its raw root disk with
+# debugfs in catastrophic (read-only) mode; nothing is mounted.
+- name: Read the ownership marker from the stopped guest's root disk
+  ansible.builtin.command:
+    argv:
+      - debugfs
+      - -c
+      - -R
+      - "cat {{ homelab_guest_marker_file }}"
+      - >-
+        {{ homelab_pve_storage_path }}/images/{{ homelab_identity_guest.vmid }}/{{
+        (homelab_identity_config.rootfs | default('')).split(',')[0].split('/') | last }}
+  delegate_to: "{{ groups['proxmox_nodes'][0] }}"
+  register: homelab_identity_marker_disk
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when:
+    - homelab_identity_present | bool
+    - "'status: running' not in homelab_identity_status.stdout"
+
+- name: Require the ownership marker (tags and marker together)
+  ansible.builtin.assert:
+    that: >-
+      homelab_identity_marker_text == homelab_identity_marker_expected
+      or homelab_identity_adopted | bool
+      or (homelab_identity_created_this_run | bool and homelab_identity_marker_text == '')
+    fail_msg: >-
+      Guest {{ homelab_identity_guest.vmid }} has this project's tags but not its ownership marker
+      ({{ homelab_guest_marker_file }} naming component {{ homelab_identity_guest.component }} and this VMID).
+      The marker is written only by the play that created the guest. Nothing was changed.
+  vars:
+    homelab_identity_marker_text: >-
+      {{ ((homelab_identity_marker_live.stdout | default(''))
+          if 'status: running' in homelab_identity_status.stdout
+          else (homelab_identity_marker_disk.stdout | default(''))) | trim }}
+    homelab_identity_marker_expected: "agent-homelab component={{ homelab_identity_guest.component }} vmid={{ homelab_identity_guest.vmid }}"
+    homelab_identity_adopted: "{{ (homelab_identity_guest.vmid | int) in (homelab_adopt_vmids | map('int') | list) }}"
+  when: homelab_identity_present | bool
+
+- name: Make a fresh per-run nonce for this component
+  ansible.builtin.set_fact:
+    homelab_identity_nonce: "{{ lookup('ansible.builtin.password', '/dev/null', length=40, chars=['hexdigits']) }}"
+  no_log: true
+
+- name: Create the private nonce directory on the control node
+  ansible.builtin.file:
+    path: "{{ homelab_identity_nonce_dir }}"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+  check_mode: false
+
+- name: Write this run's nonce for the component (control node, 0600)
+  ansible.builtin.copy:
+    content: "{{ homelab_identity_nonce }}"
+    dest: "{{ homelab_identity_nonce_dir }}/{{ homelab_identity_guest.component }}.nonce"
+    mode: "0600"
+  delegate_to: localhost
+  check_mode: false
+  # A per-run proof, not a deployment change.
+  changed_when: false
+  no_log: true
+
+- name: Record the verified identity for this run
+  ansible.builtin.set_fact:
+    homelab_identity_verified: >-
+      {{ homelab_identity_verified | default({}) | combine({homelab_identity_guest.component: {
+         'vmid': homelab_identity_guest.vmid | int, 'present': homelab_identity_present | bool,
+         'nonce': homelab_identity_nonce}}) }}
+  no_log: true

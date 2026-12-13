@@ -1,0 +1,311 @@
+---
+# Runs on the control node (group proxmox_api) against the Proxmox VE API with
+# the operator token. Order: read everything, report, then (apply mode)
+# create only what is absent. Never removes or rotates anything.
+- name: Check the required prerequisite variables
+  ansible.builtin.assert:
+    that:
+      - homelab_pve_prereqs_mode in ['verify', 'apply']
+      - homelab_pve_api_url is match('^https://')
+      - homelab_pve_worker_pool is match('^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$')
+      - homelab_pve_controller_user is match('^[A-Za-z0-9][A-Za-z0-9._-]*@pve$')
+      - homelab_pve_controller_token_id is match('^[A-Za-z][A-Za-z0-9._-]*$')
+      - homelab_worker_template_vmid | int >= 3900
+      - homelab_worker_template_vmid | int <= 3902
+      - homelab_pve_bridge is match('^[A-Za-z0-9_.-]+$')
+      - homelab_pve_role_prefix is match('^[A-Za-z][A-Za-z0-9]+$')
+      # Never collide with Proxmox VE's built-in roles.
+      - not homelab_pve_role_prefix.startswith('PVE')
+      - homelab_pve_role_prefix not in ['Administrator', 'NoAccess']
+    fail_msg: >-
+      Set homelab_pve_api_url (https), homelab_pve_worker_pool, a dedicated @pve
+      homelab_pve_controller_user, homelab_pve_controller_token_id, homelab_pve_bridge,
+      homelab_pve_role_prefix and a template VMID in 3900-3902.
+    quiet: true
+
+- name: Compute the expected roles and access control entries
+  ansible.builtin.set_fact:
+    # dict() of templated keys: literal "{{ }}" mapping keys are not templated.
+    homelab_pve_expected_roles: >-
+      {{ dict([homelab_pve_role_prefix ~ 'Pool', homelab_pve_role_prefix ~ 'Template',
+               homelab_pve_role_prefix ~ 'Storage', homelab_pve_role_prefix ~ 'Bridge']
+              | zip([homelab_pve_role_privs.pool | sort, homelab_pve_role_privs.template | sort,
+                     homelab_pve_role_privs.storage | sort, homelab_pve_role_privs.bridge | sort])) }}
+    homelab_pve_expected_acls:
+      - {path: "/pool/{{ homelab_pve_worker_pool }}", roleid: "{{ homelab_pve_role_prefix }}Pool", propagate: true}
+      - {path: "/vms/{{ homelab_worker_template_vmid }}", roleid: "{{ homelab_pve_role_prefix }}Template", propagate: false}
+      - {path: "/storage/{{ homelab_pve_storage }}", roleid: "{{ homelab_pve_role_prefix }}Storage", propagate: false}
+      - {path: "/sdn/zones/localnetwork/{{ homelab_pve_bridge }}", roleid: "{{ homelab_pve_role_prefix }}Bridge", propagate: false}
+    homelab_pve_token_ugid: "{{ homelab_pve_controller_user }}!{{ homelab_pve_controller_token_id }}"
+    homelab_pve_auth_header: >-
+      PVEAPIToken={{ homelab_pve_operator_token_user }}!{{ homelab_pve_operator_token_id }}={{ homelab_pve_operator_token_secret }}
+  no_log: true
+
+# --- Read (both modes) ------------------------------------------------------
+- name: Read each expected role
+  ansible.builtin.uri:
+    url: "{{ homelab_pve_api_url }}/api2/json/access/roles/{{ item }}"
+    headers: {Authorization: "{{ homelab_pve_auth_header }}"}
+    validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+    status_code: [200, 400, 403, 404, 500]
+  loop: "{{ homelab_pve_expected_roles.keys() | list }}"
+  register: homelab_pve_roles_read
+  check_mode: false
+  no_log: true
+
+- name: Read the Controller user
+  ansible.builtin.uri:
+    url: "{{ homelab_pve_api_url }}/api2/json/access/users/{{ homelab_pve_controller_user | urlencode }}"
+    headers: {Authorization: "{{ homelab_pve_auth_header }}"}
+    validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+    status_code: [200, 400, 403, 404, 500]
+  register: homelab_pve_user_read
+  check_mode: false
+  no_log: true
+
+- name: Read the Controller token
+  ansible.builtin.uri:
+    url: >-
+      {{ homelab_pve_api_url }}/api2/json/access/users/{{ homelab_pve_controller_user | urlencode
+      }}/token/{{ homelab_pve_controller_token_id | urlencode }}
+    headers: {Authorization: "{{ homelab_pve_auth_header }}"}
+    validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+    status_code: [200, 400, 403, 404, 500]
+  register: homelab_pve_token_read
+  check_mode: false
+  no_log: true
+
+- name: Read the worker pool
+  ansible.builtin.uri:
+    url: "{{ homelab_pve_api_url }}/api2/json/pools/{{ homelab_pve_worker_pool }}"
+    headers: {Authorization: "{{ homelab_pve_auth_header }}"}
+    validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+    status_code: [200, 400, 403, 404, 500]
+  register: homelab_pve_pool_read
+  check_mode: false
+  no_log: true
+
+- name: Look for an earlier token file written by this role
+  ansible.builtin.stat:
+    path: "{{ homelab_pve_token_vault_file }}"
+  register: homelab_pve_token_file
+
+- name: Summarise what exists (no credential values)
+  ansible.builtin.set_fact:
+    homelab_pve_role_state: >-
+      {{ dict(homelab_pve_roles_read.results | map(attribute='item')
+         | zip(homelab_pve_roles_read.results | map(attribute='status'))) }}
+    homelab_pve_role_found: >-
+      {{ dict(homelab_pve_roles_read.results | selectattr('status', 'equalto', 200) | map(attribute='item')
+         | zip(homelab_pve_roles_read.results | selectattr('status', 'equalto', 200)
+               | map(attribute='json.data') | map('dict2items') | map('map', attribute='key') | map('sort'))) }}
+    homelab_pve_user_absent: "{{ homelab_pve_user_read.status != 200 }}"
+    homelab_pve_token_absent: "{{ homelab_pve_token_read.status != 200 }}"
+    homelab_pve_pool_absent: "{{ homelab_pve_pool_read.status != 200 }}"
+
+- name: Compute role differences (missing and extra privileges)
+  ansible.builtin.set_fact:
+    homelab_pve_role_diff: >-
+      {{ homelab_pve_role_diff | default({}) | combine({item.key: {
+           'missing': item.value | difference(homelab_pve_role_found[item.key]),
+           'extra': homelab_pve_role_found[item.key] | difference(item.value)}}) }}
+  loop: "{{ homelab_pve_expected_roles | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when: item.key in homelab_pve_role_found
+
+- name: Report the Proxmox prerequisites
+  ansible.builtin.debug:
+    msg:
+      - "Mode: {{ homelab_pve_prereqs_mode }}"
+      - "Pool {{ homelab_pve_worker_pool }}: {{ 'absent' if homelab_pve_pool_absent | bool else 'present' }}"
+      - "Roles absent: {{ homelab_pve_expected_roles.keys() | difference(homelab_pve_role_found.keys()) | list }}"
+      - "Roles that differ (never changed without homelab_pve_replace_role): {{ homelab_pve_role_diff | default({}) | dict2items
+          | rejectattr('value.missing', 'equalto', []) | list + (homelab_pve_role_diff | default({}) | dict2items
+          | rejectattr('value.extra', 'equalto', []) | list) | unique }}"
+      - "User {{ homelab_pve_controller_user }}: {{ 'absent' if homelab_pve_user_absent | bool else 'present' }};
+         token {{ homelab_pve_controller_token_id }}: {{ 'absent' if homelab_pve_token_absent | bool else 'present' }}"
+
+- name: Refuse to change an existing role that differs
+  ansible.builtin.assert:
+    that: >-
+      homelab_pve_role_diff | default({}) | dict2items
+      | selectattr('value.missing', 'ne', []) | rejectattr('key', 'equalto', homelab_pve_replace_role) | list | length == 0
+      and homelab_pve_role_diff | default({}) | dict2items
+      | selectattr('value.extra', 'ne', []) | rejectattr('key', 'equalto', homelab_pve_replace_role) | list | length == 0
+    fail_msg: >-
+      An existing role differs from the expected privileges (see the report). Nothing was changed.
+      Rename homelab_pve_role_prefix, fix the role by hand, or set homelab_pve_replace_role to that exact
+      role name if replacing its privileges is really intended.
+
+# --- Apply: create only what is absent ----------------------------------------
+- name: Create the absent prerequisites
+  when: homelab_pve_prereqs_mode == 'apply'
+  block:
+    - name: Create the worker pool if absent
+      ansible.builtin.uri:
+        url: "{{ homelab_pve_api_url }}/api2/json/pools"
+        method: POST
+        headers: {Authorization: "{{ homelab_pve_auth_header }}"}
+        validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+        body_format: form-urlencoded
+        body: {poolid: "{{ homelab_pve_worker_pool }}", comment: "agent-homelab workers (managed by Ansible)"}
+      when: homelab_pve_pool_absent | bool
+      changed_when: true
+      no_log: true
+
+    - name: Create each absent role
+      ansible.builtin.uri:
+        url: "{{ homelab_pve_api_url }}/api2/json/access/roles"
+        method: POST
+        headers: {Authorization: "{{ homelab_pve_auth_header }}"}
+        validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+        body_format: form-urlencoded
+        body: {roleid: "{{ item.key }}", privs: "{{ item.value | join(',') }}"}
+      loop: "{{ homelab_pve_expected_roles | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+      vars:
+        homelab_pve_role_absent: "{{ item.key not in homelab_pve_role_found }}"
+      when: homelab_pve_role_absent | bool
+      changed_when: true
+      no_log: true
+
+    - name: Replace the privileges of the one role named by homelab_pve_replace_role
+      ansible.builtin.uri:  # homelab-allow-method: PUT replaces one role's privileges, only for the exact role the operator named.
+        url: "{{ homelab_pve_api_url }}/api2/json/access/roles/{{ homelab_pve_replace_role }}"
+        method: PUT
+        headers: {Authorization: "{{ homelab_pve_auth_header }}"}
+        validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+        body_format: form-urlencoded
+        body: {privs: "{{ homelab_pve_expected_roles[homelab_pve_replace_role] | join(',') }}"}
+      when:
+        - homelab_pve_replace_role | length > 0
+        - homelab_pve_replace_role in homelab_pve_role_found
+        - homelab_pve_replace_role in homelab_pve_expected_roles
+      changed_when: true
+      no_log: true
+
+    - name: Refuse to touch an existing Controller user or token
+      ansible.builtin.assert:
+        that:
+          - >-
+            (homelab_pve_user_absent | bool and homelab_pve_token_absent | bool)
+            or homelab_pve_token_file.stat.exists
+          - homelab_pve_vault_password_file | length > 0
+        fail_msg: >-
+          The user {{ homelab_pve_controller_user }} or its token already exists and this role did not
+          create it. Nothing was changed. Put the existing token, user@realm!tokenid=<secret> as one string, into
+          vault_homelab_pve_controller_token, or choose another user name. Creating a token also
+          needs homelab_pve_vault_password_file (the file is written encrypted).
+      when: homelab_pve_create_controller_token | bool
+
+    - name: Create the Controller user (once)
+      ansible.builtin.uri:
+        url: "{{ homelab_pve_api_url }}/api2/json/access/users"
+        method: POST
+        headers: {Authorization: "{{ homelab_pve_auth_header }}"}
+        validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+        body_format: form-urlencoded
+        body: {userid: "{{ homelab_pve_controller_user }}", comment: "agent-homelab Controller (API token only)", enable: 1}
+      when:
+        - homelab_pve_create_controller_token | bool
+        - homelab_pve_user_absent | bool
+        - homelab_pve_token_absent | bool
+      changed_when: true
+      no_log: true
+
+    - name: Create the Controller token with privilege separation (once)
+      ansible.builtin.uri:
+        url: >-
+          {{ homelab_pve_api_url }}/api2/json/access/users/{{ homelab_pve_controller_user | urlencode
+          }}/token/{{ homelab_pve_controller_token_id | urlencode }}
+        method: POST
+        headers: {Authorization: "{{ homelab_pve_auth_header }}"}
+        validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+        body_format: form-urlencoded
+        body: {privsep: 1, expire: "{{ homelab_pve_controller_token_expire | int }}", comment: "agent-homelab Controller"}
+        return_content: true
+      when:
+        - homelab_pve_create_controller_token | bool
+        - homelab_pve_user_absent | bool
+        - homelab_pve_token_absent | bool
+      register: homelab_pve_token_created
+      changed_when: true
+      no_log: true
+
+    # Proxmox VE returns the secret once, in data.value (the same field the
+    # community.proxmox module reads). Fail, never skip, if it is missing.
+    # The whole file is one vault envelope (Ansible decrypts encrypted vars
+    # files transparently), so no ciphertext is ever placed into indented
+    # YAML. Fail, never skip, if the secret is missing.
+    - name: Write the new token as a vault-encrypted vars file
+      ansible.builtin.copy:
+        dest: "{{ homelab_pve_token_vault_file }}"
+        mode: "0600"
+        force: false
+        # The content is already a vault envelope: write it as it is.
+        decrypt: false
+        content: >-
+          {{ ({'vault_homelab_pve_controller_token':
+               homelab_pve_token_created.json.data['full-tokenid'] ~ '=' ~ homelab_pve_token_created.json.data.value}
+              | ansible.builtin.to_nice_yaml)
+             | ansible.builtin.vault(lookup('ansible.builtin.file', homelab_pve_vault_password_file), vault_id='homelab') }}
+      when: homelab_pve_token_created.json is defined
+      no_log: true
+
+    - name: Grant the ACL entries to the user and to its token
+      community.proxmox.proxmox_access_acl:
+        api_host: "{{ homelab_pve_api_host }}"
+        api_user: "{{ homelab_pve_operator_token_user }}"
+        api_token_id: "{{ homelab_pve_operator_token_id }}"
+        api_token_secret: "{{ homelab_pve_operator_token_secret }}"
+        validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+        path: "{{ item.0.path }}"
+        roleid: "{{ item.0.roleid }}"
+        type: "{{ item.1 }}"
+        ugid: "{{ homelab_pve_controller_user if item.1 == 'user' else homelab_pve_token_ugid }}"
+        propagate: "{{ item.0.propagate }}"
+        state: present
+      loop: "{{ homelab_pve_expected_acls | product(['user', 'token']) | list }}"
+      loop_control:
+        label: "{{ item.1 }} {{ item.0.path }} {{ item.0.roleid }}"
+      when:
+        - not ansible_check_mode
+        - item.1 == 'user' or not homelab_pve_token_absent | bool or homelab_pve_token_created.json is defined
+      no_log: true
+
+# --- Verify (both modes) -------------------------------------------------------
+- name: Read the ACLs back
+  ansible.builtin.uri:
+    url: "{{ homelab_pve_api_url }}/api2/json/access/acl"
+    headers: {Authorization: "{{ homelab_pve_auth_header }}"}
+    validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+  register: homelab_pve_acl_read
+  check_mode: false
+  no_log: true
+
+- name: Compare the Controller's ACL entries with the expected set
+  ansible.builtin.set_fact:
+    homelab_pve_acl_missing: >-
+      {{ homelab_pve_expected_acls | map(attribute='path') | zip(homelab_pve_expected_acls | map(attribute='roleid'))
+         | map('join', ' ') | list
+         | difference(homelab_pve_acl_read.json.data | selectattr('ugid', 'equalto', homelab_pve_token_ugid)
+                      | map(attribute='path') | zip(homelab_pve_acl_read.json.data
+                      | selectattr('ugid', 'equalto', homelab_pve_token_ugid) | map(attribute='roleid'))
+                      | map('join', ' ') | list) }}
+
+- name: Show the missing ACL entries
+  ansible.builtin.debug:
+    msg: "ACL entries of the Controller token still missing: {{ homelab_pve_acl_missing }}"
+
+- name: Fail in verify mode if anything is missing
+  ansible.builtin.assert:
+    that:
+      - homelab_pve_acl_missing | length == 0
+      - homelab_pve_expected_roles.keys() | difference(homelab_pve_role_found.keys()) | length == 0
+      - not homelab_pve_pool_absent | bool
+    fail_msg: >-
+      The Proxmox prerequisites are incomplete. Create them by hand (docs/deploy/README.md,
+      "The Controller's Proxmox identity") or rerun with -e homelab_pve_prereqs_mode=apply.
+  when: homelab_pve_prereqs_mode == 'verify'

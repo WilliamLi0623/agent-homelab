@@ -1,0 +1,4 @@
+---
+# verify.yml is read-only: every probe reads, nothing is changed. Each row is
+# PASS or FAIL; the play fails at the end if any row failed.
+homelab_verify_rows: []

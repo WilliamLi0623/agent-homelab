@@ -1,0 +1,18 @@
+---
+# First task of every guest play (untagged: it inherits the play's tags, so
+# it runs whenever the play's work runs, including under --skip-tags always).
+# Refuses any host that was not added by verified_host.yml in this run: the
+# host must carry this run's nonce for its component, matching the nonce
+# file the identity check wrote on the control node.
+- name: Require this run's identity proof on the guest host
+  ansible.builtin.assert:
+    that:
+      - inventory_hostname is match('^verified-[a-z0-9]+-[0-9a-f]{12}$')
+      - homelab_guest_component is defined
+      - homelab_guest_nonce is defined
+      - >-
+        homelab_guest_nonce == lookup('ansible.builtin.file',
+          homelab_identity_nonce_dir ~ '/' ~ homelab_guest_component ~ '.nonce')
+    fail_msg: >-
+      {{ inventory_hostname }} was not verified in this run. Guests are reached only after their
+      identity check in the same run (do not define verified hosts in the inventory).

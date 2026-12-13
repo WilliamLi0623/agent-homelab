@@ -1,0 +1,7 @@
+---
+- name: Proxmox prerequisites (pool, least-privilege role, ACLs, optional token)
+  hosts: proxmox_api
+  gather_facts: false
+  tags: [proxmox]
+  roles:
+    - role: proxmox_prereqs

@@ -1,0 +1,4 @@
+---
+# Entry point: assert the identity of the guest in homelab_identity_guest.
+- name: Assert the guest's identity
+  ansible.builtin.include_tasks: identity.yml

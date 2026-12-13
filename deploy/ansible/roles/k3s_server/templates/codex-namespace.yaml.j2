@@ -1,0 +1,53 @@
+# Managed by Ansible (k3s_server). Namespace, service accounts and the
+# namespaced Role of the Controller. The Role grants exactly the calls the
+# Controller makes in its namespace (internal/executor/k3s): Jobs are
+# created, read and deleted; Pods are read; the worker's HTTP endpoint is
+# reached through the Pod proxy. Node lifecycle rights come from
+# deploy/kubernetes/codex-controller-node-rbac.yaml.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ homelab_k3s_namespace }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ homelab_k3s_controller_sa }}
+  namespace: {{ homelab_k3s_namespace }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ homelab_k3s_worker_sa }}
+  namespace: {{ homelab_k3s_namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: codex-controller
+  namespace: {{ homelab_k3s_namespace }}
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/proxy"]
+    verbs: ["get", "create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: codex-controller
+  namespace: {{ homelab_k3s_namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: codex-controller
+subjects:
+  - kind: ServiceAccount
+    name: {{ homelab_k3s_controller_sa }}
+    namespace: {{ homelab_k3s_namespace }}

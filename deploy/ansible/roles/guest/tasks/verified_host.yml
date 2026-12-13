@@ -1,0 +1,51 @@
+---
+# Add the verified guest as a host for this run only. Guests are not
+# inventory hosts, and the added host and group names carry this run's
+# nonce (verified-<component>-<nonce12>, verified_<component>_<nonce12>), so
+# no inventory can define them in advance. Guest plays target the group name
+# this play records in homelab_verified_group on the Proxmox host; a play
+# that skipped identity.yml has no group to target, and the first task of
+# every guest play (guest_guard.yml) also requires the nonce.
+# Input: homelab_identity_guest (just verified by identity.yml).
+- name: Require a connection to guests through the Proxmox host
+  ansible.builtin.assert:
+    that: >-
+      homelab_guest_connection == 'community.proxmox.proxmox_pct_remote'
+      or homelab_test_harness | bool
+    fail_msg: Guests are reached only with community.proxmox.proxmox_pct_remote.
+
+- name: Refuse an inventory that defines verified hosts or groups itself
+  ansible.builtin.assert:
+    that:
+      - groups.keys() | select('match', '^(verified|homelab[_]no[_]verified)') | reject('match', '^verified_[a-z0-9]+_[0-9a-f]{12}$') | list | length == 0
+      - groups['all'] | select('match', '^(verified|homelab[_]no[_]verified)') | reject('match', '^verified-[a-z0-9]+-[0-9a-f]{12}$') | list | length == 0
+    fail_msg: >-
+      The inventory defines a host or group whose name starts with "verified" or "homelab_no_verified". Those names are
+      reserved for guests added after an identity check; remove them from the inventory.
+
+- name: Name this run's verified host and group
+  ansible.builtin.set_fact:
+    homelab_verified_name: >-
+      {{ homelab_identity_guest.component }}-{{ homelab_identity_verified[homelab_identity_guest.component].nonce[:12] | lower }}
+  no_log: true
+
+- name: Add the verified guest for this run
+  ansible.builtin.add_host:
+    name: "verified-{{ homelab_verified_name }}"
+    groups: ["verified_{{ homelab_verified_name | replace('-', '_') }}"]
+    ansible_connection: "{{ homelab_guest_connection }}"
+    ansible_host: "{{ hostvars[groups['proxmox_nodes'][0]]['ansible_host'] }}"
+    ansible_user: "{{ hostvars[groups['proxmox_nodes'][0]]['ansible_user'] | default('root') }}"
+    proxmox_vmid: "{{ homelab_verified_vmid }}"
+    homelab_guest_component: "{{ homelab_identity_guest.component }}"
+    homelab_guest_nonce: "{{ homelab_identity_verified[homelab_identity_guest.component].nonce }}"
+  changed_when: false
+  no_log: true
+
+- name: Record the verified group for the guest plays (on the Proxmox host)
+  ansible.builtin.set_fact:
+    homelab_verified_group: >-
+      {{ hostvars[groups['proxmox_nodes'][0]]['homelab_verified_group'] | default({})
+         | combine({homelab_identity_guest.component: 'verified_' ~ (homelab_verified_name | replace('-', '_'))}) }}
+  delegate_to: "{{ groups['proxmox_nodes'][0] }}"
+  delegate_facts: true

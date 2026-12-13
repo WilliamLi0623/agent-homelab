@@ -1,0 +1,4 @@
+---
+# Defaults-only role; nothing to do.
+- name: Shared defaults loaded
+  ansible.builtin.meta: noop

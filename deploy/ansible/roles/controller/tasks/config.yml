@@ -1,0 +1,110 @@
+---
+- name: Create the private configuration and state directories
+  ansible.builtin.file:
+    path: "{{ homelab_target_root }}{{ item.path }}"
+    state: directory
+    mode: "{{ item.mode }}"
+    owner: "{{ homelab_file_owner }}"
+    group: "{{ homelab_file_group }}"
+  loop:
+    - {path: "{{ homelab_controller_config_dir }}", mode: "0700"}
+    - {path: "{{ homelab_codex_config_dir }}", mode: "0700"}
+    - {path: "{{ homelab_controller_state_dir }}", mode: "0700"}
+    - {path: "{{ homelab_controller_custody_root }}", mode: "0700"}
+    - {path: "{{ homelab_controller_source_root }}", mode: "0700"}
+  loop_control:
+    label: "{{ item.path }}"
+
+# 32 random bytes, created exclusively with mode 0600 and never replaced.
+# Skipped in check mode (it would be created on the first real run).
+- name: Create the worker-control master once
+  # homelab-allow-inline-code: a fixed exclusive-create of 32 random bytes; no data is executed.
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - "import os,sys; fd=os.open(sys.argv[1], os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW, 0o600); os.write(fd, os.urandom(32)); os.close(fd)"
+      - "{{ homelab_target_root }}{{ homelab_controller_master_file }}"
+    creates: "{{ homelab_target_root }}{{ homelab_controller_master_file }}"
+  notify: Restart controller
+
+- name: Render the Controller's private files
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ homelab_target_root }}{{ homelab_controller_config_dir }}/{{ item.dest }}"
+    mode: "0600"
+    owner: "{{ homelab_file_owner }}"
+    group: "{{ homelab_file_group }}"
+  loop:
+    - {src: controller.env.j2, dest: controller.env}
+    - {src: execution.json.j2, dest: execution.json}
+    - {src: principals.json.j2, dest: principals.json}
+    - {src: repository-policy.json.j2, dest: repository-policy.json}
+  loop_control:
+    label: "{{ item.dest }}"
+  notify: Restart controller
+  no_log: true
+
+- name: Render the gateway's environment
+  ansible.builtin.template:
+    src: mcp-gateway.env.j2
+    dest: "{{ homelab_target_root }}{{ homelab_codex_config_dir }}/mcp-gateway.env"
+    mode: "0600"
+    owner: "{{ homelab_file_owner }}"
+    group: "{{ homelab_file_group }}"
+  notify: Restart gateway
+  no_log: true
+
+- name: Render the UI backend's environment
+  ansible.builtin.template:
+    src: task-ui-bff.env.j2
+    dest: "{{ homelab_target_root }}{{ homelab_codex_config_dir }}/task-ui-bff.env"
+    mode: "0600"
+    owner: "{{ homelab_file_owner }}"
+    group: "{{ homelab_file_group }}"
+  notify: Restart ui
+  no_log: true
+
+- name: Trust the Proxmox VE and K3s certificate authorities
+  ansible.builtin.copy:
+    content: "{{ item.cert }}"
+    dest: "{{ homelab_target_root }}/usr/local/share/ca-certificates/{{ item.name }}.crt"
+    mode: "0644"
+    owner: "{{ homelab_file_owner }}"
+    group: "{{ homelab_file_group }}"
+  loop: "{{ homelab_controller_extra_ca | dict2items(key_name='name', value_name='cert') }}"
+  loop_control:
+    label: "{{ item.name }}"
+  notify: [Update CA certificates, Restart controller]
+
+# The binaries refuse anything else; check before any restart.
+- name: Stat the private files
+  ansible.builtin.stat:
+    path: "{{ homelab_target_root }}{{ item }}"
+    follow: false
+  loop:
+    - "{{ homelab_controller_config_dir }}/controller.env"
+    - "{{ homelab_controller_config_dir }}/execution.json"
+    - "{{ homelab_controller_config_dir }}/principals.json"
+    - "{{ homelab_controller_config_dir }}/repository-policy.json"
+    - "{{ homelab_controller_master_file }}"
+    - "{{ homelab_codex_config_dir }}/mcp-gateway.env"
+    - "{{ homelab_codex_config_dir }}/task-ui-bff.env"
+  register: homelab_private_files
+
+- name: Require root-owned (Controller-owned) regular 0600 files with one link
+  ansible.builtin.assert:
+    that:
+      - item.stat.isreg
+      - not item.stat.islnk
+      - item.stat.mode == '0600'
+      - item.stat.nlink == 1
+      - item.stat.pw_name == homelab_file_owner
+      - item.stat.size > 0
+      - item.stat.size <= 65536
+    fail_msg: "{{ item.item }}: must be a regular file, mode 0600, one link, owned by {{ homelab_file_owner }}, 1 byte to 64 KiB."
+    quiet: true
+  loop: "{{ homelab_private_files.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.stat.exists

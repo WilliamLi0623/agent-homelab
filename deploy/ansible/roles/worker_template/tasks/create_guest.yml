@@ -1,0 +1,100 @@
+---
+# Inside the running template container (group worker_template_build).
+- name: Install the packages the agent needs
+  ansible.builtin.apt:
+    name: [ca-certificates, util-linux]
+    state: present
+    update_cache: true
+    cache_valid_time: 86400
+
+- name: Install the pinned K3s binary (same release as the server)
+  ansible.builtin.get_url:
+    url: "https://github.com/k3s-io/k3s/releases/download/{{ homelab_k3s_version | urlencode }}/k3s"
+    dest: /usr/local/bin/k3s
+    checksum: "sha256:{{ homelab_k3s_binary_sha256 }}"
+    mode: "0755"
+    owner: root
+    group: root
+
+- name: Create the agent directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0700"
+    owner: root
+    group: root
+  loop:
+    - /var/lib/rancher/k3s/agent/images
+    - /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d
+
+- name: Disable containerd's own AppArmor (nested in a privileged LXC)
+  ansible.builtin.copy:
+    content: |
+      [plugins.'io.containerd.cri.v1.runtime']
+      disable_apparmor = true
+    dest: /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d/90-nested-apparmor.toml
+    mode: "0600"
+    owner: root
+    group: root
+
+- name: Install the agent unit
+  ansible.builtin.template:
+    src: k3s-agent.service.j2
+    dest: /etc/systemd/system/k3s-agent.service
+    mode: "0644"
+    owner: root
+    group: root
+
+- name: Write the join settings
+  ansible.builtin.template:
+    src: k3s-agent.env.j2
+    dest: /etc/systemd/system/k3s-agent.service.env
+    mode: "0600"
+    owner: root
+    group: root
+  no_log: true
+
+- name: Enable the agent for the clones without starting it here
+  ansible.builtin.systemd_service:
+    name: k3s-agent
+    enabled: true
+    daemon_reload: true
+
+- name: Check that the agent never ran in the template
+  ansible.builtin.find:
+    paths: [/var/lib/rancher/k3s/agent, /etc/rancher/node]
+    file_type: any
+    excludes: [images, etc]
+  register: homelab_tmpl_agent_state
+
+- name: Require a clean agent state
+  ansible.builtin.assert:
+    that: homelab_tmpl_agent_state.matched == 0
+    fail_msg: >-
+      The K3s agent has state in the template (it ran here). Rebuild the
+      template from a fresh container; a clone would reuse this identity.
+
+- name: Find the SSH host keys Proxmox generated at creation
+  ansible.builtin.find:
+    paths: /etc/ssh
+    patterns: ["ssh_host_*"]
+  register: homelab_tmpl_host_keys
+
+# Sanitisation of the template's own identity: every clone must generate its
+# own host keys and machine ID. These are the only deletions in the roles,
+# limited to files inside the template (checked by the contract test).
+- name: Remove the template's SSH host keys  # homelab-allow-delete: the template's own host keys; every clone must generate its own.
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ homelab_tmpl_host_keys.files }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+
+- name: Empty the machine ID (regenerated on a clone's first boot)
+  ansible.builtin.copy:
+    content: ""
+    dest: /etc/machine-id
+    mode: "0444"
+    owner: root
+    group: root

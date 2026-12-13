@@ -1,0 +1,63 @@
+---
+# Worker image build (worker-image.yml). Long-running and never part of
+# site.yml. Every step writes into one work directory per build and is
+# guarded by creates:, so a rerun resumes after the last finished step.
+# The domain logic is the repository's tested tools:
+#   tools/provisioning/worker_image_rootfs.py   assemble a rootfs offline
+#   tools/provisioning/worker_image_layers.py   Git layer, worker layer, manifests
+#   tools/provisioning/worker_image_derive.py   derive the OCI image
+#   tools/provisioning/worker_image_check.py    layer/image/pinned checks
+# Ansible only orders them, checks their outputs and stops on any failure.
+
+
+# Base image: an OCI layout archive of the worker base (Debian userland with
+# the codex CLI, Git's build dependencies, prlimit). This repository does not
+# yet ship a recipe for it; supply the archive, its sha256 and its manifest
+# digest (docs/deploy/README.md, "What is not automated").
+homelab_worker_image_base_archive: ""
+homelab_worker_image_base_sha256: ""
+homelab_worker_image_base_layers: 12
+
+# Git built from the signed upstream release tarball (procedure section 0.3).
+homelab_git_tarball_url: ""
+homelab_git_tarball_sha256: ""
+homelab_git_signature_url: ""
+homelab_git_release_key_url: ""
+# Primary key fingerprint of the Git release manager (public value).
+homelab_git_release_fingerprint: 96E07AF25771955980DAD10020D04E5A713660A7
+# Optional second, independent copy of the release key (an armored file you
+# obtained separately); its fingerprint must be the same.
+homelab_git_release_key_anchor_file: ""
+# Expected manifest summary sha256 of the Git install tree (empty: record
+# the value of the first build and compare the second build with it).
+homelab_git_tree_manifest_sha256: ""
+homelab_git_build_jobs: 4
+
+# Worker layer inputs: codex-agentd of the same release as the Controller and
+# a source repository whose refs/heads/main is the pinned commit (it becomes
+# the bare mirror inside the image).
+homelab_worker_agentd: "{{ homelab_artifact_root }}/{{ homelab_release_tree }}/bin/codex-agentd"
+homelab_worker_mirror_source: ""
+
+# Gate G (offline, in the assembled image, procedure section 0.4).
+homelab_worker_selftest_repository: "{{ homelab_worker_repositories.keys() | first }}"
+homelab_worker_selftest_commit: "{{ homelab_worker_mirror_commit }}"
+homelab_worker_selftest_runs: 3
+homelab_worker_selftest_max_seconds: 15
+# Optional: the previous image's archive for the layer-by-layer comparison
+# (worker_image_check.py image). Empty on a first deployment.
+homelab_worker_image_control_archive: ""
+homelab_worker_image_control_manifest: ""
+
+# Pinning on the K3s server: import, add the digest name, export both names.
+homelab_worker_image_inspect_mount: true
+
+# Size limits passed to worker_image_rootfs.py (its defaults: 8 GiB per
+# layer, 32 GiB in total, 1,000,000 entries).
+homelab_worker_image_max_layer_bytes: 8589934592
+homelab_worker_image_max_total_bytes: 34359738368
+homelab_worker_image_max_entries: 1000000
+# Go toolchain that goes into the worker layer (usr/local/go). Use the one
+# build.yml verified (homelab_go_install) or an existing GOROOT.
+homelab_go_root: >-
+  {{ (homelab_private_dir ~ '/go-' ~ homelab_go_version ~ '/go') if homelab_go_install | bool else '/usr/local/go' }}

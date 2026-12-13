@@ -1,0 +1,29 @@
+---
+# The Controller guest is unprivileged and is created through the API with
+# the operator token. The K3s server guest is privileged: Proxmox VE lets only
+# root@pam create it, so it is created by a root step on the Proxmox host
+# (homelab_pve_root_steps: true) or by hand. Every step asserts the guest's
+# identity first; a guest this project did not create is never changed.
+- name: Controller guest (API, unprivileged)
+  hosts: proxmox_api
+  gather_facts: false
+  tags: [guests]
+  tasks:
+    - name: Create (if absent), check and start the Controller guest
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: api_create.yml
+      vars:
+        homelab_identity_guest: "{{ homelab_controller_guest }}"
+
+- name: K3s server guest (root step on the Proxmox host, privileged)
+  hosts: proxmox_nodes
+  gather_facts: false
+  tags: [guests]
+  tasks:
+    - name: Create (if absent and allowed), check, configure and start the K3s guest
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: host_create.yml
+      vars:
+        homelab_identity_guest: "{{ homelab_k3s_guest }}"

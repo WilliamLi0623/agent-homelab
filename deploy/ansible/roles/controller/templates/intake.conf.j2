@@ -1,0 +1,5 @@
+# Managed by Ansible (controller): homelab_controller_intake_paused.
+# 1 = refuse new work and keep observing, cancelling and settling; 0 = open.
+# Read only at start-up; changing it restarts the Controller.
+[Service]
+Environment=CODEX_CONTROLLER_INTAKE_PAUSED={{ '1' if homelab_controller_intake_paused | bool else '0' }}

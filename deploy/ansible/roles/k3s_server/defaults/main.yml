@@ -1,0 +1,34 @@
+---
+# Release asset of the pinned K3s version (GitHub release of k3s-io/k3s).
+homelab_k3s_release_url: >-
+  https://github.com/k3s-io/k3s/releases/download/{{ homelab_k3s_version | urlencode }}
+homelab_k3s_binary_url: "{{ homelab_k3s_release_url }}/k3s"
+homelab_k3s_sha256sum_url: "{{ homelab_k3s_release_url }}/sha256sum-amd64.txt"
+# Server settings (written to /etc/rancher/k3s/config.yaml).
+# The taint keeps ordinary workloads off the server; only the three packaged
+# system Deployments get its toleration (homelab_k3s_tolerating_addons).
+homelab_k3s_server_config:
+  disable: [traefik]
+  node-taint: ["codex-control=true:NoSchedule"]
+  with-node-id: true
+  write-kubeconfig-mode: "0600"
+  # A separate agent token: workers (and the template) carry only this
+  # agent credential, never the server token.
+  agent-token: "{{ homelab_k3s_agent_token }}"
+# Render the tolerating CoreDNS, local-path and metrics-server addons with
+# tools/provisioning/render_k3s_addons.py (docs/runbooks/k3s-control-addons.md).
+homelab_k3s_tolerating_addons: true
+homelab_k3s_data_dir: /var/lib/rancher/k3s
+homelab_k3s_kubeconfig: /etc/rancher/k3s/k3s.yaml
+# Kueue upstream manifest (GitHub release of kubernetes-sigs/kueue).
+homelab_kueue_install: true
+homelab_kueue_manifest_url: >-
+  https://github.com/kubernetes-sigs/kueue/releases/download/{{ homelab_kueue_version }}/manifests.yaml
+# Create a long-lived token Secret for the codex-controller service account.
+# controller.yml reads it from the cluster on every run (never printed, never
+# written on the control node). Off: the operator supplies
+# vault_homelab_kubernetes_token.
+homelab_k3s_issue_controller_token: true
+# Create the Kubernetes Secrets that hold the model route key and the worker
+# repository policy from the vault. Off: verify that they exist.
+homelab_k3s_manage_secrets: true

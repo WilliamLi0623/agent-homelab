@@ -1,0 +1,148 @@
+---
+# K3s server part (procedure A1, A2a-A2e): import the gated image, give it its
+# digest name, export one archive with both names (the template preload) and
+# inspect the image as containerd unpacked it. Never removes an image.
+- name: Read the gate result of this build (control node)
+  ansible.builtin.set_fact:
+    homelab_wi_gate: "{{ lookup('ansible.builtin.file', homelab_worker_image_workdir ~ '/gate.json') | from_json }}"
+
+- name: Require a gate result for exactly this build
+  ansible.builtin.assert:
+    that:
+      - homelab_wi_gate.passed == ['G0', 'G1', 'G3', 'G5', 'G7']
+      - homelab_wi_gate.tag == homelab_worker_image_tag
+      - homelab_wi_gate.inputs.release_tree == homelab_release_tree
+      - homelab_wi_gate.inputs.base_manifest == homelab_worker_image_base_manifest
+      - homelab_wi_gate.inputs.mirror_commit == homelab_worker_mirror_commit
+      - homelab_wi_gate.manifest == (lookup('ansible.builtin.file', homelab_worker_image_workdir ~ '/derive.json') | from_json).manifest
+    fail_msg: The gate result does not belong to this build; run worker-image.yml's build play to the end first.
+
+- name: Set the image names
+  ansible.builtin.set_fact:
+    homelab_wi_digest_ref: "localhost/codex-worker@{{ homelab_wi_gate.manifest }}"
+    homelab_wi_k3s: "{{ homelab_worker_image_k3s_dir }}"
+
+- name: A1 create the record directory on the K3s server
+  ansible.builtin.file:
+    path: "{{ homelab_wi_k3s }}"
+    state: directory
+    mode: "0700"
+    owner: root
+    group: root
+
+- name: A1 transfer the derived archive and the check tool
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "{{ homelab_wi_k3s }}/{{ item.dest }}"
+    mode: "0600"
+    owner: root
+    group: root
+  loop:
+    - {src: "{{ homelab_worker_image_workdir }}/worker-image.tar", dest: worker-image.tar}
+    - {src: "{{ homelab_repo_root }}/tools/provisioning/worker_image_check.py", dest: worker_image_check.py}
+  loop_control:
+    label: "{{ item.dest }}"
+
+- name: A2a list the image names already present
+  ansible.builtin.command:
+    argv: [/usr/local/bin/k3s, ctr, -n, k8s.io, images, ls, -q]
+  register: homelab_wi_names
+  changed_when: false
+  check_mode: false
+
+- name: A2a import the derived archive
+  ansible.builtin.command:
+    argv: [/usr/local/bin/k3s, ctr, -n, k8s.io, images, import, "{{ homelab_wi_k3s }}/worker-image.tar"]
+  when: homelab_worker_image_tag not in homelab_wi_names.stdout_lines
+  changed_when: true
+
+- name: A2b add the digest name
+  ansible.builtin.command:
+    argv: [/usr/local/bin/k3s, ctr, -n, k8s.io, images, tag, "{{ homelab_worker_image_tag }}", "{{ homelab_wi_digest_ref }}"]
+  when: homelab_wi_digest_ref not in homelab_wi_names.stdout_lines
+  changed_when: true
+
+- name: A2a/A2b read back both names at the gated digest
+  ansible.builtin.command:
+    argv: [/usr/local/bin/k3s, ctr, -n, k8s.io, images, ls, "name=={{ item }}"]
+  loop: ["{{ homelab_worker_image_tag }}", "{{ homelab_wi_digest_ref }}"]
+  register: homelab_wi_ls
+  changed_when: false
+  failed_when: homelab_wi_ls.rc != 0 or homelab_wi_gate.manifest not in homelab_wi_ls.stdout
+  when: not ansible_check_mode
+
+- name: A2c export both names into the preload archive (never over an existing file)
+  ansible.builtin.command:
+    argv:
+      - /usr/local/bin/k3s
+      - ctr
+      - -n
+      - k8s.io
+      - images
+      - export
+      - "{{ homelab_wi_k3s }}/worker-image-pinned.tar"
+      - "{{ homelab_worker_image_tag }}"
+      - "{{ homelab_wi_digest_ref }}"
+    creates: "{{ homelab_wi_k3s }}/worker-image-pinned.tar"
+
+- name: A2c check the preload archive (two names, one digest, every blob)
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -I
+      - "{{ homelab_wi_k3s }}/worker_image_check.py"
+      - pinned
+      - "{{ homelab_wi_k3s }}/worker-image-pinned.tar"
+      - "{{ homelab_wi_gate.manifest }}"
+      - "{{ homelab_worker_image_tag }}"
+      - "{{ homelab_wi_k3s }}/worker-image.tar"
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: A2d/A2e inspect the image as containerd unpacked it
+  when: homelab_worker_image_inspect_mount | bool and not ansible_check_mode
+  block:
+    - name: A2d mount the image read-only
+      ansible.builtin.command:
+        argv: [/usr/local/bin/k3s, ctr, -n, k8s.io, images, mount, "{{ homelab_wi_digest_ref }}", "{{ homelab_wi_k3s }}/mnt"]
+        creates: "{{ homelab_wi_k3s }}/mnt/usr"
+
+    - name: A2e hash Git and agentd in the unpacked image
+      ansible.builtin.stat:
+        path: "{{ homelab_wi_k3s }}/mnt/{{ item }}"
+        checksum_algorithm: sha256
+      loop: [usr/bin/git, usr/bin/git-upload-pack, usr/local/bin/codex-agentd]
+      register: homelab_wi_mounted
+
+    - name: A2e list the unpacked exec path
+      ansible.builtin.find:
+        paths: "{{ homelab_wi_k3s }}/mnt/usr/lib/git-core"
+        patterns: ["git-remote-http*"]
+      register: homelab_wi_http_helpers
+
+    - name: A2e require the gated binaries and no old HTTP helpers
+      ansible.builtin.assert:
+        that:
+          - homelab_wi_mounted.results[0].stat.checksum == homelab_wi_mounted.results[1].stat.checksum
+          - homelab_wi_mounted.results[2].stat.checksum == homelab_wi_gate.agentd_sha256
+          - homelab_wi_http_helpers.matched == 0
+        fail_msg: >-
+          containerd's view of the image differs from the gated rootfs (opaque
+          markers not applied, or a different agentd). Do not activate it.
+  always:
+    - name: A2e unmount the inspection view
+      ansible.builtin.command:
+        argv: [/usr/local/bin/k3s, ctr, -n, k8s.io, images, unmount, --rm, "{{ homelab_wi_k3s }}/mnt"]
+        removes: "{{ homelab_wi_k3s }}/mnt/usr"
+
+- name: Hash the preload archive
+  ansible.builtin.stat:
+    path: "{{ homelab_wi_k3s }}/worker-image-pinned.tar"
+    checksum_algorithm: sha256
+  register: homelab_wi_pinned
+
+- name: Report the preload archive
+  ansible.builtin.debug:
+    msg:
+      - "Preload archive {{ homelab_wi_k3s }}/worker-image-pinned.tar sha256 {{ homelab_wi_pinned.stat.checksum | default('?') }}"
+      - "Next: template-upgrade.yml with homelab_worker_image={{ homelab_wi_digest_ref }}"

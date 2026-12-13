@@ -1,0 +1,30 @@
+---
+# Each service restarts only when its own files changed.
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: homelab_manage_system | bool
+
+- name: Update CA certificates
+  ansible.builtin.command:
+    argv: [update-ca-certificates]
+  changed_when: true
+  when: homelab_manage_system | bool
+
+- name: Restart controller
+  ansible.builtin.systemd_service:
+    name: "{{ homelab_controller_unit }}"
+    state: restarted
+  when: homelab_manage_system | bool
+
+- name: Restart gateway
+  ansible.builtin.systemd_service:
+    name: "{{ homelab_gateway_unit }}"
+    state: restarted
+  when: homelab_manage_system | bool
+
+- name: Restart ui
+  ansible.builtin.systemd_service:
+    name: "{{ homelab_ui_unit }}"
+    state: restarted
+  when: homelab_manage_system | bool

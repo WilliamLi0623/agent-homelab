@@ -1,0 +1,30 @@
+---
+# Pinned toolchains. The build refuses another Go version: binaries are only
+# comparable (and reproducible) with the same toolchain and flags.
+# Install the pinned Go toolchain from its official release tarball, checked
+# against homelab_go_tarball_sha256 (the value published on the Go download
+# page), into the private directory. Off: use the `go` on PATH (its version
+# is still enforced).
+homelab_go_tarball_url: "https://golang.org/dl/{{ homelab_go_version }}.linux-amd64.tar.gz"
+homelab_go_tarball_sha256: ""
+homelab_go: "{{ (homelab_private_dir ~ '/go-' ~ homelab_go_version ~ '/go/bin/go') if homelab_go_install | bool else 'go' }}"
+homelab_npm: npm
+homelab_node: node
+# The UI build is checked with this Node.js major version.
+homelab_node_major: "v22."
+# Revision to build (any commit-ish of homelab_repo_root). It is exported with
+# `git archive`, so uncommitted changes in the checkout never reach a build.
+homelab_build_revision: HEAD
+# Binaries: package -> installed name (the units name these files).
+homelab_build_binaries:
+  ./cmd/controller: codex-controller-v3
+  ./cmd/mcp-gateway: codex-mcp-gateway
+  ./cmd/task-ui-bff: codex-task-ui-bff
+  ./cmd/agentd: codex-agentd
+homelab_build_env:
+  CGO_ENABLED: "0"
+  GOOS: linux
+  GOARCH: amd64
+  GOFLAGS: -mod=readonly
+  GOTOOLCHAIN: local
+homelab_build_flags: [-trimpath, -buildvcs=false]

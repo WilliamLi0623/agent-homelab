@@ -1,0 +1,17 @@
+{{ {
+  'version': 1,
+  'master_key_file': homelab_controller_master_file,
+  'key_id': homelab_controller_key_id,
+  'source_policy_file': homelab_controller_config_dir ~ '/repository-policy.json',
+  'custody_root': homelab_controller_custody_root,
+  'custody_git_binary': homelab_controller_source_policy.GitBinary,
+  'custody_limits': homelab_controller_custody_limits,
+  'worker': {
+    'control_root': homelab_worker_control_root,
+    'repository_policy_path': homelab_worker_policy_path,
+    'repository_policy_secret_name': homelab_worker_policy_secret_name,
+    'repository_policy_secret_key': homelab_worker_policy_secret_key,
+    'result_author_name': homelab_worker_result_author_name,
+    'result_author_email': homelab_worker_result_author_email
+  }
+} | to_nice_json(indent=2) }}

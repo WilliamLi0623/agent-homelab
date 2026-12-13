@@ -1,0 +1,29 @@
+---
+# Proxmox host: push the preload archive into the running template once.
+- name: Assert the template guest's identity before the push
+  ansible.builtin.include_role:
+    name: guest
+    tasks_from: identity.yml
+  vars:
+    homelab_identity_template: false
+
+- name: Look for the preload archive in the template
+  ansible.builtin.command:
+    argv: [pct, exec, "{{ homelab_verified_vmid }}", --, test, -s, "/var/lib/rancher/k3s/agent/images/{{ homelab_worker_template_preload_file }}"]
+  register: homelab_tmpl_preload_present
+  changed_when: false
+  failed_when: homelab_tmpl_preload_present.rc not in [0, 1]
+  check_mode: false
+
+- name: Push the preload archive into the template
+  ansible.builtin.command:
+    argv:
+      - pct
+      - push
+      - "{{ homelab_verified_vmid }}"
+      - "{{ homelab_pve_record_dir }}/{{ homelab_worker_image_build_id }}-pinned.tar"
+      - "/var/lib/rancher/k3s/agent/images/{{ homelab_worker_template_preload_file }}"
+      - --perms
+      - "0600"
+  when: homelab_tmpl_preload_present.rc == 1
+  changed_when: true

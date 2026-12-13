@@ -1,0 +1,32 @@
+# Managed by Ansible (controller). Release tree {{ homelab_release_tree }}.
+[Unit]
+Description=agent-homelab private MCP gateway
+After=network-online.target {{ homelab_controller_unit }}.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ homelab_gateway_user }}
+Group={{ homelab_gateway_user }}
+EnvironmentFile={{ homelab_codex_config_dir }}/mcp-gateway.env
+ExecStart={{ homelab_install_base }}/{{ homelab_release_tree }}/bin/codex-mcp-gateway
+UnsetEnvironment=PROXMOX_TOKEN KUBERNETES_TOKEN CCH_API_KEY CODEX_API_KEY CODEX_MODEL_SECRET_KEY
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+InaccessiblePaths={{ homelab_controller_state_dir }} {{ homelab_controller_config_dir }}
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

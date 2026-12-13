@@ -1,0 +1,16 @@
+---
+# Exact collection versions used by the roles. Install with `make collections`,
+# which downloads these tarballs, checks them against requirements.lock
+# (sha256) and only then installs them into .collections/ (ignored by Git).
+collections:
+  # Proxmox VE modules (LXC, pools, roles, ACLs, users) and the
+  # proxmox_pct_remote connection plugin. The Proxmox modules moved here
+  # from community.general; community.general is not needed.
+  - name: community.proxmox
+    version: "2.1.0"
+  # ansible.posix.mount (ephemeral loop mounts for the template upgrade).
+  - name: ansible.posix
+    version: "2.2.2"
+  # kubernetes.core.k8s / k8s_info on the K3s server guest.
+  - name: kubernetes.core
+    version: "7.0.0"

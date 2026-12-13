@@ -1,0 +1,12 @@
+---
+# ansible-lint configuration for deploy/ansible (run from this directory).
+profile: production
+exclude_paths:
+  - .collections/
+  - .venv/
+  - .downloads/
+skip_list:
+  # Variables are namespaced homelab_* across all roles on purpose: one
+  # inventory feeds every role, and the contract test checks that every
+  # variable a template uses is defined in role defaults or the inventory.
+  - var-naming[no-role-prefix]

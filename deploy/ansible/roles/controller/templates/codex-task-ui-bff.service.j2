@@ -1,0 +1,32 @@
+# Managed by Ansible (controller). Release tree {{ homelab_release_tree }}.
+[Unit]
+Description=agent-homelab task UI backend-for-frontend
+After=network-online.target {{ homelab_controller_unit }}.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ homelab_ui_user }}
+Group={{ homelab_ui_user }}
+EnvironmentFile={{ homelab_codex_config_dir }}/task-ui-bff.env
+ExecStart={{ homelab_install_base }}/{{ homelab_release_tree }}/bin/codex-task-ui-bff
+UnsetEnvironment=PROXMOX_TOKEN KUBERNETES_TOKEN CCH_API_KEY CODEX_API_KEY CODEX_MODEL_SECRET_KEY GITHUB_TOKEN
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+InaccessiblePaths={{ homelab_controller_state_dir }} {{ homelab_controller_config_dir }}
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,51 @@
+---
+- name: Read the server node
+  kubernetes.core.k8s_info:
+    kubeconfig: /etc/rancher/k3s/k3s.yaml
+    kind: Node
+    label_selectors: [node-role.kubernetes.io/control-plane]
+  register: homelab_verify_nodes
+  failed_when: false
+
+- name: Read the Controller's Kubernetes objects
+  kubernetes.core.k8s_info:
+    kubeconfig: /etc/rancher/k3s/k3s.yaml
+    api_version: "{{ item.api }}"
+    kind: "{{ item.kind }}"
+    namespace: "{{ item.ns | default(omit) }}"
+    name: "{{ item.name }}"
+  loop:
+    - {api: v1, kind: Namespace, name: "{{ homelab_k3s_namespace }}"}
+    - {api: v1, kind: ServiceAccount, ns: "{{ homelab_k3s_namespace }}", name: "{{ homelab_k3s_controller_sa }}"}
+    - {api: v1, kind: ServiceAccount, ns: "{{ homelab_k3s_namespace }}", name: "{{ homelab_k3s_worker_sa }}"}
+    - {api: rbac.authorization.k8s.io/v1, kind: Role, ns: "{{ homelab_k3s_namespace }}", name: codex-controller}
+    - {api: rbac.authorization.k8s.io/v1, kind: ClusterRoleBinding, name: codex-controller-node-lifecycle}
+    - {api: kueue.x-k8s.io/v1beta2, kind: LocalQueue, ns: "{{ homelab_k3s_namespace }}", name: "{{ homelab_kueue_queue }}"}
+    - {api: v1, kind: Secret, ns: "{{ homelab_k3s_namespace }}", name: "{{ homelab_worker_policy_secret_name }}"}
+    - {api: v1, kind: Secret, ns: "{{ homelab_k3s_namespace }}", name: "{{ homelab_controller_routes[homelab_controller_route_name].secret_name }}"}
+  loop_control:
+    label: "{{ item.kind }}/{{ item.name }}"
+  register: homelab_verify_objects
+  failed_when: false
+  no_log: true
+
+- name: Record the K3s node rows
+  ansible.builtin.set_fact:
+    homelab_verify_rows: >-
+      {{ homelab_verify_rows + [
+           {'check': 'K3s server node Ready', 'ok': ready | length > 0},
+           {'check': 'K3s server keeps the codex-control NoSchedule taint',
+            'ok': taints | selectattr('key', 'equalto', 'codex-control') | selectattr('effect', 'equalto', 'NoSchedule') | list | length == 1}] }}
+  vars:
+    node: "{{ homelab_verify_nodes.resources | default([]) | first | default({}) }}"
+    ready: "{{ node.status.conditions | default([]) | selectattr('type', 'equalto', 'Ready') | selectattr('status', 'equalto', 'True') | list }}"
+    taints: "{{ node.spec.taints | default([]) }}"
+
+- name: Record one row per Kubernetes object (presence only)
+  ansible.builtin.set_fact:
+    homelab_verify_rows: >-
+      {{ homelab_verify_rows + [{'check': item.item.kind ~ ' ' ~ item.item.name ~ ' exists',
+                                 'ok': (item.resources | default([]) | length) == 1}] }}
+  loop: "{{ homelab_verify_objects.results }}"
+  loop_control:
+    label: "{{ item.item.kind }}/{{ item.item.name }}"

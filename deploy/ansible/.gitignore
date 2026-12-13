@@ -1,0 +1,8 @@
+# Installed collections, the local virtual environment and anything an
+# operator creates next to the example inventory stay out of Git.
+.collections/
+.venv/
+.downloads/
+inventory/*
+!inventory/example/
+*.retry
