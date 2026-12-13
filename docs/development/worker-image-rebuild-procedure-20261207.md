@@ -23,6 +23,26 @@ step in section 6, a stricter rule than the routine delegation in AGENTS.md
 deletes nothing: every earlier disk, archive, image and configuration copy
 stays where it is, and any later clean-up is a separate owner decision.
 
+**Toolchain change 2026-12-13.** From the commit that updated
+`golang.org/x/net` to v0.55.0 on, `go.mod` requires Go 1.25.0 and trees must
+be built with **Go 1.27.5** (`tools/provisioning/build_binaries.py` and the
+Ansible build role refuse every other version, including 1.24.11, 1.25.14
+and 1.27.4). Before the next build, install Go 1.27.5 (official
+`go1.27.5.linux-amd64.tar.gz`, sha256
+`174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91` as published on
+the Go download page, verified before unpacking) as `/usr/local/go` on
+`<build-guest>`. The toolchain check of section 4 (input row "Go toolchain":
+`go1.24.11` there) then expects `go1.27.5`, and B4 copies that toolchain into
+the worker layer, so B5's rule that every `usr/local/go/…` member equals the
+reference layer, and that `codex-agentd` is the only differing member, no
+longer holds against the 2026-12-07 layer: the next rebuild needs a reviewed
+B5 reference or comparison for the toolchain change before it runs. The
+recorded hashes and results below stay as executed with Go 1.24.11; binaries
+and images already deployed were built with 1.24.11 and stay valid until the
+next rebuild (the deployed image's Go 1.24.11 serves its own pinned mirror
+commit, whose `go.mod` still declares 1.22; it cannot build trees from this
+commit on, so a mirror that names a newer commit needs the new layer).
+
 Sources: the revival lane's private records of 2026-11-10 (build receipts on
 the K3s guest, the lane's host build directory in its archived location, the
 lane's session handoff and live results, the helper reviews v1-v4), the

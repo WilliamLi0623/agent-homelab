@@ -14,7 +14,7 @@ These are standard external tools, not commands supplied by this repository:
 
 | Tool | Source-check use |
 | --- | --- |
-| Go (`go`) | [go.mod](../../go.mod) declares Go 1.22; the checked-in [CI workflow](../../.github/workflows/ci.yml) selects 1.24.11. Record the version actually used; this is not evidence of a fresh pass on either version. |
+| Go (`go`) | [go.mod](../../go.mod) declares Go 1.25.0; the checked-in [CI workflow](../../.github/workflows/ci.yml) selects 1.27.5. Record the version actually used; this is not evidence of a fresh pass on either version. |
 | Git (`git`) | Checkout, diffs and synthetic repository tests. |
 | Bash (`bash`) and standard Unix utilities | Repository shell checks and local process fixtures. |
 | Python 3 (`python3`) | Required by the public hygiene checker and its regression suite. |

@@ -688,6 +688,14 @@ class StaticStartupRules(unittest.TestCase):
         self.assertIn("homelab_controller_worker_model == '" + accepted + "'",
                       (ROLES / "controller/tasks/assert.yml").read_text())
 
+    def test_go_pin_is_the_build_recipe_pin(self):
+        # The build role refuses any Go other than homelab_go_version, so it
+        # must be the toolchain the reproducible-binary recipe and CI pin.
+        pinned = re.search(r'^PINNED_GO = "([^"]+)"', source("tools/provisioning/build_binaries.py"), re.M).group(1)
+        ci = re.search(r'^GO_VERSION = "([^"]+)"', source("scripts/check-ci-runner-policy.py"), re.M).group(1)
+        self.assertEqual(pinned, "go" + ci)
+        self.assertEqual(load(ROLES / "homelab_common/defaults/main.yml")["homelab_go_version"], pinned)
+
     def test_units_and_intake(self):
         controller = self.template("codex-controller.service.j2")
         self.assertIn("KillMode=mixed", controller)

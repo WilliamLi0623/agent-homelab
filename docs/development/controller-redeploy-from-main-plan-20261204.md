@@ -20,6 +20,21 @@ switch (`"intake":"paused"`, typed refusal), and the record-only closure of
 the 13 legacy PLANNED tasks (T01-T13) in place of their cancellation; it also
 fixes the merge order before the redeploy.
 
+**Toolchain change 2026-12-13.** From the commit that updated
+`golang.org/x/net` to v0.55.0 on, `go.mod` requires Go 1.25.0 and trees must
+be built with **Go 1.27.5** (`tools/provisioning/build_binaries.py` and the
+Ansible build role refuse every other version, including 1.24.11, 1.25.14
+and 1.27.4). The build host needs Go 1.27.5 installed before the next build
+(official `go1.27.5.linux-amd64.tar.gz`, sha256
+`174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91` as published
+on the Go download page, checked before unpacking). In section 3, also export
+`GOTOOLCHAIN=local` before `go version` (otherwise an older `go` silently
+downloads a newer toolchain), and `go version` must then report
+`go version go1.27.5 linux/amd64` (the reference to go1.24.11 there describes
+the running build). The Controller, gateway, UI BFF and `codex-agentd`
+binaries already deployed were built with go1.24.11 and stay valid until the
+next rebuild; the facts below are unchanged.
+
 Sources: the source tree at `28ceb73` (main plus the complete reviewed
 Controller convergence stack plus the approved store audit fix); the three
 approved sibling fixes that merge next to it (orchestrator `442e3dd`, k3s

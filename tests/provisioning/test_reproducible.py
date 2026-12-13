@@ -288,7 +288,7 @@ class ReproductionTests(unittest.TestCase):
                 payload = ("synthetic " + name).encode()
                 (root / name).write_bytes(payload)
                 summaries.append({"name": name, "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()})
-            environment = {"toolchain": "go1.24.11", "synthetic": True}
+            environment = {"toolchain": "go1.27.5", "synthetic": True}
             notices = {"synthetic": True, "modules": []}
             records = build.write_records(root, REVISION, summaries, environment, notices)
             files = {p.name: p.read_bytes() for p in root.iterdir()}
@@ -373,6 +373,11 @@ class ReproductionTests(unittest.TestCase):
         with mock.patch.object(build, "command", return_value=b"go1.22.0\nlinux\namd64\n"):
             with self.assertRaisesRegex(build.BuildError, "toolchain_policy"):
                 build.check_toolchain("unused", ROOT, {})
+        # Earlier pins (1.24.11, 1.25.14) and one patch too old are refused as well.
+        for old in (b"go1.24.11", b"go1.25.14", b"go1.27.4"):
+            with self.subTest(old=old), mock.patch.object(build, "command", return_value=old + b"\nlinux\namd64\n"):
+                with self.assertRaisesRegex(build.BuildError, "toolchain_policy"):
+                    build.check_toolchain("unused", ROOT, {})
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             subprocess.run(["git", "clone", "--quiet", "--no-hardlinks", str(ROOT), str(root / "repo")], check=True)
@@ -437,7 +442,7 @@ import sys
 root = Path(__file__).parent
 args = sys.argv[1:]
 if args == ["env", "GOVERSION", "GOHOSTOS", "GOHOSTARCH"]:
-    print("go1.24.11\\nlinux\\namd64")
+    print("go1.27.5\\nlinux\\namd64")
 elif args == ["env", "GOROOT"]:
     print(root)
 elif args == ["mod", "edit", "-json"]:

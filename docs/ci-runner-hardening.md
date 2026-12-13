@@ -414,7 +414,7 @@ Node setup runs from that root and keys its cache on
 Independent steps use `always()` with their own successful prerequisite.
 The scanner and Hermes validation require their respective installs, and
 UI tests and build both require successful npm dependency installation.
-The shared Go setup requires a preflight proving the exact Go 1.24.11 toolcache
+The shared Go setup requires a preflight proving the exact Go 1.27.5 toolcache
 entry and completion marker; `GOTOOLCHAIN=local` prevents implicit toolchain
 upgrades. Missing/wrong cache fails before setup-go. This requires the separately
 verified new baseline in the deployment plan; it is not assumed installed.

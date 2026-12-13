@@ -191,7 +191,7 @@ REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf3
          'run': '/bin/bash -p scripts/check-ci-runner-policy.sh'},
         {'uses': 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff',
          'id': 'go_setup',
-         'with': {'go-version': '1.24.11', 'cache': 'true'}},
+         'with': {'go-version': '1.27.5', 'cache': 'true'}},
         {'name': 'Check OpenSSH test dependencies',
          'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
          'run': 'case "${GITHUB_WORKSPACE:-}" in\n'
@@ -269,7 +269,7 @@ REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf3
   'run': '/bin/bash -p scripts/check-ci-runner-policy.sh',
   'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
  {'uses': 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff',
-  'with': {'cache': 'true', 'go-version': '1.24.11'}},
+  'with': {'cache': 'true', 'go-version': '1.27.5'}},
  {'name': 'Run bounded ops, bridge and scorer race suite',
   'run': 'go test -race ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge '
          './cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 '
@@ -289,7 +289,7 @@ REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf3
          'id': 'scanner_go',
          'if': after_success('trust'),
          'timeout-minutes': '3',
-         'with': {'go-version': '1.24.11', 'cache': 'false'}},
+         'with': {'go-version': '1.27.5', 'cache': 'false'}},
         {'name': 'Install pinned secret scanner',
          'id': 'scanner_install',
          'if': after_success('scanner_go'),
@@ -395,8 +395,8 @@ bash scripts/check-commit-identity.sh "$range"'''}],
 # the reviewed scripts; composition below pins every guard, action and outcome.
 TOOLCHAIN_SCRIPT = r'''# The baseline must contain the exact toolcache entry; never fall back to download.
 cache=${RUNNER_TOOL_CACHE:?runner toolcache required}
-[ -f "$cache/go/1.24.11/x64.complete" ]
-[ "$("$cache/go/1.24.11/x64/bin/go" version)" = 'go version go1.24.11 linux/amd64' ]'''
+[ -f "$cache/go/1.27.5/x64.complete" ]
+[ "$("$cache/go/1.27.5/x64/bin/go" version)" = 'go version go1.27.5 linux/amd64' ]'''
 HEAVY_STEP = " && steps.decide.outputs.full != 'false'"
 
 

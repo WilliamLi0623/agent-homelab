@@ -81,7 +81,7 @@ The project's canonical status, decisions and open gates are in
 
 To build and test the source you need no homelab, provider login or credential:
 
-- Go (`go.mod` declares 1.22; CI uses 1.24)
+- Go (`go.mod` declares 1.25.0; CI uses 1.27.5)
 - Git, Bash and standard Unix utilities
 - Python 3; some contract tests also need `PyYAML` from
   [`tests/requirements.txt`](tests/requirements.txt)

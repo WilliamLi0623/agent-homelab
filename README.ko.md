@@ -51,7 +51,7 @@ flowchart LR
 
 소스를 빌드하고 테스트하는 데에는 홈랩, 모델 제공자 로그인, 자격 증명이 필요하지 않습니다.
 
-- Go(`go.mod`는 1.22를 선언하며, CI는 1.24를 사용합니다)
+- Go(`go.mod`는 1.25.0을 선언하며, CI는 1.27.5를 사용합니다)
 - Git, Bash, 표준 Unix 유틸리티
 - Python 3(일부 계약 테스트에는 [`tests/requirements.txt`](tests/requirements.txt)의 `PyYAML`도 필요합니다)
 - OpenSSH `ssh-keygen`(로컬 테스트 픽스처에서 사용합니다)

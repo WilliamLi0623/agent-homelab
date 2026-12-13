@@ -203,6 +203,6 @@ homelab_pve_record_dir: ""
 
 # Pinned Go toolchain (the build refuses another one; the worker layer
 # carries it as usr/local/go).
-homelab_go_version: go1.24.11
+homelab_go_version: go1.27.5
 # Install Go from its pinned release tarball (build.yml); see build_artifacts.
 homelab_go_install: false

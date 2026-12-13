@@ -1236,11 +1236,11 @@ class CIConsolidation(unittest.TestCase):
             def run():
                 return subprocess.run(['bash','-e','-u','-o','pipefail','-c',step['run']],env=env,capture_output=True)
             self.assertNotEqual(run().returncode,0)
-            directory=cache/'go/1.24.11/x64/bin'; directory.mkdir(parents=True)
-            marker=cache/'go/1.24.11/x64.complete'; marker.touch()
-            go=directory/'go'; go.write_text('#!/bin/sh\necho "go version go1.24.10 linux/amd64"\n'); go.chmod(0o755)
+            directory=cache/'go/1.27.5/x64/bin'; directory.mkdir(parents=True)
+            marker=cache/'go/1.27.5/x64.complete'; marker.touch()
+            go=directory/'go'; go.write_text('#!/bin/sh\necho "go version go1.27.4 linux/amd64"\n'); go.chmod(0o755)
             self.assertNotEqual(run().returncode,0)
-            go.write_text('#!/bin/sh\necho "go version go1.24.11 linux/amd64"\n')
+            go.write_text('#!/bin/sh\necho "go version go1.27.5 linux/amd64"\n')
             self.assertEqual(run().returncode,0)
             marker.unlink()
             self.assertNotEqual(run().returncode,0)
@@ -1569,7 +1569,9 @@ class HostedWorkflow(unittest.TestCase):
             ('explicit -timeout', lambda w: first(w, 'go')[6].update(run='umask 077\ngo test ./internal/opsmcp -count=1')),
             ('setup-go', lambda w: jobs(w)['python']['steps'].pop(2)),
             ('setup-go', lambda w: jobs(w)['go']['steps'].pop(2)),
-            ('setup-go', lambda w: jobs(w)['python']['steps'][2]['with'].update({'go-version': '1.24.10'})),
+            ('setup-go', lambda w: jobs(w)['python']['steps'][2]['with'].update({'go-version': '1.27.4'})),
+            ('setup-go', lambda w: jobs(w)['python']['steps'][2]['with'].update({'go-version': '1.25.14'})),
+            ('setup-go', lambda w: jobs(w)['go']['steps'][2]['with'].update({'go-version': '1.24.11'})),
             ('explicit -timeout', lambda w: first(w, 'race')[4].update(run='go test -race ./... -count=1 # -timeout')),
             ('explicit -timeout', lambda w: first(w, 'go-test')[4].update(
                 run=first(w, 'go-test')[4]['run'].replace(' -timeout=25m', ''))),

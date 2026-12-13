@@ -51,7 +51,7 @@ flowchart LR
 
 ソースのビルドとテストには、ホームラボ、モデルプロバイダーへのログイン、認証情報のいずれも必要ありません。
 
-- Go（`go.mod` の宣言は 1.22、CI では 1.24 を使用）
+- Go（`go.mod` の宣言は 1.25.0、CI では 1.27.5 を使用）
 - Git、Bash、標準的な Unix ユーティリティ
 - Python 3（一部の契約テストでは [`tests/requirements.txt`](tests/requirements.txt) の `PyYAML` も必要）
 - OpenSSH の `ssh-keygen`（ローカルのテストフィクスチャで使用）

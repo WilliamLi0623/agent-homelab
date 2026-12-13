@@ -22,7 +22,7 @@ import zipfile
 
 
 NAMES = ("homelab-ops-launch", "homelab-ops-mcp", "homelab-run-agent")
-PINNED_GO = "go1.24.11"  # Existing Linux toolchain policy; go.mod minimum is 1.22.
+PINNED_GO = "go1.27.5"  # Linux toolchain policy; go.mod minimum is 1.25.0.
 FIXED_ENV = {
     "CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": "amd64", "GOAMD64": "v1",
     "GOFLAGS": "-mod=readonly", "GOTOOLCHAIN": "local", "GOWORK": "off",
@@ -91,7 +91,7 @@ def check_toolchain(go, source, env):
         raise BuildError("toolchain_policy")
     module = json.loads(command([go, "mod", "edit", "-json"], source, env))
     minimum = tuple(int(n) for n in module["Go"].split("."))
-    if minimum > (1, 24, 11) or module.get("Toolchain") not in (None, "", PINNED_GO):
+    if minimum > (1, 27, 5) or module.get("Toolchain") not in (None, "", PINNED_GO):
         raise BuildError("toolchain_policy")
     if module.get("Replace") or module.get("Exclude"):
         raise BuildError("unsupported_module_override")
