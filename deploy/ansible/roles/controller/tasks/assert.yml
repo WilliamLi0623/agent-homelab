@@ -1,0 +1,141 @@
+---
+# Every rule below mirrors a start-up refusal of the binaries (cmd/controller,
+# cmd/mcp-gateway, cmd/task-ui-bff) or a deployment rule of this project, and
+# runs BEFORE anything is written, so a bad value never reaches a restart.
+# tests/provisioning/test_ansible_deploy.py checks the same rule table.
+- name: Resolve the Kubernetes token and the principal records
+  ansible.builtin.set_fact:
+    homelab_kubernetes_token_effective: >-
+      {{ (hostvars[(groups[homelab_verified_groups.k3s | default('homelab_no_verified_guest')] | default(['none']))[0]]
+          | default({})).homelab_kubernetes_token_issued
+         | default(homelab_kubernetes_token, true) }}
+    homelab_controller_principal_records: []
+  no_log: true
+
+- name: Build the principal records (name, sha256 of the token, scopes)
+  ansible.builtin.set_fact:
+    homelab_controller_principal_records: >-
+      {{ homelab_controller_principal_records
+         + [{'name': item.name, 'token_sha256': item.token | ansible.builtin.hash('sha256'), 'scopes': item.scopes}] }}
+  loop: "{{ homelab_controller_principals }}"
+  no_log: true
+
+- name: Collect the bearer credentials (values stay hidden)
+  ansible.builtin.set_fact:
+    homelab_bearer_tokens: >-
+      {{ [homelab_gateway_token, homelab_gateway_controller_token, homelab_ui_controller_token, homelab_ui_operator_token]
+         + (homelab_controller_principals | map(attribute='token') | list)
+         + ([homelab_task_recovery_operator_token] if homelab_task_recovery_operator_token | length > 0 else []) }}
+    homelab_special_tokens: >-
+      {{ [homelab_task_recovery_operator_token] if homelab_task_recovery_operator_token | length > 0 else [] }}
+  no_log: true
+
+- name: Check the bearer credentials (length, alphabet, placeholders, distinctness)
+  ansible.builtin.assert:
+    that:
+      - homelab_bearer_tokens | select('match', '^[A-Za-z0-9._~+/-]+=*$') | list | length == homelab_bearer_tokens | length
+      - homelab_bearer_tokens | map('length') | min >= homelab_token_min_length
+      # The Controller principals and the gateway's inbound token are
+      # distinct credentials; a principal must not reuse a special token.
+      - ([homelab_gateway_token, homelab_ui_operator_token] + (homelab_controller_principals | map(attribute='token') | list)
+         + homelab_special_tokens) | unique | length
+        == ([homelab_gateway_token, homelab_ui_operator_token] + (homelab_controller_principals | map(attribute='token') | list)
+            + homelab_special_tokens) | length
+      - homelab_gateway_token != homelab_gateway_controller_token
+      # Proxmox token form user@realm!tokenid=<secret>; a Kubernetes token is set.
+      - homelab_pve_controller_token is match('^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+![A-Za-z0-9._-]+=[A-Za-z0-9-]+$')
+      - homelab_kubernetes_token_effective | length > 0
+      - "'<' not in homelab_kubernetes_token_effective"
+    fail_msg: >-
+      Every bearer credential must be at least {{ homelab_token_min_length }} characters of
+      A-Z a-z 0-9 . _ ~ + / - (optionally ending in =), not a <placeholder>, and
+      each must be different (the gateway's inbound token, the operator token,
+      every Controller principal and the recovery token); the Proxmox token is
+      user@realm!tokenid=<secret> and a Kubernetes token is set. Values are not shown.
+    quiet: true
+  no_log: true
+
+- name: Check the Controller principals
+  ansible.builtin.assert:
+    that:
+      - homelab_controller_principals | length > 0
+      - homelab_controller_principals | map(attribute='name') | select('match', '^[A-Za-z0-9._-]{1,64}$') | list | length
+        == homelab_controller_principals | length
+      - >-
+        homelab_controller_principals | map(attribute='name')
+        | intersect(['anonymous', 'default', 'routing-state', 'session-operator', 'task-recovery']) | length == 0
+      - homelab_controller_principals | map(attribute='name') | unique | length == homelab_controller_principals | length
+      - homelab_controller_principals | map(attribute='scopes') | map('length') | min > 0
+      - homelab_controller_principals | map(attribute='scopes') | flatten
+        | difference(['read', 'task-write', 'task-cancel', 'attempt-write', 'turn', 'dispatch', 'complete']) | length == 0
+    fail_msg: Principal names must match [A-Za-z0-9._-]{1,64}, be unique and not reserved; scopes must be non-empty and known.
+    quiet: true
+  no_log: true
+
+- name: Require the explicit opt-in to run the retained executables
+  ansible.builtin.assert:
+    that: homelab_controller_retirement_optin | bool
+    fail_msg: >-
+      The Controller (and codex-agentd) refuse to start unless the operator opts in to the retained
+      executable line: their own message calls it "retired and frozen". Set
+      homelab_controller_retirement_optin: true if you accept that (docs/deploy/README.md, "Status").
+
+- name: Check the platform endpoints and the worker settings
+  ansible.builtin.assert:
+    that:
+      # cmd/controller: https only, http only for a loopback host.
+      - >-
+        (homelab_pve_api_url | urlsplit('scheme')) == 'https'
+        or ((homelab_pve_api_url | urlsplit('scheme')) == 'http'
+            and (homelab_pve_api_url | urlsplit('hostname')) in ['127.0.0.1', '::1', 'localhost'])
+      - >-
+        (homelab_k3s_api_url | urlsplit('scheme')) == 'https'
+        or ((homelab_k3s_api_url | urlsplit('scheme')) == 'http'
+            and (homelab_k3s_api_url | urlsplit('hostname')) in ['127.0.0.1', '::1', 'localhost'])
+      - homelab_worker_template_vmid | int >= 3900 and homelab_worker_template_vmid | int <= 3902
+      # Project rule: the worker image is pinned by digest.
+      - homelab_worker_image is match('^[a-z0-9./:-]+@sha256:[0-9a-f]{64}$')
+      # cmd/controller accepts one provider only through the fixed GLM route.
+      - homelab_controller_route_name == 'cch'
+      - homelab_controller_route_name in homelab_controller_routes
+      - homelab_controller_worker_model == 'glm-5.3-flash'
+      - homelab_controller_routes[homelab_controller_route_name].base_url is match('^https://')
+      - homelab_controller_routes[homelab_controller_route_name].secret_name is match('^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$')
+      - homelab_controller_routes[homelab_controller_route_name].secret_key is match('^[-._a-zA-Z0-9]+$')
+      - homelab_worker_result_author_email is match('^[0-9]+\+[A-Za-z0-9-]+@users\.noreply\.github\.com$')
+      - homelab_controller_repositories | length > 0
+      - homelab_controller_intake_paused | string | lower in ['true', 'false', 'yes', 'no', '1', '0']
+      - homelab_release_tree is match('^[0-9a-f]{40}([0-9a-f]{24})?$')
+    fail_msg: >-
+      Proxmox and Kubernetes URLs must be https (http only on loopback), the Proxmox
+      token user@realm!id=<secret>, the template VMID 3900-3902, the worker image
+      pinned by @sha256 digest (run worker-image.yml first), the fixed glm-5.3-flash route
+      in homelab_controller_routes.cch with an https base URL,
+      the author a GitHub noreply address, at least one repository allowed, and
+      homelab_release_tree a built Git tree hash (run build.yml first).
+    quiet: true
+
+- name: Check that every listener is loopback
+  ansible.builtin.assert:
+    that:
+      - item is match('^(127\.[0-9]+\.[0-9]+\.[0-9]+|\[::1\]|localhost):[0-9]+$')
+    fail_msg: "{{ item }}: the Controller, the gateway and the UI backend listen on loopback only."
+    quiet: true
+  loop:
+    - "{{ homelab_controller_listen }}"
+    - "{{ homelab_gateway_listen }}"
+    - "{{ homelab_ui_listen }}"
+
+- name: Check the console access settings (task UI backend in Cloudflare Access mode)
+  ansible.builtin.assert:
+    that:
+      - homelab_ui_access_aud is match('^[0-9a-f]{64}$')
+      - (homelab_ui_public_origin | urlsplit('scheme')) == 'https'
+      - (homelab_ui_public_origin | urlsplit('path')) in ['', '/']
+      - (homelab_ui_public_origin | urlsplit('query')) == ''
+      - homelab_ui_access_team is match('^[a-z0-9][a-z0-9-]*$')
+    fail_msg: >-
+      Access mode needs the 64-hex application audience tag, the console's exact
+      https origin and the Access team name (the <team> part of the team domain).
+    quiet: true
+  when: homelab_ui_access_enabled | bool

@@ -1,0 +1,33 @@
+---
+# Optional and confirm-gated: submits ONE real task. See roles/first_task.
+- name: Verify the controller guest's identity and add it for this run
+  hosts: proxmox_nodes
+  gather_facts: false
+  # Always: without this play there is no verified-controller host, so the
+  # guest plays below have nothing to connect to (see roles/guest).
+  tags: [always]
+  tasks:
+    - name: Assert the controller guest's identity
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: identity.yml
+      vars:
+        homelab_identity_guest: "{{ homelab_controller_guest }}"
+    - name: Add the verified controller guest for this run
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: verified_host.yml
+      vars:
+        homelab_identity_guest: "{{ homelab_controller_guest }}"
+
+- name: Submit one minimal task and read its states back
+  hosts: "{{ (hostvars[groups['proxmox_nodes'][0]]['homelab_verified_group'] | default({})).get('controller', 'all:!all') }}"
+  gather_facts: false
+  tags: [first-task]
+  pre_tasks:
+    - name: Require this run's identity proof (first task of every guest play)
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: guest_guard.yml
+  roles:
+    - role: first_task

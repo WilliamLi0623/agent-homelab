@@ -1,0 +1,129 @@
+---
+# Runs inside the K3s server guest (group k3s_server).
+- name: Check the K3s variables
+  ansible.builtin.assert:
+    that:
+      - homelab_k3s_version is match('^v1\.[0-9]+\.[0-9]+\+k3s[0-9]+$')
+      - homelab_k3s_binary_sha256 is match('^[0-9a-f]{64}$')
+      - not homelab_kueue_install | bool or homelab_kueue_manifest_sha256 is match('^[0-9a-f]{64}$')
+      - homelab_k3s_namespace == 'codex'
+    fail_msg: >-
+      Pin homelab_k3s_version (vX.Y.Z+k3sN) and the sha256 of its linux/amd64
+      binary (homelab_k3s_binary_sha256) and of the Kueue manifest; the
+      namespace must stay 'codex' (deploy/kubernetes and deploy/kueue use it).
+    quiet: true
+
+- name: Install the packages the K3s guest and the k8s modules need
+  ansible.builtin.apt:
+    name: [ca-certificates, python3-kubernetes, python3-yaml]
+    state: present
+    update_cache: true
+    cache_valid_time: 86400
+
+- name: Download the release's published checksums
+  # homelab-allow-unchecked-download: the release's checksum list itself;
+  # the next task requires the pinned sha256 to be listed in it for k3s.
+  ansible.builtin.get_url:
+    url: "{{ homelab_k3s_sha256sum_url }}"
+    dest: "/root/k3s-{{ homelab_k3s_version }}-sha256sum-amd64.txt"
+    mode: "0600"
+
+- name: Read the release's published checksums
+  ansible.builtin.slurp:
+    src: "/root/k3s-{{ homelab_k3s_version }}-sha256sum-amd64.txt"
+  register: homelab_k3s_sums
+  when: not ansible_check_mode
+
+- name: Require the pinned sha256 to be the release's published one
+  ansible.builtin.assert:
+    that: >-
+      (homelab_k3s_binary_sha256 ~ '  k3s') in (homelab_k3s_sums.content | b64decode).splitlines()
+    fail_msg: homelab_k3s_binary_sha256 is not the sha256 the K3s release publishes for its k3s binary.
+  when: not ansible_check_mode
+
+- name: Install the pinned K3s binary
+  ansible.builtin.get_url:
+    url: "{{ homelab_k3s_binary_url }}"
+    dest: /usr/local/bin/k3s
+    checksum: "sha256:{{ homelab_k3s_binary_sha256 }}"
+    mode: "0755"
+    owner: root
+    group: root
+  notify: Restart k3s
+
+- name: Link the K3s client commands
+  ansible.builtin.file:
+    src: /usr/local/bin/k3s
+    dest: "/usr/local/bin/{{ item }}"
+    state: link
+  loop: [kubectl, crictl, ctr]
+
+- name: Create the configuration directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+    owner: root
+    group: root
+  loop:
+    - /etc/rancher/k3s
+    - "{{ homelab_k3s_data_dir }}/agent/etc/containerd/config-v3.toml.d"
+    - "{{ homelab_k3s_data_dir }}/server/manifests"
+
+- name: Write the K3s server configuration
+  ansible.builtin.template:
+    src: config.yaml.j2
+    dest: /etc/rancher/k3s/config.yaml
+    mode: "0600"
+    owner: root
+    group: root
+  notify: Restart k3s
+  no_log: true
+
+- name: Disable containerd's own AppArmor inside the privileged LXC
+  ansible.builtin.template:
+    src: 10-codex-lxc.toml.j2
+    dest: "{{ homelab_k3s_data_dir }}/agent/etc/containerd/config-v3.toml.d/10-codex-lxc.toml"
+    mode: "0644"
+    owner: root
+    group: root
+  notify: Restart k3s
+
+- name: Write the K3s unit
+  ansible.builtin.template:
+    src: k3s.service.j2
+    dest: /etc/systemd/system/k3s.service
+    mode: "0644"
+    owner: root
+    group: root
+  notify: [Reload systemd, Restart k3s]
+
+- name: Apply pending unit and configuration changes
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start K3s
+  ansible.builtin.systemd_service:
+    name: k3s
+    enabled: true
+    state: started
+
+- name: Wait until the API server is ready
+  ansible.builtin.uri:
+    url: https://127.0.0.1:6443/readyz
+    ca_path: "{{ homelab_k3s_data_dir }}/server/tls/server-ca.crt"
+    return_content: true
+  register: homelab_k3s_readyz
+  until: homelab_k3s_readyz.status == 200
+  retries: 30
+  delay: 5
+  when: not ansible_check_mode
+
+- name: Tolerating system addons
+  ansible.builtin.include_tasks: addons.yml
+  when: homelab_k3s_tolerating_addons | bool
+
+- name: Kubernetes objects of the Controller
+  ansible.builtin.include_tasks: objects.yml
+
+- name: Agent join token for the worker template
+  ansible.builtin.include_tasks: join_token.yml

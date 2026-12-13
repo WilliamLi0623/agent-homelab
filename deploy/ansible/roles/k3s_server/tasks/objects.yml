@@ -1,0 +1,151 @@
+---
+# Namespace, accounts, RBAC, Kueue and the Controller's Secrets. Uses
+# kubernetes.core (python3-kubernetes on the guest) with the server's own
+# admin kubeconfig; server-side apply keeps every run idempotent.
+- name: Apply the namespace, service accounts and namespaced RBAC
+  kubernetes.core.k8s:
+    kubeconfig: "{{ homelab_k3s_kubeconfig }}"
+    definition: "{{ lookup('ansible.builtin.template', 'codex-namespace.yaml.j2') | ansible.builtin.from_yaml_all | list }}"
+    apply: true
+    server_side_apply:
+      field_manager: agent-homelab
+    state: present
+
+- name: Apply the node lifecycle RBAC from deploy/kubernetes
+  kubernetes.core.k8s:
+    kubeconfig: "{{ homelab_k3s_kubeconfig }}"
+    definition: >-
+      {{ lookup('ansible.builtin.file', homelab_repo_root ~ '/deploy/kubernetes/codex-controller-node-rbac.yaml')
+         | ansible.builtin.from_yaml_all | list }}
+    apply: true
+    server_side_apply:
+      field_manager: agent-homelab
+    state: present
+
+- name: Install Kueue
+  when: homelab_kueue_install | bool
+  block:
+    - name: Download the pinned Kueue manifest
+      ansible.builtin.get_url:
+        url: "{{ homelab_kueue_manifest_url }}"
+        dest: "/root/kueue-{{ homelab_kueue_version }}.yaml"
+        checksum: "sha256:{{ homelab_kueue_manifest_sha256 }}"
+        mode: "0600"
+
+    - name: Apply the Kueue manifest (server side; its CRDs are too large for client-side apply)
+      kubernetes.core.k8s:
+        kubeconfig: "{{ homelab_k3s_kubeconfig }}"
+        src: "/root/kueue-{{ homelab_kueue_version }}.yaml"
+        apply: true
+        server_side_apply:
+          field_manager: agent-homelab
+          force_conflicts: false
+        state: present
+      when: not ansible_check_mode
+
+    - name: Look for the Kueue API (absent before the first apply)
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ homelab_k3s_kubeconfig }}"
+        kind: ClusterQueue
+        api_version: kueue.x-k8s.io/v1beta2
+      register: homelab_kueue_crd
+
+    # In check mode on a fresh cluster the Kueue API does not exist yet, so
+    # the two steps below are reported as skipped instead of failing.
+    - name: Wait for the Kueue controller
+      when: homelab_kueue_crd.resources | length == 1
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ homelab_k3s_kubeconfig }}"
+        kind: Deployment
+        namespace: kueue-system
+        name: kueue-controller-manager
+        wait: true
+        wait_condition:
+          type: Available
+          status: "True"
+        wait_timeout: 300
+
+    - name: Apply the Controller's queues from deploy/kueue
+      when: homelab_kueue_crd.resources | length == 1
+      kubernetes.core.k8s:
+        kubeconfig: "{{ homelab_k3s_kubeconfig }}"
+        definition: "{{ lookup('ansible.builtin.file', homelab_repo_root ~ '/deploy/kueue/codex-queues.yaml') | ansible.builtin.from_yaml_all | list }}"
+        apply: true
+        server_side_apply:
+          field_manager: agent-homelab
+        state: present
+
+- name: Create the model route and worker policy Secrets
+  kubernetes.core.k8s:
+    kubeconfig: "{{ homelab_k3s_kubeconfig }}"
+    apply: true
+    server_side_apply:
+      field_manager: agent-homelab
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Secret
+      type: Opaque
+      metadata:
+        name: "{{ item.name }}"
+        namespace: "{{ homelab_k3s_namespace }}"
+      # data (base64) with server-side apply: a rerun with the same value is no change.
+      data: "{{ {item.key: item.value | b64encode} }}"
+  loop:
+    - name: "{{ homelab_controller_routes[homelab_controller_route_name].secret_name }}"
+      key: "{{ homelab_controller_routes[homelab_controller_route_name].secret_key }}"
+      value: "{{ homelab_model_route_api_key }}"
+    - name: "{{ homelab_worker_policy_secret_name }}"
+      key: "{{ homelab_worker_policy_secret_key }}"
+      value: "{{ homelab_worker_source_policy | to_json }}"
+  when: homelab_k3s_manage_secrets | bool
+  no_log: true
+
+- name: Read the Secrets back (names only)
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ homelab_k3s_kubeconfig }}"
+    kind: Secret
+    namespace: "{{ homelab_k3s_namespace }}"
+    name: "{{ item }}"
+  loop:
+    - "{{ homelab_controller_routes[homelab_controller_route_name].secret_name }}"
+    - "{{ homelab_worker_policy_secret_name }}"
+  register: homelab_k3s_secret_read
+  no_log: true
+
+- name: Require both Secrets
+  ansible.builtin.assert:
+    that: homelab_k3s_secret_read.results | map(attribute='resources') | map('length') | min == 1
+    fail_msg: The model route Secret or the worker repository policy Secret is missing in the namespace.
+  when: not ansible_check_mode
+
+- name: Issue the Controller's service account token
+  when: homelab_k3s_issue_controller_token | bool
+  block:
+    - name: Create a long-lived token Secret for the Controller's service account
+      kubernetes.core.k8s:
+        kubeconfig: "{{ homelab_k3s_kubeconfig }}"
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          type: kubernetes.io/service-account-token
+          metadata:
+            name: "{{ homelab_k3s_controller_sa }}-token"
+            namespace: "{{ homelab_k3s_namespace }}"
+            annotations:
+              kubernetes.io/service-account.name: "{{ homelab_k3s_controller_sa }}"
+
+    - name: Wait until the token controller has filled the Secret
+      ansible.builtin.include_tasks: controller_token.yml
+
+- name: Read the cluster CA certificate (public) for the Controller's trust store
+  ansible.builtin.slurp:
+    src: "{{ homelab_k3s_data_dir }}/server/tls/server-ca.crt"
+  register: homelab_k3s_ca_read
+  when: not ansible_check_mode
+
+- name: Keep the cluster CA certificate for the controller play
+  ansible.builtin.set_fact:
+    homelab_k3s_ca_pem: "{{ homelab_k3s_ca_read.content | b64decode }}"
+  when: not ansible_check_mode

@@ -1,0 +1,252 @@
+---
+# Proxmox host (proxmox_nodes) as root: new image -> new template disk ->
+# pointer switch (procedure section 6, A3-A5). The current disk is copied,
+# only the copy is mounted and changed, and the template's rootfs pointer is
+# switched to the copy. The previous disk file stays where it is (rollback is
+# the reverse pointer switch). Nothing is deleted.
+- name: U0 require the upgrade confirmation naming this VMID and image digest
+  ansible.builtin.include_tasks: confirm.yml
+  vars:
+    homelab_confirm_value: "{{ homelab_confirm_template_upgrade }}"
+    homelab_confirm_expected: "{{ homelab_worker_template_vmid }}:{{ homelab_worker_image.split('@sha256:') | last }}"
+    homelab_confirm_variable: homelab_confirm_template_upgrade
+    homelab_confirm_action: "new root disk with image {{ homelab_worker_image }}"
+
+- name: U0 require paused intake read in this run
+  ansible.builtin.assert:
+    that: >-
+      hostvars[(groups[homelab_verified_groups.controller | default('homelab_no_verified_guest')] | default(['none']))[0]]
+      ['homelab_up_intake_paused'] | default(false) | bool
+    fail_msg: template-upgrade.yml must read the Controller's paused intake in this run first.
+
+- name: U0 assert the template's identity
+  ansible.builtin.include_role:
+    name: guest
+    tasks_from: identity.yml
+  vars:
+    homelab_identity_template: true
+
+- name: U0 require a digest-pinned image name
+  ansible.builtin.assert:
+    that: homelab_worker_image is match('^localhost/codex-worker@sha256:[0-9a-f]{64}$')
+    fail_msg: Set homelab_worker_image to localhost/codex-worker@sha256:<digest> of the gated image.
+
+- name: U0 look for a finished upgrade to this image
+  ansible.builtin.stat:
+    path: "{{ homelab_pve_record_dir }}/template-{{ homelab_worker_template_vmid }}-{{ homelab_worker_image.split('@sha256:') | last }}.done"
+  register: homelab_up_done
+
+- name: Copy the disk, place the image and switch the pointer (once per image)
+  when: not homelab_up_done.stat.exists
+  block:
+    - name: U0 read the template configuration
+      ansible.builtin.slurp:
+        src: "/etc/pve/lxc/{{ homelab_worker_template_vmid }}.conf"
+      register: homelab_up_conf_raw
+
+    - name: U0 parse the current root disk
+      ansible.builtin.set_fact:
+        homelab_up_rootfs: >-
+          {{ (homelab_up_conf_raw.content | b64decode).split('\n')
+             | select('match', '^rootfs: ') | first | regex_replace('^rootfs: ', '') }}
+        homelab_up_is_template: "{{ (homelab_up_conf_raw.content | b64decode) is search('(?m)^template: 1$') }}"
+
+    - name: U0 derive the disk names
+      ansible.builtin.set_fact:
+        homelab_up_volume: "{{ homelab_up_rootfs.split(',')[0] }}"
+        homelab_up_options: "{{ homelab_up_rootfs.split(',')[1:] | join(',') }}"
+        homelab_up_disk_n: >-
+          {{ homelab_up_rootfs | regex_findall('vm-[0-9]+-disk-([0-9]+)[.]raw') | first }}
+        homelab_up_image_dir: "{{ homelab_pve_storage_path }}/images/{{ homelab_verified_vmid }}"
+
+    - name: U0 require a stopped template on directory storage
+      ansible.builtin.assert:
+        that:
+          - homelab_up_is_template | bool
+          - >-
+            homelab_up_volume is match('^' ~ homelab_pve_storage ~ ':' ~ homelab_worker_template_vmid
+                                       ~ '/vm-' ~ homelab_worker_template_vmid ~ '-disk-[0-9]+\.raw$')
+        fail_msg: >-
+          Template {{ homelab_worker_template_vmid }} must be a template whose root disk is a raw
+          file on {{ homelab_pve_storage }}; other layouts are not supported by this flow.
+
+    - name: U1 list the existing disk files of the template (none is touched)
+      ansible.builtin.find:
+        paths: "{{ homelab_up_image_dir }}"
+        patterns: ["vm-{{ homelab_worker_template_vmid }}-disk-*.raw"]
+      register: homelab_up_disks
+
+    - name: U1 choose the next unused disk number
+      ansible.builtin.set_fact:
+        homelab_up_next_n: >-
+          {{ ((homelab_up_disks.files | map(attribute='path') | map('regex_findall', 'disk-([0-9]+)[.]raw$')
+              | map('first') | map('int') | list) + [homelab_up_disk_n | int]) | max + 1 }}
+
+    - name: U1 set the paths
+      ansible.builtin.set_fact:
+        homelab_up_current: "{{ homelab_up_image_dir }}/vm-{{ homelab_worker_template_vmid }}-disk-{{ homelab_up_disk_n }}.raw"
+        homelab_up_new: "{{ homelab_up_image_dir }}/vm-{{ homelab_worker_template_vmid }}-disk-{{ homelab_up_next_n }}.raw"
+        homelab_up_new_volume: >-
+          {{ homelab_pve_storage }}:{{ homelab_worker_template_vmid }}/vm-{{ homelab_worker_template_vmid
+          }}-disk-{{ homelab_up_next_n }}.raw
+        homelab_up_mnt: "{{ homelab_pve_record_dir }}/template-{{ homelab_worker_template_vmid }}-mnt"
+        homelab_up_archive: "{{ homelab_pve_record_dir }}/{{ homelab_worker_image_build_id }}-pinned.tar"
+
+    - name: U2 measure the current disk's allocation and the free space  # homelab-allow-templated-argv: read-only du and df of fixed paths.
+      ansible.builtin.command:
+        argv: "{{ item }}"
+      loop:
+        - [du, -B1, --, "{{ homelab_up_current }}"]
+        - [df, -B1, --output=avail, "{{ homelab_up_image_dir }}"]
+      register: homelab_up_space
+      changed_when: false
+      check_mode: false
+
+    - name: U2 read the archive size
+      ansible.builtin.stat:
+        path: "{{ homelab_up_archive }}"
+        checksum_algorithm: sha256
+      register: homelab_up_archive_stat
+
+    - name: U2 require the archive and enough free space (copy + archive + reserve)
+      ansible.builtin.assert:
+        that:
+          - homelab_up_archive_stat.stat.exists
+          - >-
+            (homelab_up_space.results[1].stdout_lines[-1] | int)
+            >= (homelab_up_space.results[0].stdout.split()[0] | int) + homelab_up_archive_stat.stat.size + (homelab_template_upgrade_reserve_bytes | int)
+        fail_msg: >-
+          Not enough free space on the template storage, or the preload archive is
+          missing from {{ homelab_pve_record_dir }}. Free or add space first; this
+          flow deletes nothing to make room.
+
+    - name: U2 transfer the archive check tool to the record directory
+      ansible.builtin.copy:
+        src: "{{ homelab_repo_root }}/tools/provisioning/worker_image_check.py"
+        dest: "{{ homelab_pve_record_dir }}/worker_image_check.py"
+        mode: "0600"
+        owner: root
+        group: root
+
+    - name: U2 require the archive to carry exactly the confirmed image digest
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -I
+          - "{{ homelab_pve_record_dir }}/worker_image_check.py"
+          - pinned
+          - "{{ homelab_up_archive }}"
+          - "sha256:{{ homelab_worker_image.split('@sha256:') | last }}"
+          - "{{ homelab_worker_image_tag }}"
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: U3 copy the current disk (sparse, never over an existing file)
+      ansible.builtin.command:
+        argv: [cp, --sparse=always, --reflink=never, "{{ homelab_up_current }}", "{{ homelab_up_new }}"]
+        creates: "{{ homelab_up_new }}"
+
+    - name: U3 check the copy's filesystem (read-only)
+      ansible.builtin.command:
+        argv: [e2fsck, -fn, "{{ homelab_up_new }}"]
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: U4 create the mount point
+      ansible.builtin.file:
+        path: "{{ homelab_up_mnt }}"
+        state: directory
+        mode: "0700"
+        owner: root
+        group: root
+
+    - name: U4-U6 place the new archive into the copy only
+      when: not ansible_check_mode
+      block:
+        - name: U4 mount only the copy (nodev, nosuid, noexec; not in fstab)
+          ansible.posix.mount:
+            path: "{{ homelab_up_mnt }}"
+            src: "{{ homelab_up_new }}"
+            fstype: ext4
+            opts: loop,nodev,nosuid,noexec
+            state: ephemeral
+
+        - name: U5 install the preload archive in the copy
+          ansible.builtin.copy:
+            src: "{{ homelab_up_archive }}"
+            dest: "{{ homelab_up_mnt }}/var/lib/rancher/k3s/agent/images/{{ homelab_worker_template_preload_file }}"
+            remote_src: true
+            mode: "0600"
+            owner: root
+            group: root
+
+        - name: U5 hash the archive in the copy
+          ansible.builtin.stat:
+            path: "{{ homelab_up_mnt }}/var/lib/rancher/k3s/agent/images/{{ homelab_worker_template_preload_file }}"
+            checksum_algorithm: sha256
+          register: homelab_up_placed
+
+        - name: U5 require the exact archive
+          ansible.builtin.assert:
+            that: homelab_up_placed.stat.checksum == homelab_up_archive_stat.stat.checksum
+            fail_msg: The archive in the copy differs; the copy is still referenced by nothing.
+      always:
+        - name: U6 unmount the copy
+          ansible.posix.mount:
+            path: "{{ homelab_up_mnt }}"
+            state: unmounted
+
+    - name: U7 re-assert the template's identity right before the switch
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: identity.yml
+      vars:
+        homelab_identity_template: true
+
+    - name: U7 switch the template's root disk pointer to the copy
+      ansible.builtin.command:
+        argv: [pct, set, "{{ homelab_verified_vmid }}", --rootfs, "{{ homelab_up_new_volume }},{{ homelab_up_options }}"]
+      changed_when: true
+
+    - name: U8 read the pointer back
+      ansible.builtin.slurp:
+        src: "/etc/pve/lxc/{{ homelab_worker_template_vmid }}.conf"
+      register: homelab_up_conf_after
+      when: not ansible_check_mode
+
+    - name: U8 stat the previous disk
+      ansible.builtin.stat:
+        path: "{{ homelab_up_current }}"
+      register: homelab_up_previous
+      when: not ansible_check_mode
+
+    - name: U8 check the read-back
+      ansible.builtin.assert:
+        that:
+          - >-
+            (homelab_up_conf_after.content | b64decode) is search('(?m)^rootfs: ' ~ (homelab_up_new_volume | regex_escape) ~ ',')
+          - homelab_up_previous.stat.exists
+        fail_msg: The template does not name the new disk, or the previous disk file is missing. Stop and reconcile.
+      when: not ansible_check_mode
+
+    - name: U9 record the finished upgrade (a rerun for this image changes nothing)
+      ansible.builtin.copy:
+        content: >-
+          {{ {'template': homelab_worker_template_vmid, 'image': homelab_worker_image,
+              'new': homelab_up_new_volume, 'previous': homelab_up_volume} | to_nice_json }}
+        dest: "{{ homelab_pve_record_dir }}/template-{{ homelab_worker_template_vmid }}-{{ homelab_worker_image.split('@sha256:') | last }}.done"
+        mode: "0600"
+        force: false
+      when: not ansible_check_mode
+
+    - name: Report the switch and the rollback
+      ansible.builtin.debug:
+        msg:
+          - "Template {{ homelab_worker_template_vmid }} root disk: {{ homelab_up_new_volume }} (previous {{ homelab_up_volume }} kept)"
+          - "Next: run controller.yml with homelab_worker_image set to the new digest (intake stays paused)."
+          - "Rollback: pct set {{ homelab_worker_template_vmid }} --rootfs {{ homelab_up_rootfs }} and the previous homelab_worker_image."
+
+- name: Report an upgrade that was already done
+  ansible.builtin.debug:
+    msg: "Template {{ homelab_worker_template_vmid }} was already switched to {{ homelab_worker_image }} ({{ homelab_up_done.stat.path }}); nothing changed."
+  when: homelab_up_done.stat.exists

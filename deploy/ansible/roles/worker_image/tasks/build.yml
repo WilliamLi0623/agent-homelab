@@ -1,0 +1,397 @@
+---
+# Build host part (procedure sections 0.3-0.5 and 5). Runs as an ordinary
+# user; needs python3, gpg/gpgv, xz, tar, bwrap and taskset, and network only
+# for the three downloads. Nothing runs inside the image with network.
+# Not supported in check mode: every step produces the next step's input.
+- name: Check the worker image inputs
+  ansible.builtin.assert:
+    that:
+      - homelab_worker_image_build_id is match('^[A-Za-z0-9.-]+$')
+      - homelab_worker_image_base_archive is match('^/')
+      - homelab_worker_image_base_sha256 is match('^[0-9a-f]{64}$')
+      - homelab_worker_image_base_manifest is match('^sha256:[0-9a-f]{64}$')
+      - homelab_git_version is match('^[0-9]+\.[0-9]+\.[0-9]+$')
+      - homelab_git_tarball_url is match('^https://')
+      - homelab_git_signature_url is match('^https://')
+      - homelab_git_release_key_url is match('^https://')
+      - homelab_git_tarball_sha256 is match('^[0-9a-f]{64}$')
+      - homelab_git_release_fingerprint is match('^[0-9A-F]{40}$')
+      - homelab_worker_mirror_source is match('^/')
+      - homelab_worker_mirror_commit is match('^[0-9a-f]{40}$')
+      - homelab_release_tree is match('^[0-9a-f]{40}$')
+      - homelab_controller_retirement_optin | bool
+      - homelab_go_root is match('^/')
+    fail_msg: >-
+      worker-image.yml needs the base image archive (path, sha256, manifest
+      digest), the Git release tarball, signature and key URLs with the
+      tarball sha256, the mirror source and its pinned commit, a built
+      release tree (build.yml), and homelab_controller_retirement_optin: true
+      (the in-image self-test runs codex-agentd, which refuses without it).
+    quiet: true
+
+- name: Set the paths of this build
+  ansible.builtin.set_fact:
+    homelab_wi: "{{ homelab_worker_image_workdir }}"
+    homelab_wi_tools: "{{ homelab_repo_root }}/tools/provisioning"
+    homelab_wi_tarball: "{{ homelab_worker_image_workdir }}/git-{{ homelab_git_version }}.tar.xz"
+
+- name: Create the work directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0700"
+  loop:
+    - "{{ homelab_wi }}"
+    - "{{ homelab_wi }}/gnupg"
+    - "{{ homelab_wi }}/git-src-1"
+    - "{{ homelab_wi }}/git-src-2"
+    - "{{ homelab_wi }}/git-out-1"
+    - "{{ homelab_wi }}/git-out-2"
+
+- name: Record the inputs of this build
+  ansible.builtin.set_fact:
+    homelab_wi_inputs:
+      release_tree: "{{ homelab_release_tree }}"
+      base_sha256: "{{ homelab_worker_image_base_sha256 }}"
+      base_manifest: "{{ homelab_worker_image_base_manifest }}"
+      git_version: "{{ homelab_git_version }}"
+      git_tarball_sha256: "{{ homelab_git_tarball_sha256 }}"
+      git_fingerprint: "{{ homelab_git_release_fingerprint }}"
+      mirror_commit: "{{ homelab_worker_mirror_commit }}"
+      go_root: "{{ homelab_go_root }}"
+
+# A reused work directory must belong to exactly these inputs: outputs that
+# exist are never reused for other inputs.
+- name: Write the inputs of this build once
+  ansible.builtin.copy:
+    content: "{{ homelab_wi_inputs | to_nice_json }}\n"
+    dest: "{{ homelab_wi }}/inputs.json"
+    mode: "0600"
+    force: false
+
+- name: Hash the recorded inputs
+  ansible.builtin.set_fact:
+    homelab_wi_inputs_sha256: "{{ homelab_wi_inputs | to_nice_json | hash('sha256') }}"
+
+- name: Read the recorded inputs
+  ansible.builtin.slurp:
+    src: "{{ homelab_wi }}/inputs.json"
+  register: homelab_wi_inputs_read
+
+- name: Require the work directory to belong to these inputs
+  ansible.builtin.assert:
+    that: (homelab_wi_inputs_read.content | b64decode | from_json) == homelab_wi_inputs
+    fail_msg: >-
+      {{ homelab_wi }} was made from other inputs. Use a new build id or move that directory away;
+      outputs of other inputs are never reused.
+
+- name: BG-1 sandbox smoke test (bwrap with uid 0 inside)
+  ansible.builtin.command:
+    argv: [bwrap, --ro-bind, /, /, --dev, /dev, --proc, /proc, --unshare-all, --uid, "0", --gid, "0", --die-with-parent, id, -u]
+  register: homelab_wi_bwrap
+  changed_when: false
+  failed_when: homelab_wi_bwrap.rc != 0 or homelab_wi_bwrap.stdout != '0'
+
+- name: BG0 verify the base image archive
+  ansible.builtin.stat:
+    path: "{{ homelab_worker_image_base_archive }}"
+    checksum_algorithm: sha256
+  register: homelab_wi_base
+
+- name: BG0 require the recorded base archive
+  ansible.builtin.assert:
+    that: homelab_wi_base.stat.exists and homelab_wi_base.stat.checksum == homelab_worker_image_base_sha256
+    fail_msg: The base image archive is missing or its sha256 differs from homelab_worker_image_base_sha256.
+
+- name: BG0 assemble the build root from the base image (reused only with its receipt)
+  ansible.builtin.include_tasks: assemble.yml
+  vars:
+    homelab_assemble_name: build-root
+    homelab_assemble_archive: "{{ homelab_worker_image_base_archive }}"
+    homelab_assemble_manifest: "{{ homelab_worker_image_base_manifest }}"
+    homelab_assemble_layers: "{{ homelab_worker_image_base_layers }}"
+    homelab_assemble_sha256: [usr/bin/gcc-12]
+
+- name: BG0 record the build root
+  ansible.builtin.set_fact:
+    homelab_wi_build_root: "{{ homelab_assembled.output }}"
+
+- name: BG0 create the build root's mount points
+  ansible.builtin.file:
+    path: "{{ homelab_wi_build_root }}/{{ item }}"
+    state: directory
+    mode: "0755"
+  loop: [build, out]
+
+- name: BK download the release key  # homelab-allow-unchecked-download: verified by its primary fingerprint against the pinned value below.
+  ansible.builtin.get_url:
+    url: "{{ homelab_git_release_key_url }}"
+    dest: "{{ homelab_wi }}/release-key.asc"
+    mode: "0600"
+
+- name: BK download the tarball signature  # homelab-allow-unchecked-download: the signature is verified (VALIDSIG with the pinned fingerprint) in BG1.
+  ansible.builtin.get_url:
+    url: "{{ homelab_git_signature_url }}"
+    dest: "{{ homelab_wi }}/git-{{ homelab_git_version }}.tar.sign"
+    mode: "0600"
+
+- name: BK download the pinned tarball
+  ansible.builtin.get_url:
+    url: "{{ homelab_git_tarball_url }}"
+    dest: "{{ homelab_wi_tarball }}"
+    checksum: "sha256:{{ homelab_git_tarball_sha256 }}"
+    mode: "0600"
+
+- name: BK read the primary fingerprint of each key copy
+  ansible.builtin.command:
+    argv: [gpg, --batch, --with-colons, --import-options, show-only, --import, "{{ item }}"]
+  environment:
+    GNUPGHOME: "{{ homelab_wi }}/gnupg"
+  loop: "{{ [homelab_wi ~ '/release-key.asc'] + ([homelab_git_release_key_anchor_file] if homelab_git_release_key_anchor_file else []) }}"
+  register: homelab_wi_keys
+  changed_when: false
+
+- name: BK require the pinned fingerprint on every key copy
+  ansible.builtin.assert:
+    that: >-
+      (item.stdout_lines | select('match', '^fpr:') | first).split(':')[9] == homelab_git_release_fingerprint
+    fail_msg: "{{ item.item }}: the primary key fingerprint is not the pinned release key."
+  loop: "{{ homelab_wi_keys.results }}"
+  loop_control:
+    label: "{{ item.item | basename }}"
+
+- name: BK convert the release key to a binary keyring for gpgv
+  ansible.builtin.command:
+    argv: [gpg, --batch, --yes, --output, "{{ homelab_wi }}/release-key.gpg", --dearmor, "{{ homelab_wi }}/release-key.asc"]
+    creates: "{{ homelab_wi }}/release-key.gpg"
+  environment:
+    GNUPGHOME: "{{ homelab_wi }}/gnupg"
+
+# The signature covers the decompressed tar. Pass only on a VALIDSIG status
+# line whose last field is the full primary fingerprint.
+- name: BG1 verify the tarball signature  # homelab-allow-templated-argv: fixed pipeline; the templated values are paths inside the work directory.
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail;
+      xz -dc '{{ homelab_wi_tarball }}'
+      | gpgv --status-fd 1 --keyring '{{ homelab_wi }}/release-key.gpg' '{{ homelab_wi }}/git-{{ homelab_git_version }}.tar.sign' - 2>/dev/null
+      | awk '$2=="VALIDSIG"{print $NF}'
+    executable: /bin/bash
+  register: homelab_wi_sig
+  changed_when: false
+  failed_when: homelab_wi_sig.rc != 0 or homelab_wi_sig.stdout != homelab_git_release_fingerprint
+
+- name: BG unpack the source twice
+  ansible.builtin.unarchive:
+    src: "{{ homelab_wi_tarball }}"
+    dest: "{{ homelab_wi }}/git-src-{{ item }}"
+    remote_src: true
+    extra_opts: [--strip-components=1, --no-same-owner]
+    creates: "{{ homelab_wi }}/git-src-{{ item }}/Makefile"
+  loop: [1, 2]
+
+# Offline build inside the base image's own userland (same compiler and
+# libraries as the image), twice in different directories.
+- name: BG build Git twice without network
+  # homelab-allow-inline-code: the fixed make invocation inside the offline sandbox.
+  ansible.builtin.command:
+    argv:
+      - bwrap
+      - --ro-bind
+      - "{{ homelab_wi_build_root }}"
+      - /
+      - --bind
+      - "{{ homelab_wi }}/git-src-{{ item }}"
+      - /build
+      - --bind
+      - "{{ homelab_wi }}/git-out-{{ item }}"
+      - /out
+      - --dev
+      - /dev
+      - --proc
+      - /proc
+      - --tmpfs
+      - /tmp
+      - --unshare-all
+      - --die-with-parent
+      - --clearenv
+      - --setenv
+      - PATH
+      - /usr/bin:/bin
+      - --setenv
+      - LANG
+      - C
+      - --setenv
+      - LC_ALL
+      - C
+      - --setenv
+      - TZ
+      - UTC
+      - --setenv
+      - SOURCE_DATE_EPOCH
+      - "0"
+      - --setenv
+      - HOME
+      - /tmp
+      - --chdir
+      - /build
+      - /bin/sh
+      - -c
+      - make -j{{ homelab_git_build_jobs }} "$@" all strip && make "$@" DESTDIR=/out install
+      - sh
+      - prefix=/usr
+      - gitexecdir=/usr/lib/git-core
+      - sysconfdir=/etc
+      - template_dir=/usr/share/git-core/templates
+      - NO_RUST=1
+      - NO_GETTEXT=1
+      - NO_PERL=1
+      - NO_PYTHON=1
+      - NO_TCLTK=1
+      - NO_CURL=1
+      - NO_EXPAT=1
+      - NO_OPENSSL=1
+      - USE_LIBPCRE2=1
+      - SKIP_DASHED_BUILT_INS=1
+      - NO_INSTALL_HARDLINKS=1
+      - CFLAGS=-O2 -g0 -ffile-prefix-map=/build=.
+      - LDFLAGS=-Wl,--build-id=none
+    creates: "{{ homelab_wi }}/git-out-{{ item }}/usr/bin/git"
+  loop: [1, 2]
+
+- name: BG summarise both Git install trees
+  ansible.builtin.command:
+    argv: [python3, -I, "{{ homelab_wi_tools }}/worker_image_layers.py", git-manifest, --tree, "{{ homelab_wi }}/git-out-{{ item }}"]
+  loop: [1, 2]
+  register: homelab_wi_git_manifests
+  changed_when: false
+
+- name: BG require two identical builds (and the expected tree, if pinned)
+  ansible.builtin.assert:
+    that:
+      - homelab_wi_git_manifests.results[0].stdout == homelab_wi_git_manifests.results[1].stdout
+      - >-
+        homelab_git_tree_manifest_sha256 | length == 0
+        or (homelab_wi_git_manifests.results[0].stdout | from_json).tree_manifest_sha256 == homelab_git_tree_manifest_sha256
+    fail_msg: The two Git builds differ, or the tree differs from homelab_git_tree_manifest_sha256.
+
+- name: BL make the Git layer
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -I
+      - "{{ homelab_wi_tools }}/worker_image_layers.py"
+      - git
+      - --tree
+      - "{{ homelab_wi }}/git-out-1"
+      - --git-version
+      - "{{ homelab_git_version }}"
+      - --output
+      - "{{ homelab_wi }}/git-layer.tar"
+    creates: "{{ homelab_wi }}/git-layer.tar"
+
+- name: B3 read the agentd hash recorded by the release build
+  ansible.builtin.set_fact:
+    homelab_wi_agentd_sha256: >-
+      {{ (lookup('ansible.builtin.file', homelab_artifact_root ~ '/' ~ homelab_release_tree ~ '/manifest.json') | from_json).files['codex-agentd'] }}
+
+- name: B4 make the worker layer (agentd, Go toolchain, pinned mirror)
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -I
+      - "{{ homelab_wi_tools }}/worker_image_layers.py"
+      - worker
+      - --agentd
+      - "{{ homelab_worker_agentd }}"
+      - --agentd-sha256
+      - "{{ homelab_wi_agentd_sha256 }}"
+      - --source
+      - "{{ homelab_worker_mirror_source }}"
+      - --source-commit
+      - "{{ homelab_worker_mirror_commit }}"
+      - --goroot
+      - "{{ homelab_go_root }}"
+      - --output
+      - "{{ homelab_wi }}/worker-layer.tar"
+    creates: "{{ homelab_wi }}/worker-layer.tar"
+
+- name: BL/B4 read the layer receipts the tools wrote
+  ansible.builtin.set_fact:
+    homelab_wi_git_receipt: "{{ lookup('ansible.builtin.file', homelab_wi ~ '/git-layer.json') | from_json }}"
+    homelab_wi_worker_receipt: "{{ lookup('ansible.builtin.file', homelab_wi ~ '/worker-layer.json') | from_json }}"
+
+- name: B7 hash the Git layer
+  ansible.builtin.stat:
+    path: "{{ homelab_wi }}/git-layer.tar"
+    checksum_algorithm: sha256
+  register: homelab_wi_git_layer
+
+- name: BL/B4 require the receipts to describe these layers and inputs
+  ansible.builtin.assert:
+    that:
+      - homelab_wi_git_receipt.sha256 == homelab_wi_git_layer.stat.checksum
+      - homelab_wi_git_receipt.git_version == homelab_git_version
+      - homelab_wi_worker_receipt.agentd_sha256 == homelab_wi_agentd_sha256
+      - homelab_wi_worker_receipt.source_commit == homelab_worker_mirror_commit
+    fail_msg: A layer receipt does not match the layer file or the pinned inputs.
+
+- name: B7 derive the image
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -I
+      - "{{ homelab_wi_tools }}/worker_image_derive.py"
+      - --base
+      - "{{ homelab_worker_image_base_archive }}"
+      - --base-manifest
+      - "{{ homelab_worker_image_base_manifest }}"
+      - --layer
+      - "{{ homelab_wi }}/worker-layer.tar"
+      - --output
+      - "{{ homelab_wi }}/worker-image.tar"
+      - --reference
+      - "{{ homelab_worker_image_tag }}"
+      - --agentd-sha256
+      - "{{ homelab_wi_agentd_sha256 }}"
+      - --source-commit
+      - "{{ homelab_worker_mirror_commit }}"
+      - --git-layer
+      - "{{ homelab_wi }}/git-layer.tar"
+      - --git-layer-sha256
+      - "{{ homelab_wi_git_layer.stat.checksum }}"
+      - --git-version
+      - "{{ homelab_git_version }}"
+    creates: "{{ homelab_wi }}/worker-image.tar"
+  register: homelab_wi_derive
+
+- name: B7 keep the derive receipt
+  ansible.builtin.copy:
+    content: "{{ homelab_wi_derive.stdout }}\n"
+    dest: "{{ homelab_wi }}/derive.json"
+    mode: "0600"
+  # Only the run that derived the image prints the receipt.
+  when: homelab_wi_derive.stdout is defined and homelab_wi_derive.stdout | length > 0
+
+- name: B7 read the derive receipt
+  ansible.builtin.set_fact:
+    homelab_wi_receipt: "{{ lookup('ansible.builtin.file', homelab_wi ~ '/derive.json') | from_json }}"
+
+- name: B8 compare with the previous image layer by layer (optional)
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -I
+      - "{{ homelab_wi_tools }}/worker_image_check.py"
+      - image
+      - "{{ homelab_worker_image_control_archive }}"
+      - "{{ homelab_wi }}/worker-image.tar"
+      - "{{ homelab_wi }}/worker-layer.tar"
+      - "{{ homelab_wi_agentd_sha256 }}"
+      - "{{ homelab_worker_image_control_manifest }}"
+      - "{{ homelab_wi }}/git-layer.tar"
+  when: homelab_worker_image_control_archive | length > 0
+  changed_when: false
+
+- name: Gate G (offline, inside the derived image)
+  ansible.builtin.import_tasks: gate.yml

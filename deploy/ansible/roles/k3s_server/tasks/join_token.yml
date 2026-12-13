@@ -1,0 +1,13 @@
+---
+- name: Read the agent join token for the worker template
+  ansible.builtin.slurp:
+    src: "{{ homelab_k3s_data_dir }}/server/agent-token"
+  register: homelab_k3s_node_token_read
+  when: not ansible_check_mode
+  no_log: true
+
+- name: Keep the join token in memory for worker-template.yml
+  ansible.builtin.set_fact:
+    homelab_k3s_join_token: "{{ homelab_k3s_node_token_read.content | b64decode | trim }}"
+  when: not ansible_check_mode
+  no_log: true

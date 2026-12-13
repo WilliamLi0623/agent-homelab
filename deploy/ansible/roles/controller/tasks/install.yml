@@ -1,0 +1,96 @@
+---
+- name: Install the packages the Controller uses (Git, prlimit, CA store, sqlite3 for backups)
+  ansible.builtin.apt:
+    name: [git, util-linux, ca-certificates, sqlite3]
+    state: present
+    update_cache: true
+    cache_valid_time: 86400
+  when: homelab_manage_system | bool and homelab_guest_proof == ''
+
+- name: Create the service groups
+  ansible.builtin.group:
+    name: "{{ item }}"
+    system: true
+    state: present
+  loop: ["{{ homelab_gateway_user }}", "{{ homelab_ui_user }}"]
+  when: homelab_manage_system | bool and homelab_guest_proof == ''
+
+- name: Create the service users (no login, no home)
+  ansible.builtin.user:
+    name: "{{ item }}"
+    group: "{{ item }}"
+    system: true
+    shell: /usr/sbin/nologin
+    create_home: false
+    home: /nonexistent
+    state: present
+  loop: ["{{ homelab_gateway_user }}", "{{ homelab_ui_user }}"]
+  when: homelab_manage_system | bool and homelab_guest_proof == ''
+
+- name: Read the release manifest on the control node
+  ansible.builtin.set_fact:
+    homelab_release_manifest: "{{ lookup('ansible.builtin.file', homelab_release_source_dir ~ '/manifest.json') | from_json }}"
+
+- name: Check that the manifest belongs to the requested tree
+  ansible.builtin.assert:
+    that:
+      - homelab_release_manifest.tree == homelab_release_tree
+      - "'codex-controller-v3' in homelab_release_manifest.files"
+      - "'codex-mcp-gateway' in homelab_release_manifest.files"
+      - "'codex-task-ui-bff' in homelab_release_manifest.files"
+    fail_msg: "{{ homelab_release_source_dir }}/manifest.json does not describe tree {{ homelab_release_tree }}."
+
+- name: Create the install root of this release
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+    owner: "{{ homelab_file_owner }}"
+    group: "{{ homelab_file_group }}"
+  loop:
+    - "{{ homelab_install_dir }}"
+    - "{{ homelab_install_dir }}/bin"
+    - "{{ homelab_install_dir }}/ui"
+
+- name: Install the binaries of this release
+  ansible.builtin.copy:
+    src: "{{ homelab_release_source_dir }}/bin/{{ item }}"
+    dest: "{{ homelab_install_dir }}/bin/{{ item }}"
+    mode: "0755"
+    owner: "{{ homelab_file_owner }}"
+    group: "{{ homelab_file_group }}"
+  loop: [codex-controller-v3, codex-mcp-gateway, codex-task-ui-bff]
+
+- name: Install the UI of this release
+  ansible.builtin.copy:
+    src: "{{ homelab_release_source_dir }}/ui/"
+    dest: "{{ homelab_install_dir }}/ui/"
+    mode: "0644"
+    directory_mode: "0755"
+    owner: "{{ homelab_file_owner }}"
+    group: "{{ homelab_file_group }}"
+
+- name: Install the release manifest
+  ansible.builtin.copy:
+    src: "{{ homelab_release_source_dir }}/manifest.json"
+    dest: "{{ homelab_install_dir }}/manifest.json"
+    mode: "0644"
+    owner: "{{ homelab_file_owner }}"
+    group: "{{ homelab_file_group }}"
+
+- name: Hash the installed binaries
+  ansible.builtin.stat:
+    path: "{{ homelab_install_dir }}/bin/{{ item }}"
+    checksum_algorithm: sha256
+  loop: [codex-controller-v3, codex-mcp-gateway, codex-task-ui-bff]
+  register: homelab_installed_bins
+
+- name: Compare the installed binaries with the recorded sha256
+  ansible.builtin.assert:
+    that: item.stat.checksum == homelab_release_manifest.files[item.item]
+    fail_msg: "{{ item.item }} differs from the release manifest."
+    quiet: true
+  loop: "{{ homelab_installed_bins.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.stat.exists

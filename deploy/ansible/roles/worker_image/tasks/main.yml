@@ -1,0 +1,5 @@
+---
+# Entry point when the role is used as a whole: build part on the build host.
+# worker-image.yml calls build.yml and pin.yml in separate plays.
+- name: Build and gate the worker image
+  ansible.builtin.import_tasks: build.yml

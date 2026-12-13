@@ -1,0 +1,62 @@
+---
+# Reuses tools/provisioning/render_k3s_addons.py (docs/runbooks/k3s-control-addons.md):
+# fetch the packaged manifests K3s wrote at start-up, render the tolerating
+# copies on the control node (the renderer refuses an existing output, so a
+# rendered bundle is kept and reused), then install the bundle unchanged.
+# Refresh on every K3s upgrade: a new version renders into a new directory.
+- name: Set the addon bundle paths
+  ansible.builtin.set_fact:
+    homelab_k3s_addon_dir: "{{ homelab_private_dir }}/k3s-addons/{{ homelab_k3s_version }}"
+
+- name: Create the private addon directory on the control node
+  ansible.builtin.file:
+    path: "{{ homelab_k3s_addon_dir }}/source/metrics-server"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+  become: false
+
+- name: Fetch the packaged manifests
+  ansible.builtin.fetch:
+    src: "{{ homelab_k3s_data_dir }}/server/manifests/{{ item }}"
+    dest: "{{ homelab_k3s_addon_dir }}/source/{{ item }}"
+    flat: true
+  loop:
+    - coredns.yaml
+    - local-storage.yaml
+    - metrics-server/metrics-server-deployment.yaml
+
+- name: Check for an already rendered bundle
+  ansible.builtin.stat:
+    path: "{{ homelab_k3s_addon_dir }}/bundle/receipt.json"
+  delegate_to: localhost
+  become: false
+  register: homelab_k3s_addon_receipt
+
+# Not run in check mode (it writes a new bundle); its creates: guard makes a
+# second run a no-op.
+- name: Render the tolerating addons with the repository tool  # homelab-allow-templated-argv: the control node's own Python running the repository tool.
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - -I
+      - "{{ homelab_repo_root }}/tools/provisioning/render_k3s_addons.py"
+      - --manifests-dir
+      - "{{ homelab_k3s_addon_dir }}/source"
+      - --k3s-version
+      - "{{ homelab_k3s_version }}"
+      - --output-dir
+      - "{{ homelab_k3s_addon_dir }}/bundle"
+    creates: "{{ homelab_k3s_addon_dir }}/bundle/receipt.json"
+  delegate_to: localhost
+  become: false
+
+- name: Install the rendered addons and skip markers
+  ansible.builtin.copy:
+    src: "{{ homelab_k3s_addon_dir }}/bundle/manifests/"
+    dest: "{{ homelab_k3s_data_dir }}/server/manifests/"
+    mode: "0600"
+    directory_mode: "0700"
+    owner: root
+    group: root
+  when: homelab_k3s_addon_receipt.stat.exists or not ansible_check_mode

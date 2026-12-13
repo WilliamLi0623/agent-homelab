@@ -1,0 +1,104 @@
+---
+# Proxmox host as root (proxmox_nodes). Privileged containers can be created
+# and given feature flags or devices only by root@pam, so this runs here, and
+# creation only with homelab_pve_root_steps: true. Without it the guest must
+# already exist with this project's tags and marker (created by hand with the
+# same settings, docs/deploy/README.md).
+# Input: homelab_identity_guest. Never changes a guest that is not ours.
+- name: Check the guest before creation
+  ansible.builtin.include_tasks: identity.yml
+  vars:
+    homelab_identity_allow_absent: "{{ homelab_pve_root_steps | bool }}"
+    homelab_identity_template: false
+
+- name: Create the privileged guest with its ownership tags (root step)
+  ansible.builtin.command:
+    argv: >-
+      {{ ['pct', 'create', homelab_verified_vmid | string, homelab_pve_ostemplate,
+          '--hostname', homelab_identity_guest.guest_hostname,
+          '--ostype', 'ubuntu',
+          '--rootfs', homelab_pve_storage ~ ':' ~ homelab_identity_guest.disk_gib,
+          '--cores', homelab_identity_guest.cores | string,
+          '--memory', homelab_identity_guest.memory | string,
+          '--swap', homelab_identity_guest.swap | string,
+          '--unprivileged', '1' if homelab_identity_guest.unprivileged | bool else '0',
+          '--features', homelab_identity_guest.features | join(','),
+          '--net0', 'name=eth0,bridge=' ~ homelab_pve_bridge ~ ',ip=' ~ homelab_identity_guest.address
+                    ~ ((',gw=' ~ homelab_guest_gateway) if homelab_identity_guest.address != 'dhcp' else '') ~ ',type=veth',
+          '--nameserver', homelab_guest_nameserver,
+          '--onboot', '1' if homelab_identity_guest.component != 'template' else '0',
+          '--startup', 'order=' ~ homelab_identity_guest.startup_order,
+          '--description', 'agent-homelab ' ~ homelab_identity_guest.component ~ ' (managed by Ansible)',
+          '--tags', 'homelab-managed;homelab-' ~ homelab_identity_guest.component]
+         + (['--dev0', 'path=/dev/kmsg,mode=0666'] if homelab_identity_guest.kmsg | bool else []) }}
+  register: homelab_guest_created
+  when:
+    - homelab_pve_root_steps | bool
+    - not homelab_identity_verified[homelab_identity_guest.component].present | bool
+  changed_when: true
+  # homelab-allow-templated-argv: the program is the literal 'pct create';
+  # every value comes from the guest definition, after the identity check.
+
+- name: Remember whether this play created the guest
+  ansible.builtin.set_fact:
+    homelab_guest_created_now: "{{ homelab_guest_created is changed }}"
+
+- name: Check the created guest (marker not yet written)
+  ansible.builtin.include_tasks: identity.yml
+  vars:
+    homelab_identity_allow_absent: "{{ ansible_check_mode }}"
+    homelab_identity_template: false
+    homelab_identity_created_this_run: "{{ homelab_guest_created_now }}"
+
+- name: Add the raw LXC keys the component needs (root step)
+  ansible.builtin.lineinfile:  # homelab-allow-pve-write: raw keys of this verified guest's own lxc config only.
+    path: "{{ homelab_pve_lxc_config_dir }}/{{ homelab_verified_vmid }}.conf"
+    regexp: "^{{ item.split(':')[0] | regex_escape }}:"
+    line: "{{ item }}"
+    # Raw keys must stay in the main section, before any [snapshot] section.
+    insertbefore: '^\['
+    mode: "0640"
+  loop: "{{ homelab_identity_guest.raw_lxc }}"
+  when:
+    - homelab_pve_root_steps | bool
+    - homelab_identity_verified[homelab_identity_guest.component].present | bool
+
+- name: Read the guest status
+  ansible.builtin.command:
+    argv: [pct, status, "{{ homelab_verified_vmid }}"]
+  register: homelab_guest_status
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: homelab_identity_verified[homelab_identity_guest.component].present | bool
+
+- name: Start the guest
+  ansible.builtin.command:
+    argv: [pct, start, "{{ homelab_verified_vmid }}"]
+  when:
+    - homelab_identity_verified[homelab_identity_guest.component].present | bool
+    - "'status: stopped' in homelab_guest_status.stdout | default('')"
+  changed_when: true
+
+- name: Write the ownership marker into the guest this play created
+  # homelab-allow-inline-code: a fixed marker write; the two values are passed as arguments.
+  ansible.builtin.command:
+    argv:
+      - pct
+      - exec
+      - "{{ homelab_verified_vmid }}"
+      - --
+      - /bin/sh
+      - -c
+      - umask 022; test -e "$1" || printf '%s\n' "$2" > "$1"
+      - sh
+      - "{{ homelab_guest_marker_file }}"
+      - "agent-homelab component={{ homelab_identity_guest.component }} vmid={{ homelab_verified_vmid }}"
+  when: homelab_guest_created_now | bool
+  changed_when: true
+
+- name: Check the guest with its marker
+  ansible.builtin.include_tasks: identity.yml
+  vars:
+    homelab_identity_allow_absent: "{{ ansible_check_mode }}"
+    homelab_identity_template: false

@@ -1,0 +1,73 @@
+---
+# Assemble a root filesystem with tools/provisioning/worker_image_rootfs.py
+# and reuse an earlier one only through its completion receipt.
+# Inputs: homelab_assemble_name (build-root or rootfs), homelab_assemble_archive,
+# homelab_assemble_manifest, homelab_assemble_layers, homelab_assemble_sha256
+# (list of rootfs paths to hash). Output: homelab_assembled (dir, receipt).
+# A directory without a receipt (an interrupted or failed run) is never
+# reused and never deleted: the next attempt gets a new numbered directory.
+- name: Find earlier receipts of this build's {{ homelab_assemble_name }}
+  ansible.builtin.find:
+    paths: "{{ homelab_wi }}"
+    patterns: ["{{ homelab_assemble_name }}-*.json"]
+  register: homelab_assemble_receipts
+
+- name: Find earlier directories of this build's {{ homelab_assemble_name }}
+  ansible.builtin.find:
+    paths: "{{ homelab_wi }}"
+    patterns: ["{{ homelab_assemble_name }}-*"]
+    file_type: directory
+  register: homelab_assemble_dirs
+
+- name: Read the earlier receipts
+  ansible.builtin.slurp:
+    src: "{{ item.path }}"
+  loop: "{{ homelab_assemble_receipts.files | sort(attribute='path') }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  register: homelab_assemble_receipt_read
+
+- name: Choose a completed matching assembly, or a new directory
+  ansible.builtin.set_fact:
+    homelab_assemble_reusable: >-
+      {{ homelab_assemble_receipt_read.results
+         | map(attribute='content') | map('b64decode') | map('from_json')
+         | selectattr('manifest', 'equalto', homelab_assemble_manifest)
+         | selectattr('layers', 'equalto', homelab_assemble_layers | int)
+         | selectattr('inputs_sha256', 'defined')
+         | selectattr('inputs_sha256', 'equalto', homelab_wi_inputs_sha256)
+         | list }}
+    homelab_assemble_next: "{{ homelab_wi }}/{{ homelab_assemble_name }}-{{ homelab_assemble_dirs.matched + 1 }}"
+
+- name: Assemble into a new directory (worker_image_rootfs.py)
+  ansible.builtin.command:
+    argv: >-
+      {{ ['python3', '-I', homelab_wi_tools ~ '/worker_image_rootfs.py',
+          '--archive', homelab_assemble_archive, '--manifest', homelab_assemble_manifest,
+          '--output', homelab_assemble_next, '--expect-layers', homelab_assemble_layers | string,
+          '--max-layer-bytes', homelab_worker_image_max_layer_bytes | string,
+          '--max-total-bytes', homelab_worker_image_max_total_bytes | string,
+          '--max-entries', homelab_worker_image_max_entries | string]
+         + (homelab_assemble_sha256 | map('regex_replace', '^', '--sha256=') | list) }}
+  register: homelab_assemble_run
+  when: homelab_assemble_reusable | length == 0
+  changed_when: true
+  # homelab-allow-templated-argv: python3 running the repository's rootfs tool
+  # into a new directory; the arguments are paths and digests of this build.
+
+- name: Write the completion receipt of the new assembly
+  ansible.builtin.copy:
+    content: >-
+      {{ (homelab_assemble_run.stdout | from_json)
+         | combine({'output': homelab_assemble_next, 'inputs_sha256': homelab_wi_inputs_sha256}) | to_nice_json }}
+    dest: "{{ homelab_assemble_next }}.json"
+    mode: "0600"
+    force: false
+  when: homelab_assemble_run.stdout is defined
+
+- name: Use the assembly
+  ansible.builtin.set_fact:
+    homelab_assembled: >-
+      {{ (homelab_assemble_reusable | first) if homelab_assemble_reusable | length > 0
+         else ((homelab_assemble_run.stdout | from_json)
+               | combine({'output': homelab_assemble_next, 'inputs_sha256': homelab_wi_inputs_sha256})) }}

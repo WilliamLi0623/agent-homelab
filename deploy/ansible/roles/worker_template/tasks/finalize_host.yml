@@ -1,0 +1,50 @@
+---
+# Proxmox host as root: stop the configured template container and convert
+# it to a template. Conversion cannot be undone. Identity and the exact
+# confirmation are checked here, in the same play that acts.
+- name: Require the conversion confirmation naming this VMID
+  ansible.builtin.include_tasks: confirm.yml
+  vars:
+    homelab_confirm_value: "{{ homelab_confirm_convert_template }}"
+    homelab_confirm_expected: "{{ homelab_worker_template_vmid }}"
+    homelab_confirm_variable: homelab_confirm_convert_template
+    homelab_confirm_action: "stop and convert to a template, irreversible"
+
+- name: Assert the template guest's identity before stopping and converting it
+  ansible.builtin.include_role:
+    name: guest
+    tasks_from: identity.yml
+  vars:
+    homelab_identity_template: false
+
+- name: Require the preload archive inside the container
+  ansible.builtin.command:
+    argv: [pct, exec, "{{ homelab_verified_vmid }}", --, test, -s, "/var/lib/rancher/k3s/agent/images/{{ homelab_worker_template_preload_file }}"]
+  changed_when: false
+  check_mode: false
+
+- name: Read the container status
+  ansible.builtin.command:
+    argv: [pct, status, "{{ homelab_verified_vmid }}"]
+  register: homelab_tmpl_status
+  changed_when: false
+  check_mode: false
+
+- name: Shut the container down
+  ansible.builtin.command:
+    argv: [pct, shutdown, "{{ homelab_verified_vmid }}", --timeout, "120"]
+  when: "'status: running' in homelab_tmpl_status.stdout"
+  changed_when: true
+
+- name: Convert the container to a template (irreversible)
+  ansible.builtin.command:
+    argv: [pct, template, "{{ homelab_verified_vmid }}"]
+  changed_when: true
+
+- name: Read the result back
+  ansible.builtin.include_role:
+    name: guest
+    tasks_from: identity.yml
+  vars:
+    homelab_identity_template: true
+  when: not ansible_check_mode

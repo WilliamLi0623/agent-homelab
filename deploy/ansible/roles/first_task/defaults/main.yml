@@ -1,0 +1,18 @@
+---
+# Optional end-to-end probe: one minimal task through the Controller API on
+# the Controller guest (loopback). Off by default and confirm-gated: it
+# clones a worker (VMID 3000-3899), runs a model call and releases the
+# worker. Requires intake open (homelab_controller_intake_paused: false).
+homelab_first_task_confirm: ""
+homelab_first_task_confirm_expected: submit-one-task
+# Fixed idempotency key: a rerun finds the same task instead of creating a
+# second one, and never starts a second attempt for it.
+homelab_first_task_key: homelab-first-task-1
+homelab_first_task_repository: "{{ homelab_controller_repositories.keys() | first }}"
+homelab_first_task_base_ref: main
+homelab_first_task_objective: "Deployment probe: add a file PROBE.md containing one line 'ok' and commit it."
+homelab_first_task_validation: [/bin/sh, -c, "test -s PROBE.md"]
+# Controller principal used for the probe (needs read, task-write,
+# attempt-write and dispatch).
+homelab_first_task_token: "{{ homelab_ui_controller_token }}"
+homelab_first_task_wait_seconds: 1800

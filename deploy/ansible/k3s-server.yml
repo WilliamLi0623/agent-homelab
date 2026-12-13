@@ -1,0 +1,32 @@
+---
+- name: Verify the k3s guest's identity and add it for this run
+  hosts: proxmox_nodes
+  gather_facts: false
+  # Always: without this play there is no verified-k3s host, so the
+  # guest plays below have nothing to connect to (see roles/guest).
+  tags: [always]
+  tasks:
+    - name: Assert the k3s guest's identity
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: identity.yml
+      vars:
+        homelab_identity_guest: "{{ homelab_k3s_guest }}"
+    - name: Add the verified k3s guest for this run
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: verified_host.yml
+      vars:
+        homelab_identity_guest: "{{ homelab_k3s_guest }}"
+
+- name: K3s server, RBAC, Kueue and the Controller's secrets
+  hosts: "{{ (hostvars[groups['proxmox_nodes'][0]]['homelab_verified_group'] | default({})).get('k3s', 'all:!all') }}"
+  gather_facts: true
+  tags: [k3s]
+  pre_tasks:
+    - name: Require this run's identity proof (first task of every guest play)
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: guest_guard.yml
+  roles:
+    - role: k3s_server

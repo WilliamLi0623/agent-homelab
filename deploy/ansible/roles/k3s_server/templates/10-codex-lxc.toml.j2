@@ -1,0 +1,5 @@
+# Managed by Ansible (k3s_server). Inside a privileged LXC the outer AppArmor
+# profile is unconfined; containerd cannot load its own profiles, so the CRI
+# runtime's AppArmor is disabled. The outer container settings are unchanged.
+[plugins.'io.containerd.cri.v1.runtime']
+disable_apparmor = true

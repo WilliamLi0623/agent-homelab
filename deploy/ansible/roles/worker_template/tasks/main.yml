@@ -1,0 +1,6 @@
+---
+# worker-template.yml and template-upgrade.yml call this role's task files
+# (confirm.yml, create_guest.yml, preload_host.yml, finalize_host.yml,
+# pull_archive.yml, upgrade.yml) in the order those playbooks state.
+- name: Check the template confirmation
+  ansible.builtin.include_tasks: confirm.yml

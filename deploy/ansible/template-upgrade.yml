@@ -1,0 +1,77 @@
+---
+# New image -> new template disk -> pointer switch. Only with intake paused
+# and with -e homelab_confirm_template_upgrade=<vmid>:<digest-hex>.
+# Order: worker-image.yml (gate passed, archive pinned), this playbook, then
+# controller.yml with the new homelab_worker_image.
+- name: Verify the controller guest's identity and add it for this run
+  hosts: proxmox_nodes
+  gather_facts: false
+  # Always: without this play there is no verified-controller host, so the
+  # guest plays below have nothing to connect to (see roles/guest).
+  tags: [always]
+  tasks:
+    - name: Assert the controller guest's identity
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: identity.yml
+      vars:
+        homelab_identity_guest: "{{ homelab_controller_guest }}"
+    - name: Add the verified controller guest for this run
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: verified_host.yml
+      vars:
+        homelab_identity_guest: "{{ homelab_controller_guest }}"
+
+- name: Require paused intake on the Controller
+  hosts: "{{ (hostvars[groups['proxmox_nodes'][0]]['homelab_verified_group'] | default({})).get('controller', 'all:!all') }}"
+  gather_facts: false
+  tags: [template-upgrade]
+  pre_tasks:
+    - name: Require this run's identity proof (first task of every guest play)
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: guest_guard.yml
+  tasks:
+    - name: Load the shared defaults
+      ansible.builtin.include_role:
+        name: homelab_common
+        public: true
+    - name: Read the Controller's intake state
+      ansible.builtin.uri:
+        url: "{{ homelab_controller_url }}/v1/health"
+        return_content: true
+      register: homelab_up_health
+      check_mode: false
+    - name: Require paused intake
+      ansible.builtin.assert:
+        that: homelab_up_health.json.intake == 'paused'
+        fail_msg: Pause intake first (controller.yml with homelab_controller_intake_paused=true).
+    - name: Record the paused intake for the switch play
+      ansible.builtin.set_fact:
+        homelab_up_intake_paused: true
+
+- name: Switch the template to a new disk with the new image
+  hosts: proxmox_nodes
+  gather_facts: false
+  tags: [template-upgrade]
+  tasks:
+    - name: Require the upgrade confirmation before anything is fetched
+      ansible.builtin.include_role:
+        name: worker_template
+        tasks_from: confirm.yml
+      vars:
+        homelab_confirm_value: "{{ homelab_confirm_template_upgrade }}"
+        homelab_confirm_expected: "{{ homelab_worker_template_vmid }}:{{ homelab_worker_image.split('@sha256:') | last }}"
+        homelab_confirm_variable: homelab_confirm_template_upgrade
+        homelab_confirm_action: "new root disk with image {{ homelab_worker_image }}"
+    - name: Fetch the preload archive from the K3s server
+      ansible.builtin.include_role:
+        name: worker_template
+        tasks_from: pull_archive.yml
+    - name: Confirm, check identity and archive, copy, place and switch
+      ansible.builtin.include_role:
+        name: worker_template
+        tasks_from: upgrade.yml
+      vars:
+        homelab_identity_guest: "{{ homelab_worker_template_guest }}"

@@ -1,0 +1,84 @@
+---
+# Runs inside the Controller guest. One task, at most one attempt; states
+# are only read back, never retried.
+- name: Require the exact confirmation and open intake
+  ansible.builtin.assert:
+    that:
+      - homelab_first_task_confirm == homelab_first_task_confirm_expected
+      - not (homelab_controller_intake_paused | bool)
+    fail_msg: >-
+      first-task.yml submits a real task (a worker is cloned and a model is
+      called). Open intake first, then rerun with
+      -e homelab_first_task_confirm={{ homelab_first_task_confirm_expected }}.
+
+- name: Create the task (idempotent by key)
+  ansible.builtin.uri:
+    url: "{{ homelab_controller_url }}/v1/tasks"
+    method: POST
+    body_format: json
+    body:
+      repository: "{{ homelab_first_task_repository }}"
+      base_ref: "{{ homelab_first_task_base_ref }}"
+      objective: "{{ homelab_first_task_objective }}"
+      idempotency_key: "{{ homelab_first_task_key }}"
+    headers:
+      Authorization: "Bearer {{ homelab_first_task_token }}"
+    status_code: [200, 201]
+  register: homelab_ft_task
+  no_log: true
+
+- name: Read the task's attempts
+  ansible.builtin.uri:
+    url: "{{ homelab_controller_url }}/v1/tasks/{{ homelab_ft_task.json.task.id }}/attempts"
+    headers:
+      Authorization: "Bearer {{ homelab_first_task_token }}"
+  register: homelab_ft_attempts
+  no_log: true
+
+- name: Start and dispatch the single attempt (only for a new task)
+  when:
+    - homelab_ft_task.json.task.state == 'RECEIVED'
+    - (homelab_ft_attempts.json.attempts | default([])) | length == 0
+  block:
+    - name: Start the attempt
+      ansible.builtin.uri:
+        url: "{{ homelab_controller_url }}/v1/tasks/{{ homelab_ft_task.json.task.id }}/attempts"
+        method: POST
+        body_format: json
+        body: {}
+        headers:
+          Authorization: "Bearer {{ homelab_first_task_token }}"
+        status_code: [200, 201]
+      register: homelab_ft_attempt
+      no_log: true
+
+    - name: Dispatch it
+      ansible.builtin.uri:
+        url: "{{ homelab_controller_url }}/v1/tasks/{{ homelab_ft_task.json.task.id }}/dispatch"
+        method: POST
+        body_format: json
+        body:
+          attempt_id: "{{ homelab_ft_attempt.json.attempt.id | default(homelab_ft_attempt.json.id) }}"
+          prompt: "{{ homelab_first_task_objective }}"
+          validation_command: "{{ homelab_first_task_validation }}"
+        headers:
+          Authorization: "Bearer {{ homelab_first_task_token }}"
+        status_code: [200, 201, 202]
+      no_log: true
+
+- name: Wait for a terminal state (read-back only)
+  ansible.builtin.uri:
+    url: "{{ homelab_controller_url }}/v1/tasks/{{ homelab_ft_task.json.task.id }}"
+    headers:
+      Authorization: "Bearer {{ homelab_first_task_token }}"
+  register: homelab_ft_state
+  until: homelab_ft_state.json.task.state | default(homelab_ft_state.json.state | default('')) in ['SUCCEEDED', 'FAILED', 'BLOCKED', 'CANCELLED']
+  retries: "{{ (homelab_first_task_wait_seconds | int / 15) | int }}"
+  delay: 15
+  no_log: true
+
+- name: Report the task's final state
+  ansible.builtin.debug:
+    msg: >-
+      Task {{ homelab_ft_task.json.task.id }}:
+      {{ homelab_ft_state.json.task.state | default(homelab_ft_state.json.state | default('?')) }}

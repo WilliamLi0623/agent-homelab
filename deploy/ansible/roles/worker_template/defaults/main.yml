@@ -1,0 +1,21 @@
+---
+# Worker template (worker-template.yml: first creation; template-upgrade.yml:
+# new image -> new root disk -> pointer switch). The guest definition, the
+# preload file name and the record directory are in homelab_common.
+#
+# Confirmations: each irreversible or live step requires a variable whose
+# VALUE names the exact target, so a generic "yes" cannot authorise it.
+#   homelab_confirm_create_template:   "<vmid>"          create the container
+#   homelab_confirm_convert_template:  "<vmid>"          convert it (irreversible)
+#   homelab_confirm_template_upgrade:  "<vmid>:<digest-hex>"  switch its disk
+homelab_confirm_create_template: ""
+homelab_confirm_convert_template: ""
+homelab_confirm_template_upgrade: ""
+# K3s server URL the workers join (the K3s guest's address).
+homelab_k3s_join_url: "{{ homelab_k3s_api_url }}"
+homelab_k3s_join_token: ""
+# Template upgrade: free space required on the template storage beyond the
+# copy and the archive (procedure section 2: 10 GiB reserve).
+homelab_template_upgrade_reserve_bytes: 10737418240
+# Where pin.yml left the preload archive on the K3s server.
+homelab_worker_image_pinned_archive: "{{ homelab_worker_image_k3s_dir }}/worker-image-pinned.tar"

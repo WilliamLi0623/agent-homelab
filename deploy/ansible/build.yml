@@ -1,0 +1,7 @@
+---
+- name: Build the binaries and the UI from one Git tree
+  hosts: build_hosts
+  gather_facts: false
+  tags: [build]
+  roles:
+    - role: build_artifacts

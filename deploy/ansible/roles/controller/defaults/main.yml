@@ -1,0 +1,55 @@
+---
+# Install roots: one directory per build tree, so an upgrade or a rollback is
+# a change of homelab_release_tree (the units name the tree's binaries).
+# Old trees are kept.
+homelab_install_base: /usr/local/libexec/codex-homelab
+homelab_install_dir: "{{ homelab_target_root }}{{ homelab_install_base }}/{{ homelab_release_tree }}"
+# Where the build artifacts come from (control node).
+homelab_release_source_dir: "{{ homelab_artifact_root }}/{{ homelab_release_tree }}"
+
+# System users of the two front services; the Controller runs as root (its
+# execution configuration and principals file must be owned by its uid).
+homelab_gateway_user: codex-mcp
+homelab_ui_user: codex-ui
+
+# Kubernetes settings of worker Jobs.
+homelab_worker_cpu_request: "1"
+homelab_worker_memory_request: 2Gi
+homelab_worker_cpu_limit: "1"
+homelab_worker_memory_limit: 2Gi
+
+# Controller principals: name and scopes of each front service's credential.
+# Scopes: read task-write task-cancel attempt-write turn dispatch complete.
+homelab_controller_principals:
+  - name: mcp-gateway
+    token: "{{ homelab_gateway_controller_token }}"
+    scopes: [read, task-write, task-cancel, attempt-write, turn, dispatch]
+  - name: task-ui
+    token: "{{ homelab_ui_controller_token }}"
+    scopes: [read, task-write, task-cancel, attempt-write, turn, dispatch]
+
+# Controller custody limits (bytes, nanoseconds); size them against the real
+# free space of the guest (cmd/controller/README.md).
+homelab_controller_custody_limits:
+  QuotaBytes: 4294967296
+  MaxExpandedBytes: 268435456
+  MaxObjects: 65536
+  Timeout: 60000000000
+homelab_controller_source_policy:
+  GitBinary: /usr/bin/git
+  ResourceLimiterBinary: /usr/bin/prlimit
+  ScratchRoot: "{{ homelab_controller_source_root }}"
+  Timeout: 30000000000
+  Repositories: "{{ homelab_controller_repositories }}"
+
+# Optional settings (empty = not written to the environment file).
+homelab_task_recovery_operator_token: ""
+homelab_kubernetes_token: ""
+# CA certificates the Controller must trust (Proxmox VE and K3s); PEM text.
+# The site playbooks fill them from the Proxmox host and the K3s server.
+homelab_controller_extra_ca: {}
+
+# Minimum length of every bearer credential (Controller, gateway, UI).
+homelab_token_min_length: 32
+# Seconds to wait for a restarted service to answer.
+homelab_controller_start_timeout: 60

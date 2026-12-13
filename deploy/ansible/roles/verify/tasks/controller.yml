@@ -1,0 +1,54 @@
+---
+- name: Read the service states
+  ansible.builtin.service_facts:
+
+- name: Read the Controller's health
+  ansible.builtin.uri:
+    url: "{{ homelab_controller_url }}/v1/health"
+    return_content: true
+  register: homelab_verify_health
+  failed_when: false
+
+- name: List the listening TCP sockets
+  ansible.builtin.command:
+    argv: [ss, -ltnH]
+  register: homelab_verify_ss
+  changed_when: false
+  check_mode: false
+
+- name: Stat the private files
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+  loop:
+    - "{{ homelab_controller_config_dir }}/controller.env"
+    - "{{ homelab_controller_config_dir }}/execution.json"
+    - "{{ homelab_controller_config_dir }}/principals.json"
+    - "{{ homelab_controller_master_file }}"
+    - "{{ homelab_codex_config_dir }}/mcp-gateway.env"
+    - "{{ homelab_codex_config_dir }}/task-ui-bff.env"
+  register: homelab_verify_files
+
+- name: Record the Controller rows
+  ansible.builtin.set_fact:
+    homelab_verify_rows: >-
+      {{ homelab_verify_rows
+         + [{'check': homelab_controller_unit ~ ' active',
+             'ok': (ansible_facts.services[homelab_controller_unit ~ '.service'].state | default('')) == 'running'},
+            {'check': homelab_gateway_unit ~ ' active', 'ok': (ansible_facts.services[homelab_gateway_unit ~ '.service'].state | default('')) == 'running'},
+            {'check': homelab_ui_unit ~ ' active', 'ok': (ansible_facts.services[homelab_ui_unit ~ '.service'].state | default('')) == 'running'},
+            {'check': 'Controller /v1/health 200', 'ok': (homelab_verify_health.status | default(0)) == 200},
+            {'check': 'Controller intake ' ~ expected_intake, 'ok': (homelab_verify_health.json.intake | default('')) == expected_intake},
+            {'check': 'Controller, gateway and UI listen on loopback only', 'ok': exposed | length == 0},
+            {'check': 'Private files root-owned 0600 with one link',
+             'ok': homelab_verify_files.results | rejectattr('stat.exists') | list | length == 0
+                   and homelab_verify_files.results | map(attribute='stat') | rejectattr('mode', 'equalto', '0600') | list | length == 0
+                   and homelab_verify_files.results | map(attribute='stat') | rejectattr('pw_name', 'equalto', 'root') | list | length == 0
+                   and homelab_verify_files.results | map(attribute='stat') | rejectattr('nlink', 'equalto', 1) | list | length == 0}] }}
+  vars:
+    expected_intake: "{{ 'paused' if homelab_controller_intake_paused | bool else 'open' }}"
+    ports: "{{ [homelab_controller_listen, homelab_gateway_listen, homelab_ui_listen] | map('split', ':') | map('last') | list }}"
+    exposed: >-
+      {{ homelab_verify_ss.stdout_lines | map('split') | map(attribute=3)
+         | select('search', ':(' ~ (ports | join('|')) ~ ')$')
+         | reject('match', '^(127\.|\[::1\])') | list }}

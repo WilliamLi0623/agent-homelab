@@ -1,0 +1,44 @@
+---
+- name: Read the guests and the template through the API
+  community.proxmox.proxmox_vm_info:
+    api_host: "{{ homelab_pve_api_host }}"
+    api_user: "{{ homelab_pve_operator_token_user }}"
+    api_token_id: "{{ homelab_pve_operator_token_id }}"
+    api_token_secret: "{{ homelab_pve_operator_token_secret }}"
+    validate_certs: "{{ homelab_pve_validate_certs }}"
+    node: "{{ homelab_pve_node }}"
+    type: lxc
+    vmid: "{{ item }}"
+    config: current
+  loop:
+    - "{{ homelab_controller_vmid }}"
+    - "{{ homelab_k3s_vmid }}"
+    - "{{ homelab_worker_template_vmid }}"
+  register: homelab_verify_vms
+  failed_when: false
+  no_log: true
+
+- name: Record the Proxmox rows
+  ansible.builtin.set_fact:
+    homelab_verify_rows: "{{ homelab_verify_rows + rows }}"
+  vars:
+    vms: "{{ homelab_verify_vms.results | map(attribute='proxmox_vms', default=[{}]) | map('first') | list }}"
+    rows:
+      - check: Controller guest running
+        ok: "{{ (vms[0].status | default('')) == 'running' }}"
+      - check: K3s guest running
+        ok: "{{ (vms[1].status | default('')) == 'running' }}"
+      - check: K3s guest privileged with nesting and /dev/kmsg
+        ok: >-
+          {{ (vms[1].config.unprivileged | default(0) | int) == 0
+             and 'nesting=1' in (vms[1].config.features | default(''))
+             and '/dev/kmsg' in (vms[1].config.dev0 | default('')) }}
+      - check: "Worker template {{ homelab_worker_template_vmid }} is a template"
+        ok: "{{ (vms[2].template | default(0) | int) == 1 }}"
+      - check: Worker template privileged with nesting and /dev/kmsg
+        ok: >-
+          {{ (vms[2].config.unprivileged | default(0) | int) == 0
+             and 'nesting=1' in (vms[2].config.features | default(''))
+             and '/dev/kmsg' in (vms[2].config.dev0 | default('')) }}
+      - check: Worker template is not in the worker pool
+        ok: "{{ (vms[2].pool | default('')) != homelab_pve_worker_pool }}"

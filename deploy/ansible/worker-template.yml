@@ -1,0 +1,127 @@
+---
+# First creation of the worker template (privileged): root steps on the
+# Proxmox host only (homelab_pve_root_steps: true). Two confirmations, each
+# naming the exact VMID:
+#   -e homelab_confirm_create_template=<vmid>   create and configure the container
+#   -e homelab_confirm_convert_template=<vmid>  stop it and convert it (irreversible)
+# Host-side steps take the VMID only from this run's identity proof; the
+# guest-side play reaches the container only through the verified host.
+- name: Create the template container and fetch the preload archive
+  hosts: proxmox_nodes
+  gather_facts: false
+  tags: [worker-template]
+  tasks:
+    - name: Require the creation confirmation naming this VMID
+      ansible.builtin.include_role:
+        name: worker_template
+        tasks_from: confirm.yml
+      vars:
+        homelab_confirm_value: "{{ homelab_confirm_create_template }}"
+        homelab_confirm_expected: "{{ homelab_worker_template_vmid }}"
+        homelab_confirm_variable: homelab_confirm_create_template
+        homelab_confirm_action: "create and configure the template container"
+    - name: Require the root steps
+      ansible.builtin.assert:
+        that: homelab_pve_root_steps | bool
+        fail_msg: The template is a privileged container; set homelab_pve_root_steps=true (docs/deploy/README.md).
+    - name: Create (if absent), check, mark and start the container
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: host_create.yml
+      vars:
+        homelab_identity_guest: "{{ homelab_worker_template_guest }}"
+    - name: Fetch the preload archive from the K3s server
+      ansible.builtin.include_role:
+        name: worker_template
+        tasks_from: pull_archive.yml
+
+- name: Verify the template guest's identity and add it for this run
+  hosts: proxmox_nodes
+  gather_facts: false
+  # Always: without this play there is no verified-template host, so the
+  # guest plays below have nothing to connect to (see roles/guest).
+  tags: [always]
+  tasks:
+    - name: Assert the template guest's identity
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: identity.yml
+      vars:
+        homelab_identity_guest: "{{ homelab_worker_template_guest }}"
+        homelab_identity_template: false
+    - name: Add the verified template guest for this run
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: verified_host.yml
+      vars:
+        homelab_identity_guest: "{{ homelab_worker_template_guest }}"
+
+- name: Verify the k3s guest's identity and add it for this run
+  hosts: proxmox_nodes
+  gather_facts: false
+  # Always: without this play there is no verified-k3s host, so the
+  # guest plays below have nothing to connect to (see roles/guest).
+  tags: [always]
+  tasks:
+    - name: Assert the k3s guest's identity
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: identity.yml
+      vars:
+        homelab_identity_guest: "{{ homelab_k3s_guest }}"
+    - name: Add the verified k3s guest for this run
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: verified_host.yml
+      vars:
+        homelab_identity_guest: "{{ homelab_k3s_guest }}"
+
+- name: Read the agent join token from the K3s server
+  hosts: "{{ (hostvars[groups['proxmox_nodes'][0]]['homelab_verified_group'] | default({})).get('k3s', 'all:!all') }}"
+  gather_facts: false
+  tags: [worker-template]
+  pre_tasks:
+    - name: Require this run's identity proof (first task of every guest play)
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: guest_guard.yml
+  tasks:
+    - name: Join token
+      ansible.builtin.include_role:
+        name: k3s_server
+        tasks_from: join_token.yml
+
+- name: Configure the K3s agent inside the template
+  hosts: "{{ (hostvars[groups['proxmox_nodes'][0]]['homelab_verified_group'] | default({})).get('template', 'all:!all') }}"
+  gather_facts: true
+  tags: [worker-template]
+  pre_tasks:
+    - name: Require this run's identity proof (first task of every guest play)
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: guest_guard.yml
+  vars:
+    homelab_k3s_join_token: "{{ hostvars[groups[hostvars[groups['proxmox_nodes'][0]]['homelab_verified_group']['k3s']][0]]['homelab_k3s_join_token'] }}"
+  tasks:
+    - name: Agent, containerd drop-in and sanitisation
+      ansible.builtin.include_role:
+        name: worker_template
+        tasks_from: create_guest.yml
+
+- name: Preload the image, stop and convert to a template
+  hosts: proxmox_nodes
+  gather_facts: false
+  tags: [worker-template]
+  tasks:
+    - name: Push the archive
+      ansible.builtin.include_role:
+        name: worker_template
+        tasks_from: preload_host.yml
+      vars:
+        homelab_identity_guest: "{{ homelab_worker_template_guest }}"
+    - name: Stop and convert (identity and confirmation checked inside)
+      ansible.builtin.include_role:
+        name: worker_template
+        tasks_from: finalize_host.yml
+      vars:
+        homelab_identity_guest: "{{ homelab_worker_template_guest }}"

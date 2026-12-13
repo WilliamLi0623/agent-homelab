@@ -1,0 +1,90 @@
+---
+- name: Verify the controller guest's identity and add it for this run
+  hosts: proxmox_nodes
+  gather_facts: false
+  # Always: without this play there is no verified-controller host, so the
+  # guest plays below have nothing to connect to (see roles/guest).
+  tags: [always]
+  tasks:
+    - name: Assert the controller guest's identity
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: identity.yml
+      vars:
+        homelab_identity_guest: "{{ homelab_controller_guest }}"
+    - name: Add the verified controller guest for this run
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: verified_host.yml
+      vars:
+        homelab_identity_guest: "{{ homelab_controller_guest }}"
+
+- name: Verify the k3s guest's identity and add it for this run
+  hosts: proxmox_nodes
+  gather_facts: false
+  # Always: without this play there is no verified-k3s host, so the
+  # guest plays below have nothing to connect to (see roles/guest).
+  tags: [always]
+  tasks:
+    - name: Assert the k3s guest's identity
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: identity.yml
+      vars:
+        homelab_identity_guest: "{{ homelab_k3s_guest }}"
+    - name: Add the verified k3s guest for this run
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: verified_host.yml
+      vars:
+        homelab_identity_guest: "{{ homelab_k3s_guest }}"
+
+- name: Read the certificate authorities the Controller must trust
+  hosts: proxmox_nodes
+  gather_facts: false
+  tags: [controller, always]
+  tasks:
+    - name: Read the Proxmox VE root CA (public certificate)
+      ansible.builtin.slurp:
+        src: /etc/pve/pve-root-ca.pem
+      register: homelab_pve_ca_read
+
+- name: Read the Controller's Kubernetes token and the cluster CA
+  hosts: "{{ (hostvars[groups['proxmox_nodes'][0]]['homelab_verified_group'] | default({})).get('k3s', 'all:!all') }}"
+  gather_facts: false
+  tags: [controller, always]
+  pre_tasks:
+    - name: Require this run's identity proof (first task of every guest play)
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: guest_guard.yml
+  tasks:
+    - name: Read the issued Controller token (waits until it is filled)
+      ansible.builtin.include_role:
+        name: k3s_server
+        tasks_from: controller_token.yml
+      when: homelab_k3s_issue_controller_token | bool
+    - name: Read the cluster CA certificate (public)
+      ansible.builtin.slurp:
+        src: /var/lib/rancher/k3s/server/tls/server-ca.crt
+      register: homelab_k3s_ca_read
+
+- name: Controller, MCP gateway and task UI backend
+  hosts: "{{ (hostvars[groups['proxmox_nodes'][0]]['homelab_verified_group'] | default({})).get('controller', 'all:!all') }}"
+  gather_facts: true
+  tags: [controller]
+  pre_tasks:
+    - name: Require this run's identity proof (first task of every guest play)
+      ansible.builtin.include_role:
+        name: guest
+        tasks_from: guest_guard.yml
+  vars:
+    homelab_controller_extra_ca:
+      homelab-pve-root-ca: "{{ hostvars[groups['proxmox_nodes'][0]]['homelab_pve_ca_read']['content'] | b64decode }}"
+      homelab-k3s-ca: >-
+        {{ hostvars[groups[hostvars[groups['proxmox_nodes'][0]]['homelab_verified_group']['k3s']][0]]
+           ['homelab_k3s_ca_read']['content'] | b64decode }}
+  roles:
+    - role: controller
+    - role: ui_access
+      when: homelab_ui_access_enabled | bool

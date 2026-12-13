@@ -1,0 +1,10 @@
+{{ {
+  'commit': homelab_build_commit,
+  'tree': homelab_build_tree,
+  'go_version': homelab_build_go_version,
+  'node_version': homelab_build_node_version,
+  'CGO_ENABLED': homelab_build_env.CGO_ENABLED,
+  'flags': ([homelab_build_env.GOFLAGS] + homelab_build_flags) | join(' '),
+  'files': homelab_build_file_hashes,
+  'ui_files': homelab_build_ui_hashes
+} | to_nice_json(indent=2) }}

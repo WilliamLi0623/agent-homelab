@@ -1,0 +1,57 @@
+---
+# Runs inside the Controller guest, after the controller role.
+- name: Check the connector inputs
+  ansible.builtin.assert:
+    that:
+      - homelab_cloudflared_sha256 is match('^[0-9a-f]{64}$')
+      - homelab_cloudflared_tunnel_token | length > 20
+      - "'<' not in homelab_cloudflared_tunnel_token"
+    fail_msg: Pin homelab_cloudflared_sha256 and put the connector token into the vault.
+    quiet: true
+  no_log: true
+
+- name: Install the pinned connector
+  ansible.builtin.get_url:
+    url: "{{ homelab_cloudflared_url }}"
+    dest: /usr/local/bin/cloudflared
+    checksum: "sha256:{{ homelab_cloudflared_sha256 }}"
+    mode: "0755"
+    owner: root
+    group: root
+  notify: Restart cloudflared
+
+- name: Create the connector's directory
+  ansible.builtin.file:
+    path: /etc/cloudflared
+    state: directory
+    mode: "0700"
+    owner: root
+    group: root
+
+- name: Write the connector token
+  ansible.builtin.copy:
+    content: "{{ homelab_cloudflared_tunnel_token }}\n"
+    dest: /etc/cloudflared/token
+    mode: "0600"
+    owner: root
+    group: root
+  notify: Restart cloudflared
+  no_log: true
+
+- name: Install the connector unit from deploy/systemd
+  ansible.builtin.copy:
+    src: "{{ homelab_repo_root }}/deploy/systemd/cloudflared-webcodex.service"
+    dest: /etc/systemd/system/cloudflared.service
+    mode: "0644"
+    owner: root
+    group: root
+  notify: [Reload systemd for cloudflared, Restart cloudflared]
+
+- name: Apply the connector changes
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start the connector
+  ansible.builtin.systemd_service:
+    name: cloudflared
+    enabled: true
+    state: started

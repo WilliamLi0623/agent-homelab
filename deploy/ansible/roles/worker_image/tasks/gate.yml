@@ -1,0 +1,114 @@
+---
+# Gate G of the procedure (section 0.4): the image's own binaries, offline,
+# in a rootfs assembled from the DERIVED archive. Fails closed; no live step
+# (pin.yml, template-upgrade.yml) may use an image that has not passed it.
+- name: G0 assemble the derived image's rootfs (reused only with its receipt)
+  ansible.builtin.include_tasks: assemble.yml
+  vars:
+    homelab_assemble_name: rootfs
+    homelab_assemble_archive: "{{ homelab_wi }}/worker-image.tar"
+    homelab_assemble_manifest: "{{ homelab_wi_receipt.manifest }}"
+    homelab_assemble_layers: "{{ homelab_worker_image_base_layers | int + 2 }}"
+    homelab_assemble_sha256: [usr/local/bin/codex-agentd, usr/bin/git]
+
+- name: G0 require every layer applied and the release's agentd inside the image
+  ansible.builtin.assert:
+    that:
+      - homelab_assembled.layers == homelab_worker_image_base_layers | int + 2
+      - homelab_assembled.manifest == homelab_wi_receipt.manifest
+      - homelab_assembled.sha256['usr/local/bin/codex-agentd'] == homelab_wi_agentd_sha256
+    fail_msg: The assembled rootfs has the wrong layer count, manifest or codex-agentd.
+
+- name: G0 record the gate's rootfs
+  ansible.builtin.set_fact:
+    homelab_wi_rootfs: "{{ homelab_assembled.output }}"
+
+- name: Set the sandbox command (uid 0 inside, no network, empty environment)
+  ansible.builtin.set_fact:
+    homelab_wi_sandbox:
+      - bwrap
+      - --ro-bind
+      - "{{ homelab_wi_rootfs }}"
+      - /
+      - --dev
+      - /dev
+      - --proc
+      - /proc
+      - --tmpfs
+      - /tmp
+      - --unshare-all
+      - --uid
+      - "0"
+      - --gid
+      - "0"
+      - --die-with-parent
+      - --clearenv
+      - --setenv
+      - PATH
+      - /usr/bin:/bin
+
+- name: G1 Git version inside the image  # homelab-allow-templated-argv: the program runs inside the fixed bwrap sandbox command of this file.
+  ansible.builtin.command:
+    argv: "{{ homelab_wi_sandbox + ['/usr/bin/git', '--version'] }}"
+  register: homelab_wi_g1
+  changed_when: false
+  failed_when: homelab_wi_g1.rc != 0 or homelab_wi_g1.stdout != 'git version ' ~ homelab_git_version
+
+- name: G3 Git links only against the image's own libraries
+  # homelab-allow-templated-argv: the program runs in this file's fixed sandbox.
+  ansible.builtin.command:
+    argv: "{{ homelab_wi_sandbox + ['/usr/bin/ldd', '/usr/bin/git'] }}"
+  register: homelab_wi_g3
+  changed_when: false
+  failed_when: homelab_wi_g3.rc != 0 or 'not found' in homelab_wi_g3.stdout
+
+- name: G5 write the self-test policy (the worker policy, mode 0600)
+  ansible.builtin.copy:
+    content: "{{ homelab_worker_source_policy | to_json }}"
+    dest: "{{ homelab_wi }}/selftest-policy.json"
+    mode: "0600"
+
+- name: G5 source checkout through the shipped agentd, on one CPU
+  # homelab-allow-templated-argv: taskset and this file's fixed sandbox;
+  # the policy is bound under a tmpfs at /run.
+  ansible.builtin.command:
+    argv: >-
+      {{ ['taskset', '-c', '0'] + homelab_wi_sandbox
+         + ['--tmpfs', '/run', '--ro-bind', homelab_wi ~ '/selftest-policy.json', '/run/policy.json',
+            '--perms', '0700', '--tmpfs', homelab_worker_source_policy.ScratchRoot,
+            '--setenv', 'HOMELAB_LEGACY_EXECUTABLE_UNFREEZE', homelab_retirement_optin_value,
+            '/usr/local/bin/codex-agentd', '-self-test-source', '/run/policy.json',
+            '-self-test-repository', homelab_worker_selftest_repository,
+            '-self-test-commit', homelab_worker_selftest_commit] }}
+  loop: "{{ range(1, homelab_worker_selftest_runs | int + 1) | list }}"
+  register: homelab_wi_g5
+  changed_when: false
+  failed_when: >-
+    homelab_wi_g5.rc != 0
+    or homelab_wi_g5.stdout is not match('^self-test: pass source_checkout [0-9]+\.[0-9]{3}$')
+    or (homelab_wi_g5.stdout.split()[-1] | float) > (homelab_worker_selftest_max_seconds | float)
+
+- name: G7 tools of the configured route  # homelab-allow-templated-argv: the program runs inside the fixed bwrap sandbox command of this file.
+  ansible.builtin.command:
+    argv: "{{ homelab_wi_sandbox + item }}"
+  loop:
+    - [/usr/bin/prlimit, --version]
+    - [/bin/sh, -c, test -f /etc/os-release]
+  changed_when: false
+
+- name: Record the gate result
+  ansible.builtin.copy:
+    dest: "{{ homelab_wi }}/gate.json"
+    mode: "0600"
+    content: >-
+      {{ {'manifest': homelab_wi_receipt.manifest, 'tag': homelab_worker_image_tag, 'inputs': homelab_wi_inputs,
+          'git_version': homelab_wi_g1.stdout, 'agentd_sha256': homelab_wi_agentd_sha256,
+          'selftest': homelab_wi_g5.results | map(attribute='stdout') | list,
+          'passed': ['G0', 'G1', 'G3', 'G5', 'G7']} | to_nice_json }}
+
+- name: Report the image
+  ansible.builtin.debug:
+    msg:
+      - "Gate G passed for {{ homelab_worker_image_tag }}"
+      - "Set homelab_worker_image: localhost/codex-worker@{{ homelab_wi_receipt.manifest }}"
+      - "G4 (no foreign Git executable) and G6 (gate can fail) are read-only checks of the procedure that this playbook does not automate."

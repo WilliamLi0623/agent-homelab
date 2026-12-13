@@ -1,0 +1,208 @@
+---
+# Shared defaults for every role (pulled in as a role dependency). Override
+# them in the inventory, never here.
+
+# Prefix for every file path the roles write inside a guest. Empty in a real
+# deployment. The local render test sets a temporary directory, together with
+# homelab_manage_system: false (no users, no systemd, no ownership changes).
+homelab_root: ""
+homelab_manage_system: true
+homelab_file_owner: root
+homelab_file_group: root
+
+# Repository checkout that holds the tools this deployment reuses.
+homelab_repo_root: "{{ (playbook_dir ~ '/../..') | realpath }}"
+# Private directory on the control node: build artifacts, rendered addon
+# bundles, receipts. Created 0700; never inside the repository.
+homelab_private_dir: "{{ lookup('ansible.builtin.env', 'HOME') }}/.local/share/codex-homelab"
+homelab_artifact_root: "{{ homelab_private_dir }}/artifacts"
+
+# Release installed on the Controller guest: the Git tree hash of the build.
+# build.yml sets homelab_build_tree on localhost; set it explicitly to
+# install or roll back to an earlier build that is still in the artifact root.
+homelab_release_tree: "{{ hostvars['localhost']['homelab_build_tree'] | default('') }}"
+
+# Kubernetes names used by the Controller and by deploy/kubernetes and
+# deploy/kueue (those manifests use exactly these names).
+homelab_k3s_namespace: codex
+homelab_k3s_controller_sa: codex-controller
+homelab_k3s_worker_sa: codex-worker
+homelab_kueue_queue: default
+
+# Which entry of homelab_controller_routes is the default worker route
+# (cch: a Chat Completions gateway with CODEX_CONTROLLER_WORKER_MODEL;
+# openai: the Responses route).
+homelab_controller_route_name: cch
+
+# Worker side of the controlled execution configuration.
+homelab_worker_control_root: /var/lib/codex-worker/control
+homelab_worker_policy_path: /etc/codex-worker/repository-policy.json
+homelab_worker_policy_secret_name: worker-repository-policy
+homelab_worker_policy_secret_key: policy.json
+homelab_worker_source_policy:
+  GitBinary: /usr/bin/git
+  ResourceLimiterBinary: /usr/bin/prlimit
+  ScratchRoot: /var/lib/codex-worker/source
+  Timeout: 30000000000
+  Repositories: "{{ homelab_worker_repositories }}"
+
+# Value the retained legacy executables require (cmd/controller, cmd/agentd).
+# It is a published source constant, not a secret; the roles write it only
+# when the operator sets homelab_controller_retirement_optin: true.
+homelab_retirement_optin_value: owner-break-glass-retained-line
+
+# The Controller's loopback listener (also read by template-upgrade.yml and
+# first-task.yml from inside the Controller guest).
+homelab_controller_listen: 127.0.0.1:18080
+homelab_controller_url: "{{ 'http://' ~ homelab_controller_listen }}"
+
+# Configuration and state locations inside the Controller guest.
+homelab_controller_config_dir: /etc/codex-controller
+homelab_codex_config_dir: /etc/codex
+homelab_controller_state_dir: /var/lib/codex-controller
+homelab_controller_database: "{{ homelab_controller_state_dir }}/controller.sqlite"
+homelab_controller_custody_root: "{{ homelab_controller_state_dir }}/custody"
+homelab_controller_source_root: "{{ homelab_controller_state_dir }}/source"
+# The 32-byte worker-control master. Created once with random bytes if absent
+# and never overwritten: existing attempts depend on its identity.
+homelab_controller_master_file: "{{ homelab_controller_config_dir }}/worker-control-master"
+homelab_controller_key_id: worker-control-v1
+
+# Units and listeners. Every listener is loopback; publish the console only
+# through the optional tunnel (ui_access) and the gateway only to MCP clients
+# you trust through your own private network path.
+homelab_controller_unit: codex-controller-v3
+homelab_gateway_unit: codex-mcp-gateway
+homelab_ui_unit: codex-task-ui-bff
+homelab_gateway_listen: 127.0.0.1:8090
+homelab_ui_listen: 127.0.0.1:8081
+
+# Suffix of a Cloudflare Access team domain (written in two parts, as in
+# cmd/task-ui-bff/access.go).
+homelab_ui_access_domain_suffix: "{{ '.cloudflareaccess' ~ '.com' }}"
+
+# --- Guest identity ---------------------------------------------------------
+# Every guest this project creates carries two Proxmox tags, homelab-managed
+# and homelab-<component>, a description marker and, inside the guest, the
+# file /etc/homelab-managed. Before any change to a guest the roles read its
+# configuration on the Proxmox host and require the expected VMID range,
+# host name, privilege mode and tags. A guest without the tags is foreign and
+# is never changed. Adoption of an existing guest is possible only by listing
+# its VMID here; that is dangerous (the roles then change a guest they did
+# not create) and must be a deliberate decision.
+homelab_adopt_vmids: []
+# How verified guests are reached: always through the Proxmox host with
+# `pct exec`. (Only the repository's own test harness, which sets
+# homelab_test_harness, may use another connection.)
+homelab_guest_connection: community.proxmox.proxmox_pct_remote
+homelab_test_harness: false
+# Per-run identity proofs: identity.yml writes a fresh random nonce per
+# component here (control node, 0600) and keeps it in homelab_identity_verified.
+# Host-side changing tasks take the VMID ONLY through homelab_verified_vmid,
+# which fails (undefined variable) unless the identity check ran in this run
+# for this component and its nonce file matches. Never pass the identity
+# variables with -e.
+homelab_identity_nonce_dir: "{{ homelab_private_dir }}/identity"
+homelab_verified_vmid: >-
+  {{ homelab_identity_verified[homelab_identity_guest.component].vmid
+     if (lookup('ansible.builtin.file', homelab_identity_nonce_dir ~ '/' ~ homelab_identity_guest.component ~ '.nonce')
+         == homelab_identity_verified[homelab_identity_guest.component].nonce)
+     else homelab_identity_not_verified_in_this_run }}
+# Per-call inputs of roles/guest/tasks/identity.yml (set by the callers).
+homelab_identity_allow_absent: false
+# "" = do not check the template flag; true/false = require it.
+homelab_identity_template: ""
+# Groups of this run's verified guests (set by verified_host.yml on the
+# Proxmox host): {component: verified_<component>_<nonce12>}.
+homelab_verified_groups: "{{ hostvars[groups['proxmox_nodes'][0]]['homelab_verified_group'] | default({}) }}"
+# Per-run proof on a guest host (defence that does not depend on the play's
+# host pattern): "" when this host was added by verified_host.yml in this run
+# (its nonce equals the nonce file the identity check wrote), otherwise an
+# undefined-variable failure. Every changing task of the controller role
+# depends on it. Empty when homelab_manage_system is false (local tests).
+homelab_guest_proof: >-
+  {{ '' if not (homelab_manage_system | bool)
+     else ('' if (homelab_guest_nonce is defined and homelab_guest_component is defined
+                 and homelab_guest_nonce == lookup('ansible.builtin.file',
+                     homelab_identity_nonce_dir ~ '/' ~ homelab_guest_component ~ '.nonce', errors='ignore'))
+           else homelab_identity_not_verified_in_this_run) }}
+homelab_target_root: "{{ homelab_root }}{{ homelab_guest_proof }}"
+# Set only by the creation steps, for the guest they created in this run.
+homelab_identity_created_this_run: false
+homelab_pve_lxc_config_dir: /etc/pve/lxc
+homelab_guest_marker_file: /etc/homelab-managed
+homelab_controller_guest:
+  component: controller
+  vmid: "{{ homelab_controller_vmid }}"
+  guest_hostname: codex-control
+  # The Controller needs no host privilege; unprivileged is the default.
+  # The reference deployment runs it privileged; unprivileged is not yet
+  # proven on a live run.
+  unprivileged: true
+  features: ["nesting=1"]
+  cores: 4
+  memory: 8192
+  swap: 1024
+  disk_gib: 32
+  address: "{{ homelab_controller_guest_address }}"
+  startup_order: 20
+  kmsg: false
+  raw_lxc: []
+homelab_k3s_guest:
+  component: k3s
+  vmid: "{{ homelab_k3s_vmid }}"
+  guest_hostname: k3s-control
+  unprivileged: false
+  features: ["nesting=1"]
+  cores: 4
+  memory: 8192
+  swap: 1024
+  disk_gib: 32
+  address: "{{ homelab_k3s_guest_address }}"
+  startup_order: 30
+  kmsg: true
+  raw_lxc:
+    - "lxc.apparmor.profile: unconfined"
+    - "lxc.mount.auto: proc:rw sys:rw"
+homelab_worker_template_guest:
+  component: template
+  vmid: "{{ homelab_worker_template_vmid }}"
+  guest_hostname: codex-template
+  unprivileged: false
+  features: ["nesting=1"]
+  cores: 2
+  memory: 4096
+  swap: 512
+  disk_gib: 16
+  address: dhcp
+  startup_order: 90
+  kmsg: true
+  raw_lxc: []
+# Privileged containers can be created and given features or devices only by
+# root@pam (Proxmox VE refuses an API token), so those steps run as root on
+# the Proxmox host over SSH. Off by default: without it the roles only check
+# that the operator created the guest as documented.
+homelab_pve_root_steps: false
+
+# --- Worker image build identity ----------------------------------------------
+# A build is named after every input that changes its content, so a changed
+# base, mirror commit, Git version or release never reuses old outputs.
+homelab_worker_image_base_manifest: ""
+homelab_worker_mirror_commit: ""
+homelab_git_version: "2.56.1"
+homelab_worker_image_build_id: >-
+  {{ homelab_release_tree[:12] }}-b{{ (homelab_worker_image_base_manifest | replace('sha256:', ''))[:12] }}-m{{
+  homelab_worker_mirror_commit[:12] }}-git{{ homelab_git_version }}
+homelab_worker_image_workdir: "{{ homelab_private_dir }}/worker-image/{{ homelab_worker_image_build_id }}"
+homelab_worker_image_tag: "localhost/codex-worker:{{ homelab_worker_image_build_id }}"
+homelab_worker_image_k3s_dir: /root/codex-worker-image/{{ homelab_worker_image_build_id }}
+homelab_worker_template_preload_file: codex-worker-preload.tar
+# Root-only directory ON THE PROXMOX HOST for archives and the loop mount
+# point. Put it on large storage, never on a small root filesystem.
+homelab_pve_record_dir: ""
+
+# Pinned Go toolchain (the build refuses another one; the worker layer
+# carries it as usr/local/go).
+homelab_go_version: go1.24.11
+# Install Go from its pinned release tarball (build.yml); see build_artifacts.
+homelab_go_install: false

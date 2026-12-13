@@ -1,0 +1,13 @@
+---
+# Optional: publish the task console through a Cloudflare Tunnel with
+# Cloudflare Access in front. Ansible installs only the connector on the
+# Controller guest; the Cloudflare side (tunnel, public hostname, Access
+# application and policy) is created by hand in your own account, see
+# docs/deploy/README.md. The task UI backend verifies the Access token itself
+# (homelab_ui_access_* in the controller role).
+homelab_ui_access_enabled: false
+homelab_cloudflared_version: "2026.9.1"
+homelab_cloudflared_sha256: "<sha256-of-cloudflared-linux-amd64>"
+homelab_cloudflared_url: >-
+  https://github.com/cloudflare/cloudflared/releases/download/{{ homelab_cloudflared_version }}/cloudflared-linux-amd64
+homelab_cloudflared_tunnel_token: "{{ vault_homelab_cloudflared_tunnel_token | default('') }}"

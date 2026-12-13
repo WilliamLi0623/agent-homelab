@@ -1,0 +1,93 @@
+---
+# Control node, Proxmox API with the operator token: create an UNPRIVILEGED
+# guest once, tagged as this project's; the marker is written by this same
+# play through the Proxmox host. An existing guest is never changed here.
+- name: Check the guest before creation
+  ansible.builtin.include_tasks: identity.yml
+  vars:
+    homelab_identity_allow_absent: true
+
+- name: Refuse a privileged guest on the API path
+  ansible.builtin.assert:
+    that: homelab_identity_guest.unprivileged | bool
+    fail_msg: Privileged guests are created by the root step on the Proxmox host (host_create.yml).
+
+- name: Create the guest with its ownership tags
+  community.proxmox.proxmox:
+    api_host: "{{ homelab_pve_api_host }}"
+    api_user: "{{ homelab_pve_operator_token_user }}"
+    api_token_id: "{{ homelab_pve_operator_token_id }}"
+    api_token_secret: "{{ homelab_pve_operator_token_secret }}"
+    validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+    node: "{{ homelab_pve_node }}"
+    vmid: "{{ homelab_verified_vmid }}"
+    hostname: "{{ homelab_identity_guest.guest_hostname }}"
+    ostemplate: "{{ homelab_pve_ostemplate }}"
+    ostype: ubuntu
+    storage: "{{ homelab_pve_storage }}"
+    disk: "{{ homelab_identity_guest.disk_gib | string }}"
+    cores: "{{ homelab_identity_guest.cores }}"
+    memory: "{{ homelab_identity_guest.memory }}"
+    swap: "{{ homelab_identity_guest.swap }}"
+    unprivileged: true
+    features: "{{ homelab_identity_guest.features }}"
+    tags: ["homelab-managed", "homelab-{{ homelab_identity_guest.component }}"]
+    netif:
+      net0: >-
+        name=eth0,bridge={{ homelab_pve_bridge }},ip={{ homelab_identity_guest.address }}{{
+        (',gw=' ~ homelab_guest_gateway) if homelab_identity_guest.address != 'dhcp' else '' }},type=veth
+    nameserver: "{{ homelab_guest_nameserver }}"
+    onboot: true
+    startup: ["order={{ homelab_identity_guest.startup_order }}"]
+    description: "agent-homelab {{ homelab_identity_guest.component }} (managed by Ansible)"
+    update: false
+    state: present
+  register: homelab_guest_created
+  when: not homelab_identity_verified[homelab_identity_guest.component].present | bool
+  no_log: true
+
+- name: Remember whether this play created the guest
+  ansible.builtin.set_fact:
+    homelab_guest_created_now: "{{ homelab_guest_created is changed }}"
+
+- name: Check the created guest (marker not yet written)
+  ansible.builtin.include_tasks: identity.yml
+  vars:
+    homelab_identity_allow_absent: "{{ ansible_check_mode }}"
+    homelab_identity_created_this_run: "{{ homelab_guest_created_now }}"
+
+- name: Start the guest
+  community.proxmox.proxmox:
+    api_host: "{{ homelab_pve_api_host }}"
+    api_user: "{{ homelab_pve_operator_token_user }}"
+    api_token_id: "{{ homelab_pve_operator_token_id }}"
+    api_token_secret: "{{ homelab_pve_operator_token_secret }}"
+    validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+    node: "{{ homelab_pve_node }}"
+    vmid: "{{ homelab_verified_vmid }}"
+    state: started
+  when: homelab_identity_verified[homelab_identity_guest.component].present | bool
+  no_log: true
+
+- name: Write the ownership marker into the guest this play created
+  # homelab-allow-inline-code: a fixed marker write; the two values are passed as arguments.
+  ansible.builtin.command:
+    argv:
+      - pct
+      - exec
+      - "{{ homelab_verified_vmid }}"
+      - --
+      - /bin/sh
+      - -c
+      - umask 022; test -e "$1" || printf '%s\n' "$2" > "$1"
+      - sh
+      - "{{ homelab_guest_marker_file }}"
+      - "agent-homelab component={{ homelab_identity_guest.component }} vmid={{ homelab_verified_vmid }}"
+  delegate_to: "{{ groups['proxmox_nodes'][0] }}"
+  when: homelab_guest_created_now | bool
+  changed_when: true
+
+- name: Check the guest with its marker
+  ansible.builtin.include_tasks: identity.yml
+  vars:
+    homelab_identity_allow_absent: "{{ ansible_check_mode }}"

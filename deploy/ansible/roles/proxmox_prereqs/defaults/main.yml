@@ -1,0 +1,46 @@
+---
+# verify (default): read the pool, roles, user, token and ACLs and report
+#   differences; nothing is changed.
+# apply: create what is ABSENT (pool, roles, ACL entries; user and token only
+#   with homelab_pve_create_controller_token). Never changes or removes
+#   anything that exists: an existing role with other privileges is reported
+#   and the run fails, unless homelab_pve_replace_role names exactly that role.
+homelab_pve_prereqs_mode: verify
+# Create the Controller's user and API token. Off by default: create them by
+# hand (docs/deploy/README.md) and put the token into the vault. When on, the
+# play refuses to run if the user or the token already exists (it never
+# manages or rotates an existing user's tokens), creates both once, and writes
+# the token secret ENCRYPTED with your vault password to
+# homelab_pve_token_vault_file. A rerun after a successful creation finds that
+# file and changes nothing.
+homelab_pve_create_controller_token: false
+homelab_pve_token_vault_file: "{{ inventory_dir }}/group_vars/all/pve_controller_token.vault.yml"
+homelab_pve_vault_password_file: ""
+# Token expiry as a fixed Unix time (0 = never; a bounded lifetime is
+# recommended).
+homelab_pve_controller_token_expire: 0
+# Names of the roles this project creates. They deliberately differ from any
+# role name of an existing deployment, so an apply run never meets a role it
+# did not create. Built-in roles are never modified.
+homelab_pve_role_prefix: HomelabCodex
+# Set to the exact name of ONE existing role to allow its privileges to be
+# replaced by the expected set. Dangerous: a running Controller may depend on
+# the privileges that are removed.
+homelab_pve_replace_role: ""
+# Privileges, path by path, derived from the Controller's Proxmox calls
+# (internal/capacity/proxmox.go) and Proxmox VE's own permission checks:
+#   POST /nodes/<n>/lxc/<template>/clone (full, into the pool):
+#        VM.Clone on /vms/<template>; VM.Allocate on /pool/<pool>;
+#        Datastore.AllocateSpace on the storage; SDN.Use on the bridge.
+#   GET  /nodes/<n>/tasks/<upid>/status of its own tasks: no privilege.
+#   GET  /cluster/resources, /nodes/<n>/lxc/<id>/status/current and /config:
+#        VM.Audit (inherited from the pool for workers).
+#   POST status/start, status/stop: VM.PowerMgmt; DELETE the worker: VM.Allocate.
+# Not needed: Pool.Allocate (pool membership on clone is checked with
+# VM.Allocate on the pool), VM.Config.*, VM.Console, VM.Snapshot*, Sys.*,
+# Permissions.Modify, Datastore.Audit.
+homelab_pve_role_privs:
+  pool: [VM.Allocate, VM.Audit, VM.PowerMgmt]
+  template: [VM.Audit, VM.Clone]
+  storage: [Datastore.AllocateSpace]
+  bridge: [SDN.Use]

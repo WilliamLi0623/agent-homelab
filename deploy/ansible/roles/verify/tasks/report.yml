@@ -1,0 +1,18 @@
+---
+# Runs once on the control node after all checks: prints the table and fails
+# if a row failed.
+- name: Gather the rows of every host
+  ansible.builtin.set_fact:
+    homelab_verify_all: >-
+      {{ ansible_play_hosts_all | map('extract', hostvars, 'homelab_verify_rows') | map('default', []) | flatten }}
+
+- name: Show the PASS/FAIL table
+  ansible.builtin.debug:
+    msg: >-
+      {{ homelab_verify_all | map(attribute='ok') | map('ternary', 'PASS', 'FAIL')
+         | zip(homelab_verify_all | map(attribute='check')) | map('join', '  ') | list }}
+
+- name: Fail if any check failed
+  ansible.builtin.assert:
+    that: homelab_verify_all | rejectattr('ok') | list | length == 0
+    fail_msg: "{{ homelab_verify_all | rejectattr('ok') | length }} check(s) failed; see the table above."

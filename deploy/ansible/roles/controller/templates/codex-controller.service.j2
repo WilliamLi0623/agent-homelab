@@ -1,0 +1,21 @@
+# Managed by Ansible (controller). Release tree {{ homelab_release_tree }}.
+[Unit]
+Description=agent-homelab Controller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile={{ homelab_controller_config_dir }}/controller.env
+ExecStart={{ homelab_install_base }}/{{ homelab_release_tree }}/bin/codex-controller-v3 --listen {{ homelab_controller_listen }} --database {{ homelab_controller_database }}
+# SIGTERM to the main process only, so it can drain requests and close SQLite;
+# the remaining processes of the unit are killed after it exits.
+KillMode=mixed
+# Above the Controller's own 30 s + 30 s shutdown budget.
+TimeoutStopSec=90
+Restart=on-failure
+RestartSec=3
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+---
+galaxy_info:
+  role_name: guest
+  author: agent-homelab contributors
+  description: Create the persistent Controller and K3s server containers (never destroys).
+  license: MIT
+  min_ansible_version: "2.17"
+  platforms:
+    - name: Debian
+      versions: [all]
+dependencies:
+  - role: homelab_common

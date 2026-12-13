@@ -1,0 +1,46 @@
+---
+# Example of the encrypted secrets file. This file holds placeholders only and
+# is never loaded as-is with real values. In your site copy:
+#
+#   cp vault.example.yml vault.yml
+#   # replace every <...> value; generate tokens with:
+#   #   python3 -c 'import secrets; print(secrets.token_urlsafe(48))'
+#   ansible-vault encrypt vault.yml
+#   rm vault.example.yml   # in the site copy only
+#
+# Run playbooks with --ask-vault-pass or --vault-password-file <file>, where
+# the password file lives outside the repository with mode 0600. Never commit a
+# decrypted vault.yml; inventory/<site>/ is ignored by Git.
+#
+# Every task that reads one of these values sets no_log: true.
+
+# Proxmox VE API token secret (the UUID part only) of the operator identity
+# that Ansible uses for guest creation (homelab_pve_operator_token_user!id).
+vault_homelab_pve_operator_token_secret: "<operator-token-uuid>"
+# The Controller's own token in the form user@realm!tokenid=<secret> as one string.
+# proxmox_prereqs can create it (homelab_pve_create_controller_token: true)
+# and writes it encrypted to a separate vars file; see docs/deploy/README.md.
+vault_homelab_pve_controller_token: "<controller-token>"
+# K3s agent join token (workers and the template carry only this one).
+vault_homelab_k3s_agent_token: "<k3s-agent-join-token>"
+# Kubernetes bearer token of the codex-controller service account (only when
+# homelab_k3s_issue_controller_token is false; the default reads it from the
+# cluster).
+vault_homelab_kubernetes_token: "<kubernetes-service-account-token>"
+# API key of the model provider behind the default worker route. Stored only
+# in the Kubernetes Secret homelab_controller_routes.<route>.secret_name.
+vault_homelab_model_route_api_key: "<model-provider-api-key>"
+# Controller principals (their sha256 goes into principals.json).
+vault_homelab_gateway_controller_token: "<random-token-at-least-32-characters-a>"
+vault_homelab_ui_controller_token: "<random-token-at-least-32-characters-b>"
+# Inbound bearer token of the MCP gateway (given to MCP clients such as Hermes).
+vault_homelab_gateway_token: "<random-token-at-least-32-characters-c>"
+# Operator bearer token of the task UI backend (non-browser clients).
+vault_homelab_ui_operator_token: "<random-token-at-least-32-characters-d>"
+# Controller task-recovery operator token (optional; empty disables the routes).
+vault_homelab_task_recovery_operator_token: "<random-token-at-least-32-characters-e>"
+# Token of the Cloudflare Tunnel connector (only with homelab_ui_access_enabled).
+vault_homelab_cloudflared_tunnel_token: "<cloudflare-tunnel-connector-token>"
+# Credential used by first-task.yml (a Controller principal with task-write,
+# dispatch and read scopes, or the gateway token when going through MCP).
+vault_homelab_first_task_token: "<random-token-at-least-32-characters-f>"

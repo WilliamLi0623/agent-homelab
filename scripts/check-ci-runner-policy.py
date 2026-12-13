@@ -927,7 +927,7 @@ def check_file(path):
 
 # Hash pins the complete launcher: selection, grouping, concurrency,
 # environment, waiting and failure propagation need the same review as ci.yml.
-PYTHON_CONTRACTS_SHA256 = 'eeca97f5e388017aaf39d5c991264d970e3f9223be201f0fffe84869e9e70a62'
+PYTHON_CONTRACTS_SHA256 = '9022960361ad56b9e4ca98a09f193c3af1909a01e9c5bff8a0168f2b52187620'
 
 
 def check_python_contracts(root):

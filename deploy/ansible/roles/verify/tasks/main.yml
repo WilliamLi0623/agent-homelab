@@ -1,0 +1,12 @@
+---
+- name: Proxmox checks
+  ansible.builtin.include_tasks: api.yml
+  when: inventory_hostname in groups['proxmox_api']
+
+- name: K3s server checks
+  ansible.builtin.include_tasks: k3s.yml
+  when: homelab_guest_component | default('') == 'k3s'
+
+- name: Controller checks
+  ansible.builtin.include_tasks: controller.yml
+  when: homelab_guest_component | default('') == 'controller'

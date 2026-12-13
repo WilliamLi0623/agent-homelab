@@ -1,0 +1,127 @@
+---
+# Site variables for one deployment. Every value here is a documentation value:
+# replace it in your copy (inventory/<site>/). Secrets are never written here;
+# they come from vault.yml (see vault.example.yml) as vault_homelab_* and are
+# only referenced below. Role defaults (roles/*/defaults/main.yml) hold every
+# other setting with its default and explanation.
+
+# --- Proxmox VE -----------------------------------------------------------
+# HTTPS endpoint of the Proxmox VE API, as the Controller and the
+# community.proxmox modules reach it. Must be https.
+homelab_pve_api_url: "https://192.0.2.10:8006"
+homelab_pve_api_host: "192.0.2.10"
+# Node name as shown by `pvesh get /nodes` (documentation value).
+homelab_pve_node: "pve-node"
+# Operator credential used by Ansible for the prerequisites and for the
+# unprivileged Controller guest (an administrator's API token, never given to
+# the Controller). Privileged guests need root@pam: see homelab_pve_root_steps.
+homelab_pve_operator_token_user: "ansible@pve"
+homelab_pve_operator_token_id: "deploy"
+homelab_pve_operator_token_secret: "{{ vault_homelab_pve_operator_token_secret }}"
+# Validate the API certificate. Set a CA file when the node uses its own CA.
+homelab_pve_validate_certs: true
+# Directory storage that holds the guests' and the template's root disks,
+# its path on the host, and the bridge the guests attach to.
+homelab_pve_storage: "local"
+homelab_pve_storage_path: "/var/lib/vz"
+homelab_pve_bridge: "vmbr0"
+# Container OS template (already downloaded to a storage with vztmpl content).
+# The reference deployment runs Ubuntu 26.04 guests; 24.04 is the example.
+homelab_pve_ostemplate: "local:vztmpl/ubuntu-24.04-standard_24.04-2_amd64.tar.zst"
+# Pool for dynamic workers and the Controller's least-privilege identity.
+homelab_pve_worker_pool: "codex-workers"
+homelab_pve_controller_user: "codex-controller@pve"
+homelab_pve_controller_token_id: "controller"
+# The Controller's API token, user@realm!tokenid=<secret> in the vault.
+homelab_pve_controller_token: "{{ vault_homelab_pve_controller_token }}"
+# Template the Controller clones (3900-3902 only).
+homelab_worker_template_vmid: 3900
+
+# Root steps on the Proxmox host over SSH (pct create/set/start/stop/template)
+# for the PRIVILEGED guests (K3s server, worker template), which an API token
+# cannot create. Off: create them by hand as documented; the roles then only
+# check their identity. See docs/deploy/README.md, "Guests".
+homelab_pve_root_steps: false
+# VMIDs of existing guests to treat as this project's even without its tags.
+# DANGEROUS: the roles will change those guests. Leave empty.
+homelab_adopt_vmids: []
+
+# --- Guests ---------------------------------------------------------------
+# VMIDs of the two persistent guests (outside 3000-4999).
+homelab_controller_vmid: 2300
+homelab_k3s_vmid: 2301
+homelab_guest_gateway: "192.0.2.1"
+homelab_guest_nameserver: "192.0.2.53"
+homelab_controller_guest_address: "192.0.2.30/24"
+homelab_k3s_guest_address: "192.0.2.31/24"
+
+# --- K3s ----------------------------------------------------------------
+# Pinned K3s release and the sha256 of its linux/amd64 binary, from the
+# release's sha256sum-amd64.txt (see docs/deploy/README.md).
+homelab_k3s_version: "v1.37.0+k3s1"
+homelab_k3s_binary_sha256: "<sha256-of-the-k3s-binary>"
+# Kubernetes API endpoint as the Controller reaches it (https only).
+homelab_k3s_api_url: "https://192.0.2.31:6443"
+# Kubernetes token of the codex-controller service account. By default
+# (homelab_k3s_issue_controller_token: true) k3s-server.yml creates it and
+# controller.yml reads it from the cluster on every run; this vault value is
+# used only when that is turned off.
+homelab_kubernetes_token: "{{ vault_homelab_kubernetes_token }}"
+# Join credential of the workers: a separate K3s agent token (never the
+# server token), from the vault.
+homelab_k3s_agent_token: "{{ vault_homelab_k3s_agent_token }}"
+# Kueue (required: the Controller names its LocalQueue and sets requests).
+homelab_kueue_version: "v0.19.5"
+homelab_kueue_manifest_sha256: "<sha256-of-kueue-manifests.yaml>"
+
+# --- Worker image -----------------------------------------------------------
+# Reference the Controller puts into every worker Job, by digest. Produced by
+# worker-image.yml; copy the printed digest here.
+homelab_worker_image: "localhost/codex-worker@sha256:<manifest-digest>"
+
+# --- Controller -----------------------------------------------------------
+# Worker route: cmd/controller accepts a single provider only as this fixed
+# route: model glm-5.3-flash over a Chat Completions endpoint that serves
+# that model id. The API key lives only in the Kubernetes Secret named below.
+homelab_controller_worker_model: "glm-5.3-flash"
+homelab_controller_routes:
+  cch:
+    base_url: "https://llm-gateway.example.invalid/v1"
+    secret_name: "codex-model-route"
+    secret_key: "api-key"
+homelab_model_route_api_key: "{{ vault_homelab_model_route_api_key }}"
+# Repositories the Controller may fetch (Controller source policy) and the
+# worker's own policy (mounted from a Kubernetes Secret). Location of a file
+# transport is a bare mirror path inside the guest and the image.
+homelab_controller_repositories:
+  example/repo:
+    Transport: "https"
+    Location: "https://git.example.invalid/example/repo.git"
+homelab_worker_repositories:
+  example/repo:
+    Transport: "file"
+    Location: "/srv/mirror/repo.git"
+    AllowFile: true
+# GitHub noreply identity that authors worker result commits.
+homelab_worker_result_author_name: "Example Worker"
+homelab_worker_result_author_email: "0+example@users.noreply.github.com"
+# Request-auth credentials (vault). Each must be at least 32 characters of
+# the b64token alphabet and all must differ.
+homelab_gateway_controller_token: "{{ vault_homelab_gateway_controller_token }}"
+homelab_ui_controller_token: "{{ vault_homelab_ui_controller_token }}"
+homelab_gateway_token: "{{ vault_homelab_gateway_token }}"
+homelab_ui_operator_token: "{{ vault_homelab_ui_operator_token }}"
+homelab_task_recovery_operator_token: "{{ vault_homelab_task_recovery_operator_token }}"
+# The Controller and agentd refuse to start unless the operator opts in to the
+# retained executable line (their message says "retired and frozen"); the
+# roles refuse to deploy them without it. See docs/deploy/README.md, "Status".
+homelab_controller_retirement_optin: false
+# Intake: false = open, true = paused (refuse new work, keep settling).
+homelab_controller_intake_paused: true
+
+# --- Optional console behind Cloudflare Access (ui_access role) -------------
+homelab_ui_access_enabled: false
+# Access team name: the <team> part of the team domain.
+homelab_ui_access_team: "<team>"
+homelab_ui_access_aud: "<64-hex-audience-tag>"
+homelab_ui_public_origin: "https://console.example.invalid"

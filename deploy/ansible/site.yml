@@ -1,0 +1,14 @@
+---
+# First deployment, infrastructure stages in order. Every stage is also a
+# playbook of its own. After site.yml: worker-image.yml, worker-template.yml,
+# then controller.yml (the Controller needs the gated image's digest).
+# Dry run per stage once the previous stages exist:
+#   ansible-playbook -i inventory/<site>/hosts.yml <stage>.yml --check --diff
+- name: Proxmox prerequisites
+  ansible.builtin.import_playbook: proxmox.yml
+- name: Persistent guests
+  ansible.builtin.import_playbook: guests.yml
+- name: K3s server
+  ansible.builtin.import_playbook: k3s-server.yml
+- name: Build the release
+  ansible.builtin.import_playbook: build.yml
