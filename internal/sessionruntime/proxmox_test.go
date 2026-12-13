@@ -443,7 +443,7 @@ func TestProxmoxCloneReadbackComparesNetworkOptionsNotOrder(t *testing.T) {
 					if attached {
 						_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"net0": tc.readback(sentNet), "cmode": "shell", "onboot": 0, "mp0": "pool:subvol-4002-disk-0,mp=/workspace,backup=1,size=32G"}})
 					} else {
-						_, _ = w.Write([]byte(`{"data":{"net0":"name=eth0,bridge=vmbr0,hwaddr=BC:24:11:B5:75:13,ip=dhcp,type=veth"}}`))
+						_, _ = w.Write([]byte(`{"data":{"net0":"name=eth0,bridge=vmbr0,hwaddr=02:00:00:B5:75:13,ip=dhcp,type=veth"}}`))
 					}
 				case r.Method == http.MethodPut && r.URL.Path == "/api2/json/nodes/pve-node/lxc/4002/config":
 					_ = r.ParseForm()

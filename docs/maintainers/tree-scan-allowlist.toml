@@ -1,0 +1,219 @@
+# Reviewed exceptions for tools/publish/verify_tree.py (schema 1).
+#
+# Each entry names a finding class, one file (or a narrow glob), the exact
+# number of findings it covers and a justification. Entries hold no matched
+# values or value hashes. A stale entry, or a count that differs from the
+# findings, fails the scan: a new real value added to an allowlisted file
+# changes the count and is reported instead of passing silently. Add or
+# change an entry only after reading every matched line; prefer fixing the
+# source (documentation values such as example.invalid, 192.0.2.0/24 or a
+# locally administered MAC).
+#
+# Usage, from the repository root on a clean tree of the commit to publish:
+#   python3 -B tools/publish/verify_tree.py --root . \
+#     --allowlist docs/maintainers/tree-scan-allowlist.toml
+schema = 1
+
+[[allow]]
+class = "basic-auth-url"
+path = "cmd/codex-routing-agent/main_test.go"
+count = 1
+reason = "Synthetic user:password URL that the test feeds to a URL validator to prove userinfo is rejected or redacted; the host is example.invalid, .example or a documentation address."
+
+[[allow]]
+class = "basic-auth-url"
+path = "internal/controllercustody/verify_linux_test.go"
+count = 1
+reason = "Synthetic user:password URL that the test feeds to a URL validator to prove userinfo is rejected or redacted; the host is example.invalid, .example or a documentation address."
+
+[[allow]]
+class = "basic-auth-url"
+path = "internal/mcp/remote_controller_test.go"
+count = 1
+reason = "Synthetic user:password URL that the test feeds to a URL validator to prove userinfo is rejected or redacted; the host is example.invalid, .example or a documentation address."
+
+[[allow]]
+class = "basic-auth-url"
+path = "internal/opsmcp/https_test.go"
+count = 1
+reason = "Synthetic user:password URL that the test feeds to a URL validator to prove userinfo is rejected or redacted; the host is example.invalid, .example or a documentation address."
+
+[[allow]]
+class = "basic-auth-url"
+path = "internal/repositorysource/process_linux_test.go"
+count = 1
+reason = "Synthetic user:password URL that the test feeds to a URL validator to prove userinfo is rejected or redacted; the host is example.invalid, .example or a documentation address."
+
+[[allow]]
+class = "basic-auth-url"
+path = "internal/repositorysource/source_test.go"
+count = 1
+reason = "Synthetic user:password URL that the test feeds to a URL validator to prove userinfo is rejected or redacted; the host is example.invalid, .example or a documentation address."
+
+[[allow]]
+class = "basic-auth-url"
+path = "internal/responsesbridge/transport_test.go"
+count = 1
+reason = "Synthetic user:password URL that the test feeds to a URL validator to prove userinfo is rejected or redacted; the host is example.invalid, .example or a documentation address."
+
+[[allow]]
+class = "basic-auth-url"
+path = "internal/workspace/workspace_test.go"
+count = 1
+reason = "Synthetic user:password URL that the test feeds to a URL validator to prove userinfo is rejected or redacted; the host is example.invalid, .example or a documentation address."
+
+[[allow]]
+class = "basic-auth-url"
+path = "tests/provisioning/test_preflight.py"
+count = 1
+reason = "Synthetic userinfo URL on example.invalid; the preflight test asserts that such a source is refused."
+
+[[allow]]
+class = "bearer"
+path = "cmd/task-ui-bff/access_test.go"
+count = 1
+reason = "Synthetic bearer literal (synthetic-*, wrong or over-long test token) used to test authentication failures; never a deployment credential."
+
+[[allow]]
+class = "bearer"
+path = "internal/mcp/transport_principal_test.go"
+count = 1
+reason = "Synthetic bearer literal (synthetic-*, wrong or over-long test token) used to test authentication failures; never a deployment credential."
+
+[[allow]]
+class = "bearer"
+path = "internal/responsesbridge/handler_test.go"
+count = 1
+reason = "Synthetic bearer literal (synthetic-*, wrong or over-long test token) used to test authentication failures; never a deployment credential."
+
+[[allow]]
+class = "bearer"
+path = "internal/responsesbridge/transport_test.go"
+count = 1
+reason = "Synthetic bearer literal (synthetic-*, wrong or over-long test token) used to test authentication failures; never a deployment credential."
+
+[[allow]]
+class = "home-path"
+path = "deploy/bootstrap/stages/70-connect-webcodex.ps1"
+count = 2
+reason = "Home of the service account of the archived V2 bootstrap (a role name, not a person); the script is frozen and kept for reference."
+
+[[allow]]
+class = "home-path"
+path = "internal/agentd/process_test.go"
+count = 1
+reason = "Synthetic Windows profile path under the user name test, used to test environment handling."
+
+[[allow]]
+class = "home-path"
+path = "internal/codexsession/process_test.go"
+count = 1
+reason = "Synthetic Windows profile path under the user name test, used to test environment handling."
+
+[[allow]]
+class = "home-path"
+path = "scripts/test-check-scripts.sh"
+count = 24
+reason = "Hygiene-checker regression fixtures under the synthetic user name fixture; they prove the checker rejects concrete home and key paths."
+
+[[allow]]
+class = "home-path"
+path = "tests/provisioning/test_preflight.py"
+count = 6
+reason = "Synthetic run-account home (synthetic-run) used by the offline preflight tests, including path-traversal refusal."
+
+[[allow]]
+class = "upid"
+path = "internal/capacity/proxmox_clone_test.go"
+count = 4
+reason = "Synthetic Proxmox task identifiers on the placeholder node pve-node (or a synthetic second node) with counter-style fields, used to test task parsing."
+
+[[allow]]
+class = "upid"
+path = "internal/capacity/proxmox_identity_test.go"
+count = 6
+reason = "Synthetic Proxmox task identifiers on the placeholder node pve-node (or a synthetic second node) with counter-style fields, used to test task parsing."
+
+[[allow]]
+class = "upid"
+path = "internal/capacity/proxmox_test.go"
+count = 1
+reason = "Synthetic Proxmox task identifiers on the placeholder node pve-node (or a synthetic second node) with counter-style fields, used to test task parsing."
+
+[[allow]]
+class = "upid"
+path = "internal/capacity/task_evidence_test.go"
+count = 11
+reason = "Synthetic Proxmox task identifiers on the placeholder node pve-node (or a synthetic second node) with counter-style fields, used to test task parsing."
+
+[[allow]]
+class = "upid"
+path = "internal/capacity/task_identity_redaction_test.go"
+count = 2
+reason = "Synthetic Proxmox task identifiers on the placeholder node pve-node (or a synthetic second node) with counter-style fields, used to test task parsing."
+
+[[allow]]
+class = "upid"
+path = "internal/capacity/unicode_receipt_test.go"
+count = 1
+reason = "Synthetic Proxmox task identifiers on the placeholder node pve-node (or a synthetic second node) with counter-style fields, used to test task parsing."
+
+[[allow]]
+class = "upid"
+path = "internal/orchestrator/proxmox_diagnostic_ledger_test.go"
+count = 1
+reason = "Synthetic Proxmox task identifiers on the placeholder node pve-node (or a synthetic second node) with counter-style fields, used to test task parsing."
+
+[[allow]]
+class = "upid"
+path = "internal/orchestrator/release_admission_test.go"
+count = 4
+reason = "Synthetic Proxmox task identifiers on the placeholder node pve-node (or a synthetic second node) with counter-style fields, used to test task parsing."
+
+[[allow]]
+class = "upid"
+path = "internal/orchestrator/unicode_release_test.go"
+count = 1
+reason = "Synthetic Proxmox task identifiers on the placeholder node pve-node (or a synthetic second node) with counter-style fields, used to test task parsing."
+
+[[allow]]
+class = "upid"
+path = "internal/store/session_issuance_test.go"
+count = 6
+reason = "Synthetic Proxmox task identifiers on the placeholder node pve-node (or a synthetic second node) with counter-style fields, used to test task parsing."
+
+[[allow]]
+class = "upid"
+path = "tests/provisioning/test_dual_site_cli.py"
+count = 1
+reason = "Synthetic Proxmox task identifiers on the placeholder node pve-node, used by offline provisioning tests."
+
+[[allow]]
+class = "upid"
+path = "tests/provisioning/test_s0l_firewall_window.py"
+count = 2
+reason = "Synthetic Proxmox task identifiers on the placeholder node pve-node, used by offline provisioning tests."
+
+[[allow]]
+class = "uuid"
+path = "internal/api/session_account_operator_test.go"
+count = 2
+reason = "One fixed synthetic device-login identifier shared by the login tests; it identifies no real login."
+
+[[allow]]
+class = "uuid"
+path = "internal/codexsession/appserver_login_test.go"
+count = 14
+reason = "One fixed synthetic device-login identifier shared by the login tests; it identifies no real login."
+
+[[allow]]
+class = "uuid"
+path = "internal/sessionaccount/service_test.go"
+count = 1
+reason = "One fixed synthetic device-login identifier shared by the login tests; it identifies no real login."
+
+[[allow]]
+class = "uuid"
+path = "docs/superpowers/plans/2026-09-30-p28-linux-multi-backend-codex-session-control-plane.md"
+count = 1
+reason = "Message-ID inside a public Proxmox mailing-list URL (lore.proxmox.com); a public reference, not a session or tunnel identifier."

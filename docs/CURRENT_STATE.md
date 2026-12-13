@@ -1923,7 +1923,7 @@ does not claim deployment, account isolation, full race acceptance or V3 complet
   MiMo 68-93 s at any level; accuracy equal after reading the answers (the automatic checks mis-scored the
   Chinese answers to two prompts). Max effort gave no accuracy gain.
 - **Full-repository review by codex-a** (read-only, five areas, snapshot of `f8418b1`, outputs under
-  `/srv/agents/codex-review/fullrepo-f8418b1/out/`): area 01 found 6 confirmed issues (2 P1: credential-bearing
+  `<review-output-dir>/fullrepo-f8418b1/out/`): area 01 found 6 confirmed issues (2 P1: credential-bearing
   redirects allow an https-to-http downgrade, the Responses bridge accepts foreign Host/Origin; 4 P2) fixed
   test-first on `agent/fix-api-auth-20261009` (review queued); areas 02-05 are running in order and wait for
   the 5-hour window when needed. Findings are triaged by the orchestrator; PLAUSIBLE ones are not treated as defects.
@@ -2001,7 +2001,7 @@ does not claim deployment, account isolation, full race acceptance or V3 complet
 Recorded by Claude (Opus 5.5) as orchestrator, running inside the development LXC
 (guest `<development-guest>`), from Git, review receipts and lane ledgers read at 02:00-02:30 UTC.
 Detailed lane assignments and delegated decisions live in the handover plan
-(`/srv/handover/current/Plan.md`, outside the repository); this board stays the only
+(`<handover-dir>/Plan.md`, outside the repository); this board stays the only
 status record.
 
 - Remote `main` is still `d6f398b`. Draft PR #16 on the remote is still `f09b6d6`.

@@ -173,8 +173,9 @@ which also lists what must never be committed.
 
 ## Contributing
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before you
-start. Every change passes the merge gate above, and commits are signed.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before you start. Every change passes the
+merge gate above, and every commit uses a GitHub noreply e-mail address.
+[AGENTS.md](AGENTS.md) holds the instructions for the maintainer's coding agents.
 
 ## License
 

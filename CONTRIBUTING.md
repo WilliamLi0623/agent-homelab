@@ -1,85 +1,116 @@
 # Contributing
 
-Start with [AGENTS.md](AGENTS.md), the canonical [current state](docs/CURRENT_STATE.md)
-and [security policy](SECURITY.md). The [public overview](README.md) distinguishes
-implemented source from open deployment gates. Hermes Kanban owns scheduling in
-the selected design; the legacy Controller accepts no new tasks. Preserved
-Controller code, service units and bootstrap scripts are archival, not a path for
-a new installation.
+Agent Homelab is an experimental, single-maintainer project. Issues and pull requests
+are welcome, but there is no support commitment and review happens as time allows.
+Read the [public overview](README.md) and the [security policy](SECURITY.md) first.
+Hermes Kanban owns scheduling in the selected design; preserved legacy Controller
+code, service units and bootstrap scripts are archival, not a path for a new
+installation.
 
-You can build and test source without a private homelab, provider login, personal
-CLI profile or deployment wrapper. Follow the [source bootstrap guide](docs/development/bootstrap.md)
-for prerequisites and the exact merge gate. A source pass does not prove live
-enforcement, authenticated tool use, account isolation or installation readiness.
+You can build and test the source without a homelab, provider login, personal CLI
+profile or deployment wrapper. The [source bootstrap guide](docs/development/bootstrap.md)
+lists the prerequisites. A source pass does not prove live enforcement, authenticated
+tool use, account isolation or installation readiness.
 
-## Roles and scope
+## Contributing from a fork
 
-| Role | Responsibility |
-| --- | --- |
-| Contributor / implementer | Work on one assigned scope in a worktree with one writer; implement, validate and return an exact candidate. |
-| Orchestrator | Assign disjoint surfaces, resolve dependencies, verify handoffs and maintain the canonical board. |
-| Independent reviewer | Review an immutable SHA or range authored by someone else; record findings without editing the candidate. |
-| Verifier / runtime operator | Tie test or installation evidence to the reviewed source and artifact hashes within an explicitly authorized environment. |
-| Owner | Decide architecture, credentials, signing enrollment and permissions; retain final merge, publication and live-operation gates. |
+1. Fork the repository and create a topic branch from `main`.
+2. For behavior changes, add a failing regression test first, then the fix. Run
+   `gofmt` only on the Go files you change.
+3. Run the merge gate from the repository root:
 
-Check the board and existing worktrees before starting a branch or worktree. Use
-the assigned, verified sanitized base; historical local branches and recovery
-refs are not contribution bases. Do not edit another writer's surface or the
-board unless assigned to it. A generic role does not change the deployment's
-[current implementation and reviewer routing](docs/development/codex-reviewer-profiles.md).
-If a required reviewer is unavailable, report the review gate as pending.
+   ```sh
+   go build ./...
+   go vet ./...
+   go test ./... -count=1
+   git diff --check
+   bash scripts/check-public-hygiene.sh
+   python3 -m venv .venv && .venv/bin/pip install --require-hashes -r tests/requirements.txt
+   .venv/bin/python -B scripts/run-python-contracts.py
+   ```
 
-For behavior changes, add a failing regression test first. Format only changed
-Go files you own. For documentation-only changes, review accuracy, relative
-links, placeholders and command availability; no new product tests are needed
-for prose. Run the merge gate and the applicable UI or scripts gates from the
-repository root. Record failures and skips; a focused pass does not waive a
-required check. Commit only the exact task files, never caches or test artifacts.
+   The contract tests need the packages pinned in `tests/requirements.txt`; CI
+   installs them the same way (see [docs/ci.md](docs/ci.md)).
 
-## Credentials, authority and signing
+   UI changes also run `npm --prefix ui ci --no-audit --no-fund`,
+   `npm --prefix ui test -- --run` and `npm --prefix ui run build`. Changes under
+   `scripts/` also run `bash scripts/test-check-scripts.sh`. Linux-only behavior
+   needs a Linux run.
+
+   Local quirks: the `internal/sessionruntime` tests need OpenSSH `ssh-keygen` on
+   `PATH`. Some tests create Unix sockets under the temporary directory, whose path
+   is limited to about 100 bytes, so use a short `TMPDIR` without spaces (for
+   example `TMPDIR=/tmp/ah`, mode 0755) and run with `umask 022`. A failure that
+   names `AF_UNIX path too long` or a missing `ssh-keygen` is an environment
+   problem, not a product failure.
+4. Open a pull request against `main`. Describe the change, the commands you ran
+   and their results, including skips and failures. Keep one topic per pull request.
+
+CI runs on GitHub-hosted runners. For pull requests from forks, a maintainer must
+approve each workflow run before it starts; a maintainer reads the diff first and
+does not approve runs that change `.github/`, `scripts/`, tests or build inputs
+without a review. Until approval the CI check shows as pending, which is expected.
+
+Documentation-only changes need no new tests, but check accuracy, relative links,
+placeholders and that every command you mention exists.
+
+## Commit requirements
+
+CI checks the author and committer address of every commit in a pull request
+(`scripts/check-commit-identity.sh`). Your commits must therefore use your GitHub
+noreply address, which GitHub shows under Settings > Emails when "Keep my email
+addresses private" is on. It has the form of the example below, with your own
+numeric ID and login:
+
+```sh
+git config user.email "12345678+your-login@users.noreply.github.com"
+```
+
+The same check rejects any other e-mail address written in a commit message, so do
+not add `Signed-off-by` or `Co-authored-by` trailers with a personal address. To fix
+existing commits on your own branch, amend or rebase them with the noreply address
+and force-push the branch of your fork.
+
+Signed commits are welcome but not required from outside contributors, and no
+Developer Certificate of Origin sign-off is required. By opening a pull request you
+agree that your contribution is licensed under the repository's [MIT License](LICENSE).
+
+## Credentials and private data
 
 Local synthetic tests need no production or model credentials. Use documentation
 values such as `example.invalid`, `192.0.2.0/24`, `<user>`, `<home>` and
-`<repo-root>`. Keep real topology, credential locations, account emails, tokens
-and device codes out of source, logs, prompts and review records. Report suspected
-leaks privately by location and category under [SECURITY.md](SECURITY.md).
+`<repo-root>`. Keep real topology, credential locations, account e-mails, tokens and
+device codes out of source, logs, commit messages and pull request text. Report
+suspected leaks privately by location and category, as described in
+[SECURITY.md](SECURITY.md).
 
-Where authenticated review is separately authorized, each reviewer uses their
-own authorized identity and independently enrolled credentials. Do not copy an
-author's authentication files, reuse a private host configuration, swap accounts
-or resume another identity's thread. Separate profile homes under the same Unix
-UID separate sessions and configuration; they do **not** isolate Unix authority.
-An owner must establish and verify any required OS permission boundary separately.
-This guide does not change sudo, accounts, credentials, hooks or permissions.
+## Maintainer and agent workflow
 
-Before committing, arrange signing enrollment with the repository owner. Each
-contributor needs an owner-approved signer and their own verified GitHub noreply
-author/committer identity. The existing deployment retains its configured signer,
-identity and no-bypass hooks; a new contributor must not substitute a key or
-disable signing there. Do not copy private keys or rewrite retained commits to
-satisfy enrollment. See [commit signing](docs/development/git-signing.md) for the
-deployment's rules and the distinction between local verification and GitHub's
-Verified label. Missing enrollment is a commit gate, not a build prerequisite.
+The maintainer develops this project with several AI coding agents.
+[AGENTS.md](AGENTS.md) is their working instruction file and the
+[project board](docs/CURRENT_STATE.md) records the maintainer's status, decisions and
+open gates. Outside contributors do not need either to submit a pull request; they
+explain why some documents read like internal records.
 
-## Review and handoff
+Inside that workflow the roles are:
 
-Freeze the candidate before independent review. Supply the full base and commit
-SHAs, scope, changed files, commands, exit codes, environment and known gaps. A
-branch name alone is not reviewable. If uncommitted input is explicitly part of
-a review, also pin the staged/working diff and file hashes; the final committed
-candidate still needs review. Keep the input stable throughout review. A changed
-candidate requires a new review; an earlier verdict does not follow later edits.
+| Role | Responsibility |
+| --- | --- |
+| Implementer | Works on one assigned scope in its own worktree, one writer per surface; implements, validates and returns an exact candidate commit. |
+| Orchestrator | Assigns disjoint surfaces, resolves dependencies, verifies handoffs and maintains the board. |
+| Independent reviewer | Reviews an immutable SHA or range authored by someone else and records findings without editing the candidate. |
+| Verifier / runtime operator | Ties test or installation evidence to the reviewed source and artifact hashes within an explicitly authorized environment. |
+| Owner | Decides architecture, credentials and permissions; keeps the final merge, publication and live-operation gates. |
 
-Reviewers inspect without editing the primary tree. Tests that write files run
-in a separate scratch copy of the exact candidate. Independent review is a
-different person or agent from the author, not the author rerunning checks under
-another profile. Use the handoff, review and verification formats in
-[AGENTS.md](AGENTS.md), including `REVIEW_TARGET`, `VERDICT`, blocking findings,
-test gaps and the next action. P0/P1 findings, violated invariants and failed
-mandatory gates block integration. Unavailable evidence remains pending.
+Candidates are frozen before review: a review names the full base and commit SHAs,
+scope, changed files, commands, exit codes, environment and known gaps. A changed
+candidate needs a new review. Reviewers do not edit the primary tree, and tests that
+write files run in a separate scratch copy. P0/P1 findings, violated invariants and
+failed mandatory gates block integration; unavailable evidence stays pending. The
+handoff, review and verification formats are in [AGENTS.md](AGENTS.md). Maintainer
+commits additionally use the deployment's configured signer and noreply identity, as
+described in [commit signing](docs/development/git-signing.md).
 
-Return the immutable commit and sanitized evidence to the orchestrator, with a
-clean task worktree. The orchestrator verifies it and updates the board. Passing
-source checks or receiving review approval grants no publication or deployment
-authority; the [release checklist](docs/release-checklist.md) records the separate
-evidence and owner gates.
+Passing source checks or receiving review approval grants no publication or
+deployment authority; the [release checklist](docs/release-checklist.md) records the
+separate evidence and owner gates.

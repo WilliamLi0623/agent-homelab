@@ -145,8 +145,8 @@ run from the repository root with:
 
 ```sh
 export GOFLAGS=-mod=readonly GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local
-export GOMODCACHE=/home/dev/jobs/.gomod GOCACHE=/home/dev/jobs/.gocache
-export TMPDIR=/home/dev/jobs/.tmp-w9fix GOTMPDIR=/home/dev/jobs/.tmp-w9fix
+export GOMODCACHE=/home/<user>/jobs/.gomod GOCACHE=/home/<user>/jobs/.gocache
+export TMPDIR=/home/<user>/jobs/.tmp-w9fix GOTMPDIR=/home/<user>/jobs/.tmp-w9fix
 export PYTHONDONTWRITEBYTECODE=1
 ```
 

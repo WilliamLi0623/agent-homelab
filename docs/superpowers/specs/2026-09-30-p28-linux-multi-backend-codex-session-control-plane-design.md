@@ -1,6 +1,6 @@
 # P28 Linux multi-backend Codex session control plane
 
-> **REFERENCE_ONLY — design authority (2026-10-04 audit).** This spec remains the authority for Session identity/epoch/safety contracts. It is not an execution plan: status, sequencing and ownership live in [docs/execution/MASTER_PLAN.md](../../execution/MASTER_PLAN.md).
+> **REFERENCE_ONLY — design authority (2026-10-04 audit).** This spec remains the authority for Session identity/epoch/safety contracts. It is not an execution plan: status, sequencing and ownership live in the project board, [docs/CURRENT_STATE.md](../../CURRENT_STATE.md).
 
 **Status:** approved replacement design baseline from the user's P28 plan.
 **Scope:** Linux/Proxmox homelab; Windows is a browser client only.
