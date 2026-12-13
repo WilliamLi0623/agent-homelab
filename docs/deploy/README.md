@@ -9,8 +9,9 @@ Proxmox VE host. The playbooks live in [`deploy/ansible`](../../deploy/ansible).
 > On 2026-12-13 an operator ran the guide literally, as an outside deployer,
 > against a freshly installed, nested Proxmox VE 9.3.1 (a throwaway VM, since
 > destroyed), at commit `3e163c53`. A stranger could not deploy with the guide
-> as it was: 13 defects stopped the run, and 7 setup steps were missing from
-> the guide. With local workarounds for them, these stages reached PASS:
+> as it was: 13 defects stopped the run, `verify.yml` reported a false PASS
+> (it silently dropped every K3s and Controller check), and 7 setup steps were
+> missing from the guide. With local workarounds for them, these stages reached PASS:
 > prerequisites and the Controller's token, both persistent guests, K3s with
 > Kueue, the build, the worker image (Gate G passed), the worker template,
 > the Controller stack, `verify.yml` (all rows PASS), a template upgrade, and a
@@ -23,7 +24,7 @@ Proxmox VE host. The playbooks live in [`deploy/ansible`](../../deploy/ansible).
 > **This version contains the fixes for every finding of that run** (the
 > workarounds, or root-cause fixes where a workaround was only minimal) and
 > the missing setup steps (below). It has been checked by lint, the offline
-> contract tests (98 planted defects), local runs and a scratch harness
+> contract tests (123 planted defects), local runs and a scratch harness
 > (mock Proxmox API, fake `pct`/`debugfs`). **A confirmation run of this fixed
 > tree against a real Proxmox VE is still pending**; until it has run, treat
 > every stage as "fixed but not re-run".
@@ -158,7 +159,17 @@ something it did not create:
       TLS switch in the example inventory, and the Controller token in the
       example vault;
     - a bare size as the API path's root disk, and a playbook-level `when:`
-      that uses a role default.
+      that uses a role default;
+    - disabled TLS verification in a command or environment (`curl -k`,
+      `wget --no-check-certificate`, `http.sslVerify=false`,
+      `GIT_SSL_NO_VERIFY`, `PYTHONHTTPSVERIFY=0`, `verify=False`,
+      `validate_certs: false`), and disabled SSH host-key checking
+      (`host_key_checking = False`, `StrictHostKeyChecking=no`,
+      `UserKnownHostsFile=/dev/null`);
+    - the reviewed structure of logic only the harness can run: the
+      verification gate, attempt directories (unique names, exclusive
+      creation, reuse only through a receipt of the same inputs), the queue
+      change detection and the CA fetch's preconditions.
   - It cannot see what a program does once it runs, nor code that arrives
     through an installed collection or package.
 - **Nothing existing is rewritten in Proxmox access control.** Roles, the
@@ -220,7 +231,7 @@ something it did not create:
 | Network | One bridge. The two persistent guests get fixed addresses; the template and every worker take an address by **DHCP** on that bridge. The Controller must reach the Proxmox API (8006) and the K3s API (6443); workers must reach the K3s API. |
 | Outbound internet | Control node: the Python package index, Ansible Galaxy, GitHub releases (K3s, Kueue, cloudflared), the Go module proxy and the npm registry (build), the Go download site (with `homelab_go_install`), the Linux kernel archive (Git release and its signing key, worker image). Guests: the Ubuntu package mirrors (apt). Workers need no internet for the image (it is preloaded). |
 | Container template | An Ubuntu standard container template on a storage with `vztmpl` content (the example names 24.04; the reference deployment runs 26.04). |
-| Control node | Linux with Python 3.11 or newer, `git`, and SSH as root to the Proxmox host with a key and a pinned host key (below). For builds: Go 1.27.5 (or `homelab_go_install`, with `homelab_go_tarball_sha256` set to the published sha256 of `go1.27.5.linux-amd64.tar.gz`, `174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91` on the Go download page) and Node.js 22 with npm. For the worker image: `bwrap`, `gpg`/`gpgv`, `xz`, `taskset`, and the base image (below). |
+| Control node | Linux with Python 3.12 or newer (the pinned ansible-core 2.21.7 requires it; `make venv` refuses an older one), `git`, and SSH as root to the Proxmox host with a key and a pinned host key (below). For builds: Go 1.27.5 (or `homelab_go_install`, with `homelab_go_tarball_sha256` set to the published sha256 of `go1.27.5.linux-amd64.tar.gz`, `174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91` on the Go download page) and Node.js 22 with npm. For the worker image: `bwrap`, `gpg`/`gpgv`, `xz`, `taskset`, and the base image (below). |
 | Operator credential | An administrator's Proxmox API token for Ansible itself (below). It is used only by the playbooks, never by the Controller. Privileged containers cannot be created with any API token (see "Guests"). |
 | Model provider | A Chat Completions endpoint that serves the model id `glm-5.3-flash`, and its API key. That is the single-provider route `cmd/controller` accepts. |
 
@@ -302,8 +313,20 @@ the control node does not trust, so name that CA's file:
   over the SSH connection whose host key you pinned (step 6), never over
   the unverified API connection, and print its sha256.
 - Compare that sha256 with `sha256sum /etc/pve/pve-root-ca.pem` on the
-  node's console once. The file is never overwritten; to replace it,
-  move it away by hand.
+  node's console once, and record it in `homelab_pve_ca_sha256`: every later
+  run then requires the CA file to match it and stops otherwise. The file is
+  never overwritten; to replace it, move it away by hand.
+- **The trust chain, plainly.** TLS verification proves only that the API
+  presents a certificate issued by the CA in that file. The file is as
+  trustworthy as the way you got it: the fetch uses the SSH connection to the
+  node, so it is sound only if you verified the node's SSH host key out of
+  band once (preparation step 6), or compared the CA's sha256 with the
+  console and pinned it. Without either, verification only proves
+  consistency with whatever was fetched. The fetch therefore refuses to run
+  when SSH host-key checking is off in effect: `host_key_checking`,
+  `ANSIBLE_HOST_KEY_CHECKING`, the node's `ansible_*host_key_checking`, and
+  `StrictHostKeyChecking=no`/`accept-new` or `UserKnownHostsFile=/dev/null`
+  in its ssh arguments.
 - Or copy the file yourself (`scp root@<node>:/etc/pve/pve-root-ca.pem
   inventory/<site>/pve-root-ca.crt`, same comparison) and leave
   `homelab_pve_ca_fetch` off.
@@ -446,9 +469,13 @@ private, and keep the Proxmox API reachable only from where it must be.
   nothing.
 - Known, without effect in the test run: K3s 1.37 also ships a packaged
   `helm-install-gateway-api-crd` Job that stays Pending on the tainted
-  server (the renderer does not cover it), and a cloned worker's agent logs
-  `failed to retag images ... can't cast reference.canonicalReference to
-  NamedTagged` for the digest name while both names are present.
+  server (the renderer does not cover it). Workers carry no taint, so it will
+  schedule onto the first worker clone that joins: it pulls its image there,
+  shares the worker with the task's Job, and starts again on the next clone
+  after that worker is destroyed. It blocks nothing, but expect it in
+  `kubectl get pods -A` during the first task. A cloned worker's agent also
+  logs `failed to retag images ... can't cast reference.canonicalReference
+  to NamedTagged` for the digest name while both names are present.
 
 ## The worker base image
 
@@ -493,9 +520,18 @@ tar -xOf /srv/codex-images/worker-base.tar index.json # manifests[0].digest: hom
 
 `docker build` and then `docker save` (Docker 25 or newer writes an OCI
 layout) work as well. Set `homelab_worker_image_base_layers` to the number of
-layers of that manifest. **The digest of `node:20-bookworm` is not given
-here**: it changes with every rebuild of that image, and it could not be
-verified offline when this guide was written; record the one you verified.
+layers of that manifest.
+
+**The digest of `node:20-bookworm` is not given here**: it changes with every
+rebuild of that image, and it could not be verified offline when this guide
+was written. Record the index digest that `skopeo inspect --raw ... |
+sha256sum` prints, and compare it with the digest that the Docker official
+images' `repo-info` repository lists for `node:20-bookworm` on the same day
+(`repos/node/remote/20-bookworm.md`). Use the image only when both agree,
+write the digest into your site notes next to
+`homelab_worker_image_base_sha256`, and pin `@openai/codex@<version>`. The
+Codex CLI layer is a supply-chain input **without a hash pin**: that npm
+install relies on the registry's integrity data.
 The optional layer-by-layer comparison with a previous image
 (`homelab_worker_image_control_archive`) assumes the reference deployment's
 12-layer base; leave it empty for any other base.
@@ -552,9 +588,12 @@ shows what the inventory names. Times are from the nested test run.
    `codex-agentd` from one exported Git tree into
    `<artifact root>/<tree>/` and writes the **release receipt**
    `<private dir>/release-receipt.json`. Every later playbook takes
-   `homelab_release_tree` from that receipt; you never copy the tree by hand
-   (set `homelab_release_tree` only to roll back). Steps 4-7 together are
-   `site.yml`.
+   `homelab_release_tree` from that receipt and prints the tree it uses
+   (with a warning when an explicit `homelab_release_tree` differs from the
+   receipt); you never copy the tree by hand (set `homelab_release_tree`
+   only to roll back). The receipt is read on the control node, so with a
+   separate build host set `homelab_release_tree` explicitly. Steps 4-7
+   together are `site.yml`.
 8. **Worker image.** Make the base image (above), clone the mirror bare
    (`git clone --bare <this repository> /srv/codex-mirror/agent-homelab.git`,
    then read its `git -C <mirror> rev-parse refs/heads/main` into
@@ -579,8 +618,12 @@ shows what the inventory names. Times are from the nested test run.
     many were expected (26: 6 Proxmox, 13 K3s, 7 Controller). A check that
     did not run is a FAIL. To leave a component out deliberately (for
     example before step 10), pass
-    `-e '{"homelab_verify_skip": ["controller"]}'`; it is then reported as
-    SKIPPED, never as PASS.
+    `-e '{"homelab_verify_skip": ["controller"]}'` (a list; `k3s` and
+    `controller` only); it is then reported as SKIPPED, never as PASS.
+    The run ends with `VERIFIED: N of N expected checks ran, all PASS`, or
+    fails with `NOT VERIFIED`: `--limit` is refused, and a tag selection or
+    `--start-at-task` that skips the report fails the final gate. **A run
+    that does not end with the `VERIFIED` line is not a verification.**
 12. **First test task** (optional; not exercised yet). Open intake with
     `controller.yml --tags intake -e homelab_controller_intake_paused=false`,
     then run
@@ -630,7 +673,7 @@ would do (as a change) instead of failing:
 
 | Playbook | What `--check --diff` shows |
 | --- | --- |
-| `proxmox.yml` | In apply mode, the list of what an apply run would create (pool, roles, user and token, ACL entries), reported as a change; nothing is sent. |
+| `proxmox.yml` | In apply mode, the list of what an apply run would create (pool, roles, user and token, ACL entries), reported as a change; nothing is sent. Needs the CA file: on a fresh control node check mode stops with that reason (it does not write the file); run once without `--check` first, or copy it by hand. |
 | `guests.yml` | Guests that would be created; existing guests are checked. |
 | `k3s-server.yml` | On a guest without K3s: one "would install K3s ..." change, and nothing that needs the binary or the API. With K3s running: the real differences, and the queues only once the Kueue API exists. |
 | `build.yml` | A complete build of this tree: nothing to do. Otherwise: "would build tree ...". |
@@ -646,7 +689,10 @@ Every stage can be rerun after a failure; nothing has to be deleted by hand:
 - `build.yml` builds each attempt into a new work directory and a staging
   directory that becomes `<artifact root>/<tree>/` only after its manifest is
   written. An interrupted attempt is left as it is; the next run starts a new
-  one.
+  one. Attempt names carry a timestamp and a random suffix and are created
+  with an exclusive `mkdir`, so a name never comes back, even after you
+  removed directories by hand, and nothing of an interrupted attempt can be
+  published.
 - `worker-image.yml` keeps one work directory per set of inputs. Every step
   (Git build, Git layer, worker layer, derived image) writes into its own
   numbered attempt directory and is finished only when its completion
@@ -654,7 +700,8 @@ Every stage can be rerun after a failure; nothing has to be deleted by hand:
   that produced the output. A rerun reuses finished steps and starts an
   unfinished one in a new directory; the tools themselves write to a
   `.pending` name and link the output only after their checks. The build
-  root and the gate's rootfs work the same way.
+  root and the gate's rootfs work the same way. Every run prints how many
+  unfinished attempt directories it found (kept, never deleted).
 - On the K3s server, the preload archive is exported to a pending name and
   becomes `worker-image-pinned.tar` only after its check passed.
 - Abandoned attempt directories are never deleted by the playbooks; remove
@@ -800,7 +847,7 @@ The domain logic stays in the tools: `worker_image_rootfs.py`,
 - `tests/provisioning/test_ansible_deploy.py` (registered in
   `scripts/run-python-contracts.py`) runs the safety policy in
   `tests/provisioning/ansible_policy.py` (standard library and PyYAML only)
-  on the tree and on 98 planted defects; each must be found for its reason.
+  on the tree and on 123 planted defects; each must be found for its reason.
 - It also checks the Controller's templates against start-up rules read from
   the binaries' source, and holds the playbooks to the fixes of the
   2026-12-13 test run (one test per finding).
