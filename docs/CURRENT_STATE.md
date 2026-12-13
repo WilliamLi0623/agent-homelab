@@ -1,5 +1,165 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-12-13
+
+Recorded by the orchestrator on 2026-12-13 from the owner's instructions in
+session and from the operator and implementation sessions' reports; not fresh
+GitHub verification. It supersedes conflicting current-status statements in
+earlier checkpoints, which retain the history. Review, CI and owner-only gates
+remain in force.
+
+### Controller: first end-to-end task
+
+- 2026-12-07/08: the Controller, the MCP gateway and the UI backend were
+  installed from `main` at `40be8b4` (clean shutdown, stricter start-up checks,
+  `KillMode=mixed`). A worker image built from that tree was activated (template
+  disk copy, pointer switch, Controller image by digest). The owner had approved
+  decisions D1-D6 of the worker image procedure.
+- 2026-12-11: the UI backend became reachable through the existing tunnel behind
+  Cloudflare Access (the owner chose Access; #221). UI audit fixes merged (#220).
+  All three binaries were installed from `1517911` (#222: typed setup-failure
+  detail, tool preflight in agentd, checkout optimisation, `-self-test-source`).
+- 2026-12-11: intake was opened on the owner's instruction, and the owner
+  delegated the first test task's submission to the orchestrator. Every
+  platform-side acceptance cell passed (clone with the Controller's token, image
+  imported at first boot, agentd receipt, release and verified stop, exact
+  platform effects, no UNKNOWN), but the task FAILED at setup inside the worker:
+  the image's Git (2.39) lacks `--attr-source`, which is required because the
+  pinned tree has a `.gitattributes`, and agentd discarded the error. The
+  mid-run Controller restart cell was not observed.
+- The fix: #222 surfaces the error and adds the preflight; #223 revises the image
+  procedure (Git 2.56.1 built from the signed upstream tarball as its own layer,
+  and a mandatory in-image gate); #226 adds the image tools to the repository
+  (`tools/provisioning/worker_image_*.py`, including a root-filesystem assembler
+  confined to its output directory). The owner approved D7-D13 on 2026-12-12.
+- 2026-12-12: the image was rebuilt and activated per the procedure: build
+  commit `1517911`, 14 layers, in-image gate G0-G7 passed offline including a
+  real source checkout; intake was paused first; a mount inspection confirmed
+  the old Git files are hidden; new template disk copy, pointer switch,
+  Controller image by digest. No rollback; nothing deleted.
+- 2026-12-12: on the owner's instruction ("open intake") the second test task
+  SUCCEEDED. All cells were observed and passed, including setup inside the
+  worker, the model call on the fixed route, the mandatory mid-run Controller
+  restart with durable state intact, validation, release and verified stop.
+  Submission to release took about 2 minutes 17 seconds.
+- Intake has stayed open since. Only clients on the Controller guest can reach
+  it; the MCP tunnel is gone (see Publication).
+- On the owner's instruction, the previous template disks were moved to the
+  pool with hash verification (2026-12-11 and 2026-12-13). Only the current disk
+  remains on the template's storage.
+
+Open findings from the successful run:
+
+- (a) State lag: while the worker runs, the API and store show the task PLANNED
+  and the attempt CREATED; all state events are written in one burst after
+  completion. To be fixed before the scheduler is connected.
+- (b) Pull race: the kubelet attempts two image pulls before the first-boot
+  import finishes (refused, then "already present").
+
+### Owner decisions in this period (in translation)
+
+| Date | Decision |
+| --- | --- |
+| 2026-12-11 | "For now no other client": in service only the scheduler (Hermes) may create Controller tasks; the task console is for viewing and diagnosis; test submissions on the guest need the owner's go each time. This answers the long-open question in earlier checkpoints about clients other than Hermes. |
+| 2026-12-12 | Publish this repository as it is ("publish directly"), accepting the exposures the audit listed. |
+| 2026-12-12 | CI on GitHub-hosted runners only; the self-hosted runner's code stays in the repository. |
+| 2026-12-12 | The AGENTS.md rewordings ("change as recommended"). |
+| 2026-12-12 | One commit on `main` after the 2026-10-05 adoption carries a non-noreply address and is accepted as public history. AGENTS.md refers to this board for it. |
+| 2026-12-13 | Advance authorization for the orchestrator to change the repository's visibility. |
+| 2026-12-13 | Go toolchain: move to the latest supported release (in progress, see Open items). |
+
+### Publication
+
+- Pre-publication audit (2026-12-11): the tip of `main` was clean, but
+  pull-request refs and unreachable objects on the hosting service still expose
+  the pre-2026-10-05 history, one commit on `main` has a non-noreply address,
+  and a self-hosted runner on a public repository would let fork pull requests
+  execute code. The owner chose to publish the existing repository and accept
+  the first two; removing the third was made a precondition.
+- #228 moved CI to GitHub-hosted runners only, after three review rounds and a
+  second independent reviewer who found three more blockers (Go missing in the
+  Python jobs, a whitespace variant of an always-true condition, a red test).
+  Finding recorded: the old trusted-actor gate was a block scalar whose trailing
+  newline made the condition always true, so it never restricted anything; all
+  earlier runs were the owner's. The first hosted run: 13 jobs green, about 6
+  minutes wall time (36-40 minutes on the self-hosted runner).
+- Self-hosted runner (supersedes every earlier statement that the runner is in
+  service, the baseline 17/18 plans and #214's pending guest deployment, which
+  is moot for this repository): the registration was removed from the
+  repository (0 runners); the host reset timer and the runner unit are stopped
+  and disabled; the runner guest, its baseline snapshot and the code are kept.
+  `deploy/runner/` and its tests stay; its workflows are preserved under
+  `deploy/runner/workflows/` for private repositories.
+- #229 added the pre-publication documents and the tree scanner
+  (`tools/publish/verify_tree.py`).
+- 2026-12-13: the visibility was changed to public after a read-back of the
+  preconditions: hosted CI green on `main`, 0 runners, no `pull_request_target`
+  on `main`, tree scan clean except references to unpublished commits.
+  Enabled right after and read back: private vulnerability reporting; approval
+  required for workflow runs of all external contributors; only GitHub-owned
+  actions, pinned by SHA; read-only default token; secret scanning with push
+  protection (0 alerts); Dependabot alerts and security updates; the existing
+  ruleset on `main` (no deletion, no force-push, required check).
+- Remote branches were reduced to `main` plus the branches of open pull
+  requests. Local backup refs and one verified bundle hold the deleted unmerged
+  tips; the bundle also exists on the pool.
+- The secure MCP tunnel that served the retired ChatGPT entry: its identifier is
+  in published history. The owner deleted the tunnel and revoked its key on the
+  provider side; the tunnel unit on the Controller guest is disabled. This is
+  consistent with the 2026-12-11 client decision.
+
+### After publication
+
+- Dependabot raised 12 alerts (UI build and test tooling: vite, vitest,
+  source-map-js; and `golang.org/x/net`). Its pull requests fail the
+  commit-identity rule by design; maintainers apply the updates in their own
+  signed commits. #235 resolved the nine UI alerts and replaced `latest` ranges
+  by exact versions. Three medium alerts for `golang.org/x/net` remain; the
+  affected packages are not imported; the toolchain change below resolves them.
+- #234 added the Ansible deployment (`deploy/ansible/`, `docs/deploy/README.md`)
+  after four review rounds. Safety model: no deletion, no adoption, an identity
+  check per run, create-if-absent tokens and roles. It is validated by lint,
+  contract tests, local runs and a mock Proxmox API only. A from-scratch test in
+  a nested Proxmox VM was approved by the owner on 2026-12-13 and is in progress;
+  its result is not part of this checkpoint.
+- Hosted CI flakes, each passed on rerun (OPEN): Python group 1 "leaked
+  descendants at task exit" with all tasks passing;
+  `TestX4NativePreflightAndPollBound`; `TestW3ForkChainQuiescence`.
+
+### Open items
+
+- Go toolchain: the owner decided to move from 1.24.11 to the latest supported
+  release together with `golang.org/x/net` v0.55.0. The change is in progress
+  and not merged. The deployed binaries and the worker image were built with
+  1.24.11 and stay valid; the build guest needs the new toolchain before the
+  next build; the worker image procedure's toolchain check and the image hashes
+  change at the next rebuild.
+- The state lag during a run (finding (a)) and the pull race (finding (b)).
+- Scheduler (Hermes) connection: not started. Still required before it:
+  per-principal task ownership, lookup by submission key and rate limits in the
+  Controller (as recorded in the earlier checkpoint); the state-lag fix; making
+  the "only the scheduler may create tasks" decision a technical control (the
+  console read-only for creation); the card-to-task mapping design, still a
+  draft for owner review; how the scheduler guest reaches the gateway.
+- G8 from the 2026-12-05 checkpoints: item (1), the tunnel ingress, is closed in
+  substance: it was read from the connector's configuration and then confirmed
+  by the owner's Access setup (one public hostname to the UI backend's loopback
+  port, catch-all 404). Item (2), the credential inventory (who outside the
+  guest holds a credential that can create tasks), is still OPEN with the owner.
+- The owner's browser check of the localised console (layout and glyphs) and of
+  the Access login: OPEN.
+- Reviewer route: the external reviewer guest's login is revoked. Reviews since
+  2026-12-09 were done by fresh non-author Claude Opus sessions, an
+  owner-approved substitute. OPEN until the owner signs in again.
+- Follow-ups not started: the remaining audits (provisioning scripts, test
+  suite); the three P2s of #222; the durable cluster DNS addon rollout (#196);
+  an immutability guard for the settlement and closure audit events; the
+  Dependabot policy (keep, precise exception, or alerts only), an owner
+  decision; deletion of old workflow run logs (90-day retention), an owner
+  decision.
+- AGENTS.md still names local `replay/*` and `pub/*` recovery refs; those refs
+  now exist only in the backup bundle (documentation follow-up).
+
 ## Checkpoint: 2026-12-05 (after the redeploy)
 
 Recorded by the orchestrator later on 2026-12-05 from the owner's instructions
