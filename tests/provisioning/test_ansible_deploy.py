@@ -1,12 +1,22 @@
-"""Offline contracts of deploy/ansible: no network, no Ansible, no live system.
+"""Offline contracts of deploy/ansible: no network, no live system.
 
 The safety policy (tests/provisioning/ansible_policy.py, standard library and
 PyYAML only) runs on the real tree and must find nothing; it also runs on
 copies with planted defects and must find each of them. Static checks hold
 the Controller's templates to the binaries' start-up rules, read from their
-source. When Jinja2 is importable, the templates are also rendered and the
-results checked; without it (the CI environment pins PyYAML only) only those
-rendering tests skip, never a safety test.
+source, and hold the playbooks to the fixes of the 2026-12-13 scratch
+deployment (one test per finding, named after it).
+
+Two groups need more than PyYAML and skip with a message otherwise (the CI
+environment pins PyYAML only; a skip is never a safety test):
+- RenderedController renders the Controller's templates with plain Jinja2;
+- AnsibleRendering is HARNESS-ONLY: it renders the playbooks' own Jinja
+  expressions with the installed ansible-core (run it from the venv of
+  deploy/ansible/requirements-control.txt, ansible-core 2.21.7), because the
+  escape handling it guards against is ansible-core's, and a pure-Python
+  imitation of it would not be honest; the pure-Python policy instead bans
+  every backslash inside Jinja expressions. CollectionArguments also needs
+  community.proxmox (ANSIBLE_COLLECTIONS_PATH or deploy/ansible/.collections).
 """
 import hashlib
 import json
@@ -26,12 +36,25 @@ try:
 except ImportError:
     jinja2 = None
 
+try:
+    from ansible.parsing.dataloader import DataLoader
+    from ansible.template import Templar, trust_as_template
+except ImportError:
+    Templar = None
+
+import base64
+import importlib.util
+import io
+import os
+import tarfile
+
 
 ROOT = Path(__file__).resolve().parents[2]
 ANSIBLE = ROOT / "deploy/ansible"
 ROLES = ANSIBLE / "roles"
 EXAMPLE = ANSIBLE / "inventory/example"
 load = ansible_policy.load
+flat = ansible_policy.flat
 
 
 def task(text, indent=0):
@@ -448,6 +471,116 @@ PLANTED = [
      'vault_homelab_gateway_token: "<random-token-at-least-32-characters-c>"',
      # A non-placeholder value, built at run time (a synthetic, low-entropy string).
      'vault_homelab_gateway_token: "' + "planted" * 5 + '"'),
+    # The 2026-12-13 scratch deployment's findings (one planted defect per rule).
+    ("backslash escape in a folded split", "roles/controller/tasks/verify.yml",
+     ".split(homelab_nul)", ".split('\\x00')"),
+    ("escaped regex in a condition", "roles/k3s_server/tasks/main.yml",
+     "match('^v1[.][0-9]+[.][0-9]+[+]k3s[0-9]+$')", "match('^v1\\.[0-9]+\\.[0-9]+\\+k3s[0-9]+$')"),
+    ("backslash in a template expression", "roles/controller/templates/mcp-gateway.env.j2", None,
+     "# {{ 'a' ~ '\\n' }}\n"),
+    ("YAML-escaped backslash that reaches Jinja", "roles/controller/tasks/config.yml", None, task("""
+- name: Planted
+  ansible.builtin.set_fact:
+    homelab_planted: "{{ 'a.b' | regex_search('a\\\\.b') }}\"""")),
+    ("splitlines replaced by a split on an escaped newline", "roles/worker_template/tasks/upgrade.yml",
+     "(homelab_up_conf_raw.content | b64decode).splitlines()", "(homelab_up_conf_raw.content | b64decode).split('\\n')"),
+    ("validate_certs false", "roles/proxmox_prereqs/tasks/main.yml",
+     "    validate_certs: true\n    ca_path", "    validate_certs: false\n    ca_path"),
+    ("Proxmox module without ca_path", "roles/verify/tasks/api.yml",
+     '    ca_path: "{{ homelab_pve_ca_file | default(omit, true) }}"\n', ""),
+    ("TLS switch in the example", "inventory/example/group_vars/all/main.yml", None,
+     "homelab_pve_validate_certs: false\n"),
+    ("Controller token in the example vault", "inventory/example/group_vars/all/vault.example.yml", None,
+     'vault_homelab_pve_controller_token: "<controller-token>"\n'),
+    ("bare disk size on the API path", "roles/guest/tasks/api_create.yml",
+     'disk: "{{ homelab_pve_storage }}:{{ homelab_identity_guest.disk_gib | int }}"',
+     'disk: "{{ homelab_identity_guest.disk_gib | string }}"'),
+    ("role default in a play-level when", "controller.yml",
+     "        tasks_from: controller_token.yml\n",
+     "        tasks_from: controller_token.yml\n      when: homelab_k3s_issue_controller_token | bool\n"),
+    # Review RV-ansiblefix (NB-1, NB-2, NB-3, NB-5, NB-6 and the reviewer's missed defects).
+    ("curl -k in argv", "roles/k3s_server/tasks/main.yml", None, task("""
+- name: Planted
+  ansible.builtin.command:
+    argv: [curl, -k, -o, /root/planted, "https://192.0.2.10:8006/pve-root-ca.pem"]
+  changed_when: true""")),
+    ("curl --insecure in a shell", "roles/homelab_common/tasks/pve_ca.yml", None, task("""
+- name: Planted
+  ansible.builtin.shell:
+    cmd: set -o pipefail; curl --insecure -s https://192.0.2.10:8006/ | head -1
+    executable: /bin/bash
+  changed_when: false""")),
+    ("wget --no-check-certificate", "roles/k3s_server/tasks/main.yml", None, task("""
+- name: Planted
+  ansible.builtin.command:
+    argv: [wget, --no-check-certificate, -O, /root/planted, "https://192.0.2.10/x"]
+  changed_when: true""")),
+    ("git http.sslVerify false", "roles/build_artifacts/tasks/main.yml", None, task("""
+- name: Planted
+  ansible.builtin.command:
+    argv: [git, -c, http.sslVerify=false, -C, /tmp, fetch]
+  changed_when: true""")),
+    ("GIT_SSL_NO_VERIFY in the environment", "roles/build_artifacts/tasks/main.yml", None, task("""
+- name: Planted
+  ansible.builtin.command:
+    argv: [git, -C, /tmp, fetch]
+  environment:
+    GIT_SSL_NO_VERIFY: "1"
+  changed_when: true""")),
+    ("PYTHONHTTPSVERIFY=0 in the environment", "roles/worker_image/tasks/build.yml", None, task("""
+- name: Planted
+  ansible.builtin.command:
+    argv: [python3, -I, /tmp/planted.py]
+  environment:
+    PYTHONHTTPSVERIFY: "0"
+  changed_when: true""")),
+    ("get_url with validate_certs no", "roles/k3s_server/tasks/main.yml", None, task("""
+- name: Planted
+  ansible.builtin.get_url:
+    url: https://github.com/example/planted
+    dest: /root/planted
+    checksum: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    mode: "0600"
+    validate_certs: no""")),
+    ("host_key_checking off in ansible.cfg", "ansible.cfg", "[defaults]\n", "[defaults]\nhost_key_checking = False\n"),
+    ("StrictHostKeyChecking=no in the inventory", "inventory/example/hosts.yml",
+     "          ansible_user: root", "          ansible_user: root\n          ansible_ssh_common_args: -o StrictHostKeyChecking=no"),
+    ("UserKnownHostsFile=/dev/null in the inventory", "inventory/example/hosts.yml",
+     "          ansible_user: root", "          ansible_user: root\n          ansible_ssh_common_args: -o UserKnownHostsFile=/dev/null"),
+    ("host-key checking variable off in group_vars", "inventory/example/group_vars/all/main.yml", None,
+     "ansible_host_key_checking: false\n"),
+    ("CA fetch without the host-key assert", "roles/homelab_common/tasks/pve_ca.yml",
+     "      - lookup('ansible.builtin.config', 'HOST_KEY_CHECKING') | bool\n", ""),
+    ("CA fetch even when the file exists", "roles/homelab_common/tasks/pve_ca.yml",
+     "    - not homelab_pve_ca_stat.stat.exists\n", ""),
+    ("CA pin not compared", "roles/homelab_common/tasks/pve_ca.yml",
+     "homelab_pve_ca_hash.stat.checksum == homelab_pve_ca_sha256 | lower", "true"),
+    ("missing rows FAIL only when none ran", "roles/verify/tasks/report.yml",
+     "  when: item.ran != item.expected", "  when: item.ran == 0"),
+    ("report included dynamically", "verify.yml",
+     "    - name: PASS/FAIL table\n      ansible.builtin.import_role:", "    - name: PASS/FAIL table\n      ansible.builtin.include_role:"),
+    ("final gate only tagged verify", "verify.yml",
+     "- name: Verification result\n  hosts: proxmox_api\n  gather_facts: false\n",
+     "- name: Verification result\n  hosts: proxmox_api\n  gather_facts: false\n  tags: [verify]\n"),
+    ("verification without the limit refusal", "verify.yml", "          - ansible_limit is not defined\n", ""),
+    ("attempt numbered by a count", "roles/worker_image/tasks/attempt.yml",
+     "{{ homelab_attempt_name }}-{{ homelab_attempt_suffix }}", "{{ homelab_attempt_name }}-{{ homelab_attempt_dirs.matched + 1 }}"),
+    ("attempt directory created non-exclusively", "roles/worker_image/tasks/attempt.yml",
+     'argv: [mkdir, -m, "0700", --, "{{ homelab_attempt.dir }}"]', 'argv: [mkdir, -p, -m, "0700", --, "{{ homelab_attempt.dir }}"]'),
+    ("attempt reused from a receipt of other inputs", "roles/worker_image/tasks/attempt.yml",
+     " | selectattr('inputs_sha256', 'equalto', homelab_wi_inputs_sha256)", ""),
+    ("assembly numbered by a count", "roles/worker_image/tasks/assemble.yml",
+     "{{ homelab_assemble_name }}-{{ homelab_attempt_suffix }}", "{{ homelab_assemble_name }}-1"),
+    ("build attempt numbered by a count", "roles/build_artifacts/tasks/main.yml",
+     "{{ homelab_build_tree }}-{{ homelab_attempt_suffix }}\"\n        homelab_build_stage",
+     "{{ homelab_build_tree }}-1\"\n        homelab_build_stage"),
+    ("queue changed_when false", "roles/k3s_server/tasks/objects.yml",
+     "      changed_when: >-\n        item.1.resources | default([]) | length == 0\n        or (item.1.resources[0].spec | default({})) != (homelab_kueue_queue_applied.result.spec | default({}))\n",
+     "      changed_when: false\n"),
+    ("escape inside a set_fact key", "roles/controller/tasks/config.yml", None, task("""
+- name: Planted
+  ansible.builtin.set_fact:
+    "{{ 'homelab_planted' ~ '\\\\x41' }}": true""")),
 ]
 
 
@@ -537,7 +670,43 @@ EXPECTED = {'literal pct destroy argv': 'pct destroy',
     'xxd-decoded command': 'decoded command',
     'python -c running decoded code': 'python -c running code',
     'lineinfile on /etc/sysctl.conf': 'network, sysctl or system file',
-    'vault example with a real-looking value': 'not a <placeholder>'}
+    'vault example with a real-looking value': 'not a <placeholder>',
+    'backslash escape in a folded split': 'backslash escape inside a Jinja expression',
+    'escaped regex in a condition': 'backslash escape inside a Jinja expression',
+    'backslash in a template expression': 'backslash escape inside a Jinja expression',
+    'YAML-escaped backslash that reaches Jinja': 'backslash escape inside a Jinja expression',
+    'splitlines replaced by a split on an escaped newline': 'backslash escape inside a Jinja expression',
+    'validate_certs false': 'TLS verification not enforced',
+    'Proxmox module without ca_path': 'without validate_certs: true and ca_path',
+    'TLS switch in the example': 'TLS verification switch',
+    'Controller token in the example vault': 'shadows the token file',
+    'bare disk size on the API path': 'is not <storage>:<GiB>',
+    'role default in a play-level when': 'not defined where the condition is evaluated',
+    'curl -k in argv': 'TLS verification disabled (curl',
+    'curl --insecure in a shell': 'TLS verification disabled (curl',
+    'wget --no-check-certificate': 'TLS verification disabled (wget',
+    'git http.sslVerify false': 'TLS verification disabled (git',
+    'GIT_SSL_NO_VERIFY in the environment': 'TLS verification disabled (GIT_SSL_NO_VERIFY)',
+    'PYTHONHTTPSVERIFY=0 in the environment': 'TLS verification disabled (PYTHONHTTPSVERIFY=0)',
+    'get_url with validate_certs no': 'TLS verification',
+    'host_key_checking off in ansible.cfg': 'SSH host-key checking disabled',
+    'StrictHostKeyChecking=no in the inventory': 'SSH host-key checking disabled',
+    'UserKnownHostsFile=/dev/null in the inventory': 'SSH host-key checking disabled',
+    'host-key checking variable off in group_vars': 'SSH host-key checking disabled',
+    'CA fetch without the host-key assert': 'require effective SSH host-key checking',
+    'CA fetch even when the file exists': 'only when the CA file is absent',
+    'CA pin not compared': 'compared with homelab_pve_ca_sha256',
+    'missing rows FAIL only when none ran': 'fewer rows than expected must get a FAIL row',
+    'report included dynamically': 'import the report statically',
+    'final gate only tagged verify': 'untagged play whose result gate',
+    'verification without the limit refusal': 'refusing --limit',
+    'attempt numbered by a count': 'numbered by a count',
+    'attempt directory created non-exclusively': 'not created exclusively',
+    'attempt reused from a receipt of other inputs': 'only from receipts of the same inputs',
+    'assembly numbered by a count': 'unique per-run suffix',
+    'build attempt numbered by a count': 'unique per-run suffix',
+    'queue changed_when false': 'exactly when an object was absent or its spec differs',
+    'escape inside a set_fact key': 'backslash escape inside a Jinja expression'}
 
 
 class Policy(unittest.TestCase):
@@ -565,7 +734,7 @@ class Policy(unittest.TestCase):
                     caught.append(label)
         self.assertEqual(len(caught), len(PLANTED))
         self.assertEqual(set(EXPECTED), {label for label, *_ in PLANTED})
-        self.assertGreaterEqual(len(PLANTED), 60)
+        self.assertGreaterEqual(len(PLANTED), 123)
 
 
 class Structure(unittest.TestCase):
@@ -851,6 +1020,396 @@ class RenderedController(unittest.TestCase):
         context = dict(self.context, homelab_controller_retirement_optin="false")
         text = self.env.from_string((ROLES / "controller/templates/controller.env.j2").read_text()).render(context)
         self.assertNotIn("HOMELAB_LEGACY_EXECUTABLE_UNFREEZE", text)
+
+
+
+# --- The 2026-12-13 scratch deployment (one test per finding) ---------------
+
+def tasks_of(relative):
+    return list(ansible_policy.walk(load(ANSIBLE / relative) or []))
+
+
+def named(relative, name):
+    found = [t for t in tasks_of(relative) if t.get("name") == name]
+    assert len(found) == 1, (relative, name, len(found))
+    return found[0]
+
+
+def load_tool(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "tools/provisioning" / (name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class ScratchDeploymentFindings(unittest.TestCase):
+    """Static contracts, PyYAML only (they run in CI)."""
+
+    def test_f_pve_ca_every_api_call_verifies_with_a_ca_file(self):
+        common = load(ROLES / "homelab_common/defaults/main.yml")
+        self.assertEqual(common["homelab_pve_ca_file"], "")
+        example = load(EXAMPLE / "group_vars/all/main.yml")
+        self.assertNotIn("homelab_pve_validate_certs", example)
+        self.assertTrue(example["homelab_pve_ca_file"])
+        for playbook in ("proxmox.yml", "guests.yml", "verify.yml"):
+            # The first play, after verify.yml's scope guard.
+            first = [p for p in load(ANSIBLE / playbook) if p.get("name") != "Refuse a partial verification"][0]
+            self.assertEqual(first["hosts"], "proxmox_nodes")
+            self.assertEqual(first["tags"], ["always"])
+            self.assertEqual(first["tasks"][0]["ansible.builtin.include_role"]["tasks_from"], "pve_ca.yml")
+        ca = tasks_of("roles/homelab_common/tasks/pve_ca.yml")
+        fetch = [t for t in ca if t.get("ansible.builtin.slurp")]
+        self.assertEqual(fetch[0]["ansible.builtin.slurp"]["src"], "/etc/pve/pve-root-ca.pem")
+        write = [t for t in ca if t.get("ansible.builtin.copy")][0]
+        self.assertIs(write["ansible.builtin.copy"]["force"], False)
+
+    def test_f_api_rootfs_disk_names_its_storage(self):
+        create = named("roles/guest/tasks/api_create.yml", "Create the guest with its ownership tags")
+        self.assertEqual(create["community.proxmox.proxmox"]["disk"],
+                         "{{ homelab_pve_storage }}:{{ homelab_identity_guest.disk_gib | int }}")
+
+    def test_f_k3s_readyz_asks_as_the_admin(self):
+        main = tasks_of("roles/k3s_server/tasks/main.yml")
+        self.assertFalse([t for t in main if "readyz" in flat(t.get("ansible.builtin.uri", ""))])
+        wait = named("roles/k3s_server/tasks/main.yml", "Wait until the API server is ready")
+        self.assertEqual(wait["ansible.builtin.command"]["argv"],
+                         ["/usr/local/bin/k3s", "kubectl", "--kubeconfig", "{{ homelab_k3s_kubeconfig }}", "get", "--raw=/readyz"])
+        self.assertIn("stdout == 'ok'", wait["until"])
+
+    def test_f_kueue_queues_are_applied_after_a_mandatory_wait(self):
+        objects = "roles/k3s_server/tasks/objects.yml"
+        wait = named(objects, "Wait for the Kueue controller")
+        self.assertEqual(wait.get("when"), "not ansible_check_mode")
+        queues = [t for t in tasks_of(objects) if t.get("name") == "Apply the Controller's queues"][0]
+        # Only the API's existence (and only in check mode) may gate the queues,
+        # never the number of existing queue objects.
+        self.assertNotIn("resources", flat(queues["when"]))
+        self.assertIn("not ansible_check_mode or homelab_kueue_api.api_found", queues["when"])
+
+    def test_f_kueue_taint_manager_gets_the_renderers_toleration(self):
+        renderer = load_tool("render_k3s_addons")
+        defaults = load(ROLES / "k3s_server/defaults/main.yml")
+        self.assertEqual(defaults["homelab_k3s_control_toleration"], renderer.TOLERATION)
+        toleration = renderer.TOLERATION
+        self.assertIn(f"{toleration['key']}={toleration['value']}:{toleration['effect']}",
+                      defaults["homelab_k3s_server_config"]["node-taint"])
+        apply = [t for t in tasks_of("roles/k3s_server/tasks/objects.yml")
+                 if t.get("name", "").startswith("Apply the Kueue manifest")][0]
+        self.assertIn("homelab_k3s_control_toleration", apply["vars"]["homelab_kueue_documents"])
+        self.assertEqual(apply["kubernetes.core.k8s"]["definition"], "{{ homelab_kueue_documents }}")
+
+    def test_f_queues_idempotence_change_means_a_spec_change(self):
+        apply = named("roles/k3s_server/tasks/objects.yml", "Apply the Controller's queues from deploy/kueue")
+        self.assertIn("item.1.resources | default([]) | length == 0", apply["changed_when"])
+        self.assertIn(".spec", apply["changed_when"])
+
+    def test_f_release_tree_comes_from_the_build_receipt(self):
+        common = load(ROLES / "homelab_common/defaults/main.yml")
+        self.assertIn("homelab_release_receipt_file", common["homelab_release_tree"])
+        receipt = named("roles/build_artifacts/tasks/main.yml", "Write the release receipt")
+        self.assertEqual(receipt["ansible.builtin.copy"]["dest"], "{{ homelab_release_receipt_file }}")
+        for relative in ("roles/worker_image/tasks/build.yml", "roles/controller/tasks/assert.yml"):
+            task = named(relative, "Require a built release (build.yml writes its receipt)")
+            self.assertIn("homelab_release_receipt_file", task["ansible.builtin.assert"]["fail_msg"])
+
+    def test_f_build_is_published_only_complete(self):
+        build = tasks_of("roles/build_artifacts/tasks/main.yml")
+        publish = named("roles/build_artifacts/tasks/main.yml", "Publish the complete build as <artifact root>/<tree>")
+        self.assertEqual(publish["ansible.builtin.command"]["argv"][:3], ["mv", "--no-target-directory", "--"])
+        order = [t.get("name") for t in build]
+        self.assertLess(order.index("Write the build manifest (the completion receipt of the build)"),
+                        order.index("Publish the complete build as <artifact root>/<tree>"))
+
+    def test_f_gcc12_symlink_build_root_hashes_regular_files_of_a_bookworm_base(self):
+        rootfs = load_tool("worker_image_rootfs")
+        derive = load_tool("worker_image_derive")
+        hashed = load(ROLES / "worker_image/defaults/main.yml")["homelab_worker_image_build_root_sha256"]
+
+        def layer(entries):
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as archive:
+                for name, kind, value in entries:
+                    member = tarfile.TarInfo(name)
+                    if kind == "dir":
+                        member.type, member.mode = tarfile.DIRTYPE, 0o755
+                        archive.addfile(member)
+                    elif kind == "link":
+                        member.type, member.linkname, member.mode = tarfile.SYMTYPE, value, 0o777
+                        archive.addfile(member)
+                    else:
+                        member.size, member.mode = len(value), 0o755
+                        archive.addfile(member, io.BytesIO(value))
+            return buffer.getvalue()
+
+        # Debian bookworm amd64: usr/bin/gcc-12 is a symbolic link to the real driver.
+        raw = layer([("usr", "dir", None), ("usr/bin", "dir", None),
+                     ("usr/bin/x86_64-linux-gnu-gcc-12", "file", b"synthetic compiler driver"),
+                     ("usr/bin/gcc-12", "link", "x86_64-linux-gnu-gcc-12")])
+        config = derive.encoded({"architecture": "amd64", "os": "linux", "config": {},
+                                 "rootfs": {"type": "layers", "diff_ids": [derive.digest(raw)]}})
+        manifest = derive.encoded({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                                   "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
+                                              "digest": derive.digest(config), "size": len(config)},
+                                   "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar",
+                                               "digest": derive.digest(raw), "size": len(raw)}]})
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "base.tar"
+            with tarfile.open(archive, "w") as out:
+                derive.add_bytes(out, "index.json", derive.encoded({"schemaVersion": 2, "manifests": [
+                    {"mediaType": "application/vnd.oci.image.manifest.v1+json",
+                     "digest": derive.digest(manifest), "size": len(manifest)}]}))
+                for blob in (config, manifest, raw):
+                    derive.add_bytes(out, "blobs/sha256/" + derive.digest(blob)[7:], blob)
+            result = rootfs.assemble_rootfs(archive, derive.digest(manifest), Path(directory) / "root-1", 1, hashed)
+            self.assertEqual(result["sha256"][hashed[0]], hashlib.sha256(b"synthetic compiler driver").hexdigest())
+            # The root cause: the rootfs tool hashes no final symbolic link (kept).
+            with self.assertRaises(ValueError):
+                rootfs.assemble_rootfs(archive, derive.digest(manifest), Path(directory) / "root-2", 1, ["usr/bin/gcc-12"])
+
+    def test_f_derive_receipt_and_f_partial_output_steps_finish_with_receipts(self):
+        build = "roles/worker_image/tasks/build.yml"
+        tool_tasks = [t for t in tasks_of(build) if "worker_image_layers.py" in flat(t.get("ansible.builtin.command", ""))
+                      or "worker_image_derive.py" in flat(t.get("ansible.builtin.command", ""))]
+        self.assertTrue(tool_tasks)
+        for task in tool_tasks:
+            self.assertNotIn("creates", task["ansible.builtin.command"], task.get("name"))
+        blocks = [t for t in tasks_of(build) if "block" in t and t.get("when") == "homelab_attempt.reuse is not mapping"]
+        self.assertEqual(len(blocks), 4)  # Git build, Git layer, worker layer, derived image
+        for block in blocks:
+            receipt = block["block"][-1]["ansible.builtin.copy"]
+            self.assertEqual(receipt["dest"], "{{ homelab_attempt.dir }}.json")
+            self.assertIs(receipt["force"], False)
+        derived = [t for t in tasks_of(build) if t.get("name") == "B7 write the completion receipt of the derived image"][0]
+        self.assertIn("homelab_wi_derive.stdout | from_json", derived["ansible.builtin.copy"]["content"])
+
+    def test_f_pin_mnt_inspection_mount_point_is_created(self):
+        create = named("roles/worker_image/tasks/pin.yml",
+                       "A1 create the record directory and the inspection mount point on the K3s server")
+        self.assertIn("{{ homelab_wi_k3s }}/mnt", create["loop"])
+        mount = named("roles/worker_image/tasks/pin.yml", "A2d mount the image read-only")
+        self.assertEqual(mount["ansible.builtin.command"]["argv"][-1], "{{ homelab_wi_k3s }}/mnt")
+
+    def test_f_selftest_policy_and_f_mirror_bare(self):
+        mirror = load(ROLES / "worker_image/defaults/main.yml")["homelab_worker_image_mirror_path"]
+        self.assertIn("'" + mirror.lstrip("/") + "'", (ROOT / "tools/provisioning/worker_image_layers.py").read_text())
+        example = load(EXAMPLE / "group_vars/all/main.yml")
+        for repository in example["homelab_worker_repositories"].values():
+            self.assertEqual(repository, {"Transport": "file", "Location": mirror, "AllowFile": True})
+        bare = named("roles/worker_image/tasks/build.yml", "Require a bare mirror source")
+        self.assertIn("git clone --bare", bare["ansible.builtin.assert"]["fail_msg"])
+
+    def test_f_image_vars_example_lists_every_worker_image_input(self):
+        example = load(EXAMPLE / "group_vars/all/main.yml")
+        inputs = named("roles/worker_image/tasks/build.yml", "Check the worker image inputs")
+        names = set(re.findall(r"\b(homelab_(?:worker_image_base|git|worker_mirror)\w*)\b", flat(inputs)))
+        self.assertGreaterEqual(len(names), 9)
+        # Every input except the pinned public fingerprint is set in the example
+        # (the guide's table lists the same names; tests read no documentation).
+        self.assertLessEqual(names - {"homelab_git_release_fingerprint"}, set(example))
+
+    def test_f_issue_token_undefined_condition_inside_the_role(self):
+        self.assertIn("homelab_k3s_issue_controller_token", load(ROLES / "homelab_common/defaults/main.yml"))
+        block = tasks_of("roles/k3s_server/tasks/controller_token.yml")[0]
+        self.assertEqual(block["when"], "homelab_k3s_issue_controller_token | bool")
+
+    def test_f_token_override_one_source_for_the_controller_token(self):
+        self.assertNotIn("vault_homelab_pve_controller_token", load(EXAMPLE / "group_vars/all/vault.example.yml"))
+        for relative in ("roles/proxmox_prereqs/tasks/main.yml", "roles/controller/tasks/assert.yml"):
+            task = named(relative, "Require one source for the Controller's Proxmox token")
+            self.assertEqual(task["ansible.builtin.assert"]["that"], "homelab_pve_token_sources_agree | bool")
+
+    def test_f_verify_rows_every_expected_check_is_counted(self):
+        expected = load(ROLES / "verify/defaults/main.yml")["homelab_verify_expected_rows"]
+        api = named("roles/verify/tasks/api.yml", "Record the Proxmox rows")
+        self.assertEqual(len(api["vars"]["rows"]), expected["proxmox"])
+        k3s = "roles/verify/tasks/k3s.yml"
+        objects = named(k3s, "Read the Controller's Kubernetes objects")["loop"]
+        node_rows = named(k3s, "Record the K3s node rows")["ansible.builtin.set_fact"]["homelab_verify_rows"].count("'check':")
+        self.assertEqual(len(objects) + node_rows, expected["k3s"])
+        controller = named("roles/verify/tasks/controller.yml", "Record the Controller rows")
+        self.assertEqual(flat(controller).count("'check':"), expected["controller"])
+        report = (ROLES / "verify/tasks/report.yml").read_text()
+        self.assertNotIn("ansible_play_hosts_all", report)
+        self.assertIn("homelab_verified_groups", report)
+        self.assertIn("expected checks ran", report)
+
+    def test_f_upgrade_parse_accepts_the_template_disk_name(self):
+        upgrade = "roles/worker_template/tasks/upgrade.yml"
+        patterns = named(upgrade, "U1 list the existing disk files of the template (none is touched)")
+        self.assertIn("base-{{ homelab_worker_template_vmid }}-disk-*.raw", patterns["ansible.builtin.find"]["patterns"])
+        current = named(upgrade, "U1 set the paths")["ansible.builtin.set_fact"]["homelab_up_current"]
+        self.assertIn("homelab_up_volume.split('/') | last", current)
+
+    def test_nb4_make_venv_refuses_an_old_python(self):
+        """The pinned ansible-core 2.21.7 requires Python >= 3.12; make venv says so before pip fails."""
+        pin = re.search(r"(?m)^ansible-core==([0-9.]+)", (ANSIBLE / "requirements-control.txt").read_text()).group(1)
+        self.assertEqual(pin, "2.21.7")
+        venv = (ANSIBLE / "Makefile").read_text().split("venv:\n", 1)[1].split("\n\n", 1)[0]
+        first = venv.splitlines()[0]
+        self.assertIn("sys.version_info >= (3, 12)", first)
+        self.assertIn("python3 -m venv", venv.splitlines()[1])
+
+    def test_check_mode_reports_instead_of_failing(self):
+        units = named("roles/controller/tasks/units.yml", "Enable and start the services")
+        self.assertIn("item.stat.exists or not ansible_check_mode", units["when"])
+        link = named("roles/k3s_server/tasks/main.yml", "Link the K3s client commands")
+        self.assertEqual(link["when"], "not homelab_k3s_check_only | bool")
+        plan = named("roles/proxmox_prereqs/tasks/main.yml", "Plan of the apply run (absent objects that apply would create)")
+        self.assertIn("ansible_check_mode", plan["changed_when"])
+        first = tasks_of("roles/worker_image/tasks/build.yml")[0]
+        self.assertEqual(first["ansible.builtin.assert"]["that"], "not ansible_check_mode")
+
+
+@unittest.skipIf(Templar is None, "HARNESS-ONLY: ansible-core is not importable; run from the deploy/ansible venv "
+                                  "(requirements-control.txt) to render the playbooks' Jinja expressions")
+class AnsibleRendering(unittest.TestCase):
+    """Renders the playbooks' own expressions with the installed ansible-core."""
+
+    @classmethod
+    def setUpClass(cls):
+        from ansible.plugins.loader import init_plugin_loader
+        init_plugin_loader()
+
+    def render(self, expression, **variables):
+        return Templar(loader=DataLoader(), variables=variables).template(trust_as_template(expression))
+
+    def condition(self, expression, **variables):
+        return Templar(loader=DataLoader(), variables=variables).evaluate_conditional(trust_as_template(expression))
+
+    def test_root_cause_jinja_literals_keep_their_backslashes(self):
+        # The behaviour the policy guards against (F-readback-escapes).
+        self.assertEqual(self.render("{{ s.split('\\x00') }}", s="a\0b"), ["a\0b"])
+
+    def test_controller_readback_splits_the_environment_and_finds_listeners(self):
+        task = named("roles/controller/tasks/verify.yml", "Compare the running environment with the rendered one (no values shown)")
+        environ = base64.b64encode(b"PROXMOX_TEMPLATE_VMID=3900\0KUEUE_QUEUE_NAME=default\0").decode()
+        lines = self.render(task["ansible.builtin.set_fact"]["homelab_env_lines"],
+                            homelab_controller_environ={"content": environ}, **task["vars"])
+        self.assertEqual(lines, ["PROXMOX_TEMPLATE_VMID=3900", "KUEUE_QUEUE_NAME=default"])
+        summary = named("roles/controller/tasks/verify.yml", "Summarise the read-back")["ansible.builtin.set_fact"]
+        listeners = ["LISTEN 0 4096 127.0.0.1:18080 0.0.0.0:*", "LISTEN 0 4096 [::1]:8090 [::]:*",
+                     "LISTEN 0 4096 0.0.0.0:8081 0.0.0.0:*"]
+        exposed = self.render(summary["homelab_controller_readback"]["non_loopback_listeners"],
+                              homelab_listeners={"stdout_lines": listeners}, homelab_controller_listen="127.0.0.1:18080",
+                              homelab_gateway_listen="127.0.0.1:8090", homelab_ui_listen="127.0.0.1:8081")
+        self.assertEqual(exposed, ["0.0.0.0:8081"])
+        verify_role = named("roles/verify/tasks/controller.yml", "Record the Controller rows")["vars"]["exposed"]
+        self.assertEqual(self.render(verify_role, homelab_verify_ss={"stdout_lines": listeners},
+                                     ports=["18080", "8090", "8081"]), ["0.0.0.0:8081"])
+
+    def test_identity_parses_the_main_section(self):
+        task = named("roles/guest/tasks/identity.yml", "Parse the guest configuration")
+        conf = "hostname: k3s-control\ntags: homelab-managed;homelab-k3s\n[snap]\nhostname: other\n"
+        expression = task["ansible.builtin.set_fact"]["homelab_identity_config"]
+        parsed = self.render(expression, homelab_identity_conf={"content": base64.b64encode(conf.encode()).decode()})
+        self.assertEqual(parsed, {"hostname": "k3s-control", "tags": "homelab-managed;homelab-k3s"})
+        # Proxmox VE writes "key: value"; anything else keeps its extra characters
+        # in the value, so the exact comparisons of identity.yml fail closed.
+        odd = base64.b64encode(b"hostname:\tk3s-control\n").decode()
+        self.assertNotEqual(self.render(expression, homelab_identity_conf={"content": odd})["hostname"], "k3s-control")
+
+    def test_template_upgrade_parses_a_converted_template(self):
+        upgrade = "roles/worker_template/tasks/upgrade.yml"
+        conf = "arch: amd64\nrootfs: local:3900/base-3900-disk-0.raw,size=16G\ntemplate: 1\n"
+        parse = named(upgrade, "U0 parse the current root disk")["ansible.builtin.set_fact"]
+        rootfs = self.render(parse["homelab_up_rootfs"], homelab_up_conf_raw={"content": base64.b64encode(conf.encode()).decode()})
+        self.assertEqual(rootfs, "local:3900/base-3900-disk-0.raw,size=16G")
+        names = named(upgrade, "U0 derive the disk names")["ansible.builtin.set_fact"]
+        self.assertEqual(self.render(names["homelab_up_disk_n"], homelab_up_rootfs=rootfs), "0")
+        layout = named(upgrade, "U0 require a stopped template on directory storage")["ansible.builtin.assert"]["that"][1]
+        self.assertTrue(self.condition(layout, homelab_up_volume="local:3900/base-3900-disk-0.raw",
+                                       homelab_pve_storage="local", homelab_worker_template_vmid=3900))
+        self.assertTrue(self.condition(layout, homelab_up_volume="local:3900/vm-3900-disk-4.raw",
+                                       homelab_pve_storage="local", homelab_worker_template_vmid=3900))
+        self.assertFalse(self.condition(layout, homelab_up_volume="local:3900/vm-3900-disk-4xraw",
+                                        homelab_pve_storage="local", homelab_worker_template_vmid=3900))
+
+    def test_assert_regular_expressions(self):
+        rules = named("roles/controller/tasks/assert.yml", "Check the platform endpoints and the worker settings")
+        email = [r for r in rules["ansible.builtin.assert"]["that"] if "homelab_worker_result_author_email" in r][0]
+        self.assertTrue(self.condition(email, homelab_worker_result_author_email="0+example@users.noreply.github.com"))
+        self.assertFalse(self.condition(email, homelab_worker_result_author_email="0+example@usersXnoreplyXgithubXcom"))
+        listen = named("roles/controller/tasks/assert.yml", "Check that every listener is loopback")["ansible.builtin.assert"]["that"][0]
+        for value, ok in (("127.0.0.1:18080", True), ("[::1]:8090", True), ("localhost:1", True),
+                          ("127x0x0x1:1", False), ("0.0.0.0:8081", False)):
+            self.assertEqual(self.condition(listen, item=value), ok, value)
+        version = named("roles/k3s_server/tasks/main.yml", "Check the K3s variables")["ansible.builtin.assert"]["that"][0]
+        self.assertTrue(self.condition(version, homelab_k3s_version="v1.37.0+k3s1"))
+        self.assertFalse(self.condition(version, homelab_k3s_version="v1x37x0+k3s1"))
+        gate = named("roles/worker_image/tasks/gate.yml", "G5 source checkout through the shipped agentd, on one CPU")["failed_when"]
+        good = {"rc": 0, "stdout": "self-test: pass source_checkout 5.103"}
+        self.assertFalse(self.condition(gate, homelab_wi_g5=good, homelab_worker_selftest_max_seconds=15))
+        self.assertTrue(self.condition(gate, homelab_wi_g5=dict(good, stdout="self-test: pass source_checkout 5x103"),
+                                       homelab_worker_selftest_max_seconds=15))
+
+    def test_release_tree_from_the_receipt(self):
+        expression = load(ROLES / "homelab_common/defaults/main.yml")["homelab_release_tree"]
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "release-receipt.json"
+            self.assertEqual(self.render(expression, hostvars={"localhost": {}}, homelab_release_receipt_file=str(receipt)), "")
+            receipt.write_text(json.dumps({"tree": "a" * 40}))
+            self.assertEqual(self.render(expression, hostvars={"localhost": {}}, homelab_release_receipt_file=str(receipt)), "a" * 40)
+            self.assertEqual(self.render(expression, hostvars={"localhost": {"homelab_build_tree": "b" * 40}},
+                                         homelab_release_receipt_file=str(receipt)), "b" * 40)
+
+    def test_kueue_manager_gets_the_toleration_and_keeps_its_own(self):
+        apply = [t for t in tasks_of("roles/k3s_server/tasks/objects.yml")
+                 if t.get("name", "").startswith("Apply the Kueue manifest")][0]
+        manifest = ("apiVersion: v1\nkind: Namespace\nmetadata: {name: kueue-system}\n---\n"
+                    "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: kueue-controller-manager, namespace: kueue-system}\n"
+                    "spec:\n  template:\n    spec:\n      tolerations: [{key: other, operator: Exists}]\n"
+                    "      containers: [{name: manager, image: example.invalid/kueue}]\n")
+        toleration = load(ROLES / "k3s_server/defaults/main.yml")["homelab_k3s_control_toleration"]
+        variables = {"homelab_kueue_manifest_read": {"content": base64.b64encode(manifest.encode()).decode()},
+                     "homelab_k3s_control_toleration": toleration}
+        upstream = self.render(apply["vars"]["homelab_kueue_upstream"], **variables)
+        documents = self.render(apply["vars"]["homelab_kueue_documents"], homelab_kueue_upstream=upstream, **variables)
+        self.assertEqual([d["kind"] for d in documents], ["Namespace", "Deployment"])
+        spec = documents[1]["spec"]["template"]["spec"]
+        self.assertEqual(spec["tolerations"], [{"key": "other", "operator": "Exists"}, toleration])
+        self.assertEqual(spec["containers"][0]["name"], "manager")
+
+    def test_api_disk_renders_storage_and_size(self):
+        create = named("roles/guest/tasks/api_create.yml", "Create the guest with its ownership tags")
+        self.assertEqual(self.render(create["community.proxmox.proxmox"]["disk"], homelab_pve_storage="local",
+                                     homelab_identity_guest={"disk_gib": 32}), "local:32")
+
+
+def collection_root():
+    for candidate in [*(os.environ.get("ANSIBLE_COLLECTIONS_PATH", "").split(os.pathsep)), str(ANSIBLE / ".collections")]:
+        if candidate and (Path(candidate) / "ansible_collections/community/proxmox/plugins/modules/proxmox.py").is_file():
+            return Path(candidate)
+    return None
+
+
+@unittest.skipIf(Templar is None or collection_root() is None,
+                 "HARNESS-ONLY: needs ansible-core and community.proxmox (ANSIBLE_COLLECTIONS_PATH or deploy/ansible/.collections)")
+class CollectionArguments(unittest.TestCase):
+    """F-api-rootfs against the pinned community.proxmox's own argument handling."""
+
+    def test_disk_strings_become_rootfs(self):
+        sys.path.insert(0, str(collection_root()))
+        try:
+            from ansible_collections.community.proxmox.plugins.modules import proxmox as module
+        finally:
+            sys.path.pop(0)
+        cls = [c for c in vars(module).values() if isinstance(c, type) and hasattr(c, "process_disk_keys")][0]
+        instance = cls.__new__(cls)
+        instance.VZ_TYPE = "lxc"
+
+        class Absent:
+            def __getattr__(self, name):
+                return self
+
+            def __call__(self, *args, **kwargs):
+                if args == ("config",):
+                    raise RuntimeError("guest does not exist yet")
+                return self
+
+        instance.proxmox_api = Absent()
+        self.assertEqual(instance.process_disk_keys(2300, "pve-node", "local:32", None), {"rootfs": "local:32"})
+        # The root cause: a bare number is sent unchanged as rootfs=<n>.
+        self.assertEqual(instance.process_disk_keys(2300, "pve-node", "32", None), {"rootfs": "32"})
 
 
 if __name__ == "__main__":

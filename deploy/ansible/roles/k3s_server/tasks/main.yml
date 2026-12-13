@@ -3,7 +3,7 @@
 - name: Check the K3s variables
   ansible.builtin.assert:
     that:
-      - homelab_k3s_version is match('^v1\.[0-9]+\.[0-9]+\+k3s[0-9]+$')
+      - homelab_k3s_version is match('^v1[.][0-9]+[.][0-9]+[+]k3s[0-9]+$')
       - homelab_k3s_binary_sha256 is match('^[0-9a-f]{64}$')
       - not homelab_kueue_install | bool or homelab_kueue_manifest_sha256 is match('^[0-9a-f]{64}$')
       - homelab_k3s_namespace == 'codex'
@@ -41,6 +41,29 @@
     fail_msg: homelab_k3s_binary_sha256 is not the sha256 the K3s release publishes for its k3s binary.
   when: not ansible_check_mode
 
+- name: Look for an installed K3s (check mode on a fresh guest has none)
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop: [/usr/local/bin/k3s, /etc/systemd/system/k3s.service, "{{ homelab_k3s_kubeconfig }}"]
+  register: homelab_k3s_present
+
+# Check mode cannot download, write or start anything, so on a guest without
+# K3s every later step that needs the binary or the API is reported as
+# "would run" (below) instead of failing.
+- name: Decide what check mode can inspect
+  ansible.builtin.set_fact:
+    homelab_k3s_check_only: "{{ ansible_check_mode and not (homelab_k3s_present.results | map(attribute='stat.exists') | min) }}"
+
+- name: Report what an apply run would do on this guest
+  ansible.builtin.debug:
+    msg: >-
+      Check mode on a guest without a complete K3s: an apply run would install K3s
+      {{ homelab_k3s_version }}, start it, render and install the tolerating addons, apply the
+      Kubernetes objects, Kueue {{ homelab_kueue_version }} and the queues, and issue the
+      Controller's token. Those steps are skipped here.
+  changed_when: true
+  when: homelab_k3s_check_only | bool
+
 - name: Install the pinned K3s binary
   ansible.builtin.get_url:
     url: "{{ homelab_k3s_binary_url }}"
@@ -57,6 +80,7 @@
     dest: "/usr/local/bin/{{ item }}"
     state: link
   loop: [kubectl, crictl, ctr]
+  when: not homelab_k3s_check_only | bool
 
 - name: Create the configuration directories
   ansible.builtin.file:
@@ -106,24 +130,39 @@
     name: k3s
     enabled: true
     state: started
+  when: not homelab_k3s_check_only | bool
 
+# K3s runs the API server with anonymous authentication off, so an
+# unauthenticated GET /readyz is 401 forever. Ask as the server's admin with
+# its own kubeconfig (it exists once the server has started).
 - name: Wait until the API server is ready
-  ansible.builtin.uri:
-    url: https://127.0.0.1:6443/readyz
-    ca_path: "{{ homelab_k3s_data_dir }}/server/tls/server-ca.crt"
-    return_content: true
+  ansible.builtin.command:
+    argv: [/usr/local/bin/k3s, kubectl, --kubeconfig, "{{ homelab_k3s_kubeconfig }}", get, --raw=/readyz]
   register: homelab_k3s_readyz
-  until: homelab_k3s_readyz.status == 200
-  retries: 30
+  changed_when: false
+  failed_when: false
+  until: homelab_k3s_readyz.rc == 0 and homelab_k3s_readyz.stdout == 'ok'
+  retries: 60
   delay: 5
-  when: not ansible_check_mode
+  check_mode: false
+  when: not homelab_k3s_check_only | bool
+
+- name: Require a ready API server
+  ansible.builtin.assert:
+    that: homelab_k3s_readyz.rc == 0 and homelab_k3s_readyz.stdout == 'ok'
+    fail_msg: >-
+      The K3s API server did not report ready within 5 minutes
+      (`k3s kubectl get --raw=/readyz` exit {{ homelab_k3s_readyz.rc }}); see `journalctl -u k3s` in the guest.
+  when: not homelab_k3s_check_only | bool
 
 - name: Tolerating system addons
   ansible.builtin.include_tasks: addons.yml
-  when: homelab_k3s_tolerating_addons | bool
+  when: homelab_k3s_tolerating_addons | bool and not homelab_k3s_check_only | bool
 
 - name: Kubernetes objects of the Controller
   ansible.builtin.include_tasks: objects.yml
+  when: not homelab_k3s_check_only | bool
 
 - name: Agent join token for the worker template
   ansible.builtin.include_tasks: join_token.yml
+  when: not homelab_k3s_check_only | bool

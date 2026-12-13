@@ -1,6 +1,41 @@
 ---
-# Read-only. Safe to run at any time; prints a PASS/FAIL table. The guests
-# are read only after their identity is verified.
+# Read-only. Safe to run at any time; prints a PASS/FAIL table and how many
+# checks ran against how many were expected (a check that did not run FAILS).
+# The guests are read only after their identity is verified. Leave a
+# component out deliberately with -e '{"homelab_verify_skip": ["controller"]}'.
+- name: Refuse a partial verification
+  hosts: proxmox_nodes:proxmox_api
+  gather_facts: false
+  # Untagged and tagged always (below): one of the two runs under any
+  # --tags/--skip-tags; --limit is refused because a verification covers the
+  # whole deployment.
+  tasks:
+    - name: Require the whole deployment and a valid skip list
+      ansible.builtin.assert:
+        that: &homelab_verify_scope
+          - ansible_limit is not defined
+          - (homelab_verify_skip | default([])) is sequence and (homelab_verify_skip | default([])) is not string
+          - (homelab_verify_skip | default([])) | difference(['k3s', 'controller']) | length == 0
+        fail_msg: &homelab_verify_scope_msg >-
+          NOT VERIFIED: verify.yml checks the whole deployment; run it without --limit.
+          'homelab_verify_skip' must be a list of component names to leave out, each of k3s or
+          controller; the Proxmox checks always run. The header of verify.yml shows how to pass it.
+    - name: Require the whole deployment and a valid skip list (tagged always)
+      ansible.builtin.assert:
+        that: *homelab_verify_scope
+        fail_msg: *homelab_verify_scope_msg
+      tags: [always]
+
+- name: Trust for the Proxmox VE API (CA file; verification is always on)
+  hosts: proxmox_nodes
+  gather_facts: false
+  tags: [always]
+  tasks:
+    - name: Provide the Proxmox VE CA file
+      ansible.builtin.include_role:
+        name: homelab_common
+        tasks_from: pve_ca.yml
+
 - name: Verify the controller guest's identity and add it for this run
   hosts: proxmox_nodes
   gather_facts: false
@@ -14,12 +49,14 @@
         tasks_from: identity.yml
       vars:
         homelab_identity_guest: "{{ homelab_controller_guest }}"
+      when: "'controller' not in (homelab_verify_skip | default([]))"
     - name: Add the verified controller guest for this run
       ansible.builtin.include_role:
         name: guest
         tasks_from: verified_host.yml
       vars:
         homelab_identity_guest: "{{ homelab_controller_guest }}"
+      when: "'controller' not in (homelab_verify_skip | default([]))"
 
 - name: Verify the k3s guest's identity and add it for this run
   hosts: proxmox_nodes
@@ -34,12 +71,14 @@
         tasks_from: identity.yml
       vars:
         homelab_identity_guest: "{{ homelab_k3s_guest }}"
+      when: "'k3s' not in (homelab_verify_skip | default([]))"
     - name: Add the verified k3s guest for this run
       ansible.builtin.include_role:
         name: guest
         tasks_from: verified_host.yml
       vars:
         homelab_identity_guest: "{{ homelab_k3s_guest }}"
+      when: "'k3s' not in (homelab_verify_skip | default([]))"
 
 - name: Read the Proxmox side back
   hosts: proxmox_api
@@ -77,7 +116,33 @@
   gather_facts: false
   tags: [verify]
   tasks:
+    # Static: --start-at-task on a report task then starts inside the report
+    # (and fails on the missing earlier facts) instead of skipping it.
     - name: PASS/FAIL table
-      ansible.builtin.include_role:
+      ansible.builtin.import_role:
         name: verify
         tasks_from: report.yml
+
+# The run succeeds only if the report ran to the end with every expected
+# check: skipping it (tags, --start-at-task) fails here. Untagged, and again
+# tagged always, so one of them runs under any tag selection.
+- name: Verification result
+  hosts: proxmox_api
+  gather_facts: false
+  tasks:
+    - name: Require a complete verification
+      ansible.builtin.assert:
+        that: &homelab_verify_complete
+          - (homelab_verify_result | default({})).complete | default(false) | bool
+        fail_msg: &homelab_verify_incomplete >-
+          NOT VERIFIED: the PASS/FAIL report did not run to the end in this run (a tag selection,
+          --start-at-task or a failure skipped it). Only a run that ends with "VERIFIED" is a verification.
+        success_msg: &homelab_verify_ok >-
+          VERIFIED: {{ (homelab_verify_result | default({})).ran | default('?') }} of
+          {{ (homelab_verify_result | default({})).expected | default('?') }} expected checks ran, all PASS.
+    - name: Require a complete verification (tagged always)
+      ansible.builtin.assert:
+        that: *homelab_verify_complete
+        fail_msg: *homelab_verify_incomplete
+        success_msg: *homelab_verify_ok
+      tags: [always]

@@ -1,4 +1,14 @@
 ---
+- name: Trust for the Proxmox VE API (CA file; verification is always on)
+  hosts: proxmox_nodes
+  gather_facts: false
+  tags: [always]
+  tasks:
+    - name: Provide the Proxmox VE CA file
+      ansible.builtin.include_role:
+        name: homelab_common
+        tasks_from: pve_ca.yml
+
 - name: Proxmox prerequisites (pool, least-privilege role, ACLs, optional token)
   hosts: proxmox_api
   gather_facts: false

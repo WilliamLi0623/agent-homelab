@@ -3,48 +3,43 @@
 This is the entry point for anyone who wants to run agent-homelab on their own
 Proxmox VE host. The playbooks live in [`deploy/ansible`](../../deploy/ansible).
 
-> **Status (2026-12-12): early. Read this box before you start.**
+> **Status (2026-12-13). Read this box before you start.**
 >
-> **What was executed while the playbooks were validated:**
-> - `ansible-playbook --syntax-check` on every playbook, and `ansible-lint` with
->   the production profile.
-> - The offline contract tests in `tests/provisioning/test_ansible_deploy.py`.
->   They also plant 87 defects in a copy of the tree, and each one must be
->   found by the reason it was planted for.
-> - The `controller` role, run locally into a temporary directory. It ran in
->   check mode, then applied twice (the second run changed nothing), with and
->   without Cloudflare Access mode. String `false` values passed with `-e` were
->   handled correctly.
-> - The real Controller, MCP gateway and UI backend binaries started on the
->   files that local run rendered, and answered health, authentication and MCP
->   `initialize` requests.
-> - A scratch harness: a mock Proxmox API, a fake `pct`/`debugfs` and a fake
->   `/etc/pve/lxc` directory, with the real playbooks run against them.
->   - `proxmox.yml` in apply mode created the token. The vault file it wrote
->     decrypts to the mock's secret, and the controller role rendered the
->     token from it.
->   - A rerun sent no change.
->   - In verify mode, roles that are present, absent and different were
->     reported correctly. A role was replaced only when named exactly.
->   - The identity bypass matrix passed (see "Guarantees").
+> **Run end to end once, then fixed; the fixed tree has not been re-run.**
+> On 2026-12-13 an operator ran the guide literally, as an outside deployer,
+> against a freshly installed, nested Proxmox VE 9.3.1 (a throwaway VM, since
+> destroyed), at commit `3e163c53`. A stranger could not deploy with the guide
+> as it was: 13 defects stopped the run, `verify.yml` reported a false PASS
+> (it silently dropped every K3s and Controller check), and 7 setup steps were
+> missing from the guide. With local workarounds for them, these stages reached PASS:
+> prerequisites and the Controller's token, both persistent guests, K3s with
+> Kueue, the build, the worker image (Gate G passed), the worker template,
+> the Controller stack, `verify.yml` (all rows PASS), a template upgrade, and a
+> second `site.yml` run. The safety model held against a real Proxmox VE:
+> foreign and forged guests were refused, `--skip-tags always` and
+> `--start-at-task` reached no guest, the token was never rotated, and the
+> least-privilege Controller token cloned, started, stopped and destroyed a
+> worker while calls outside its scope got 403.
 >
-> **What was NOT executed (unproven until a scratch deployment has run):**
-> - Every Proxmox-side step: the prerequisites in verify and apply modes, the
->   token creation, the identity checks against real guest configurations,
->   creating guests through the API and as root, the raw LXC keys, start, stop
->   and template conversion.
-> - Every K3s-side step: the K3s installation and its addons, RBAC, Kueue,
->   the Secrets and the token issuance.
-> - `build.yml` as a playbook, `worker-image.yml` (build, gate and pin),
->   `worker-template.yml`, `template-upgrade.yml`, `verify.yml`,
->   `first-task.yml`, the Cloudflare connector (`ui_access`), and the
->   Controller role inside a real guest.
-> - The project as a whole has **not yet completed an end-to-end task on the
->   current build**.
+> **This version contains the fixes for every finding of that run** (the
+> workarounds, or root-cause fixes where a workaround was only minimal) and
+> the missing setup steps (below). It has been checked by lint, the offline
+> contract tests (123 planted defects), local runs and a scratch harness
+> (mock Proxmox API, fake `pct`/`debugfs`). **A confirmation run of this fixed
+> tree against a real Proxmox VE is still pending**; until it has run, treat
+> every stage as "fixed but not re-run".
+>
+> **Never exercised:** `first-task.yml` (it submits a real task and needs a
+> model-provider credential), the Cloudflare connector (`ui_access`), Kueue
+> admitting a real worker Job, the Controller's own clone and destroy calls,
+> a worker joining from an upgraded template, and hosts unlike the test node
+> (ZFS or LVM-thin guest storage, several bridges, a publicly trusted API
+> certificate, a privileged Controller guest). The project as a whole has
+> **not yet completed an end-to-end task on the current build**.
 >
 > The Session runtime (persistent Sessions) and the Hermes scheduler are not
-> deployed by these playbooks. Use `--check --diff` per stage, read every
-> changed file, and expect to fix details for your environment.
+> deployed by these playbooks. Read every changed file, and expect to adjust
+> details for your environment.
 
 ## Guarantees: the playbooks never adopt and never delete
 
@@ -91,6 +86,12 @@ something it did not create:
     proof: the same nonce, written by the identity check (0600) and compared
     on use. If the check did not run in this run, or the proof was supplied
     with `-e` without that run's nonce, the task fails before it acts.
+  - Tested on a real Proxmox VE 9.3.1 (2026-12-13, nested): a hand-made
+    container without tags and one with forged tags, each placed in a
+    component's VMID, were refused by `controller.yml`, `guests.yml` (API and
+    root-step paths) and `k3s-server.yml`; their configurations were
+    byte-identical afterwards. `--skip-tags always` and `--start-at-task`
+    reached no guest.
   - Tested in the scratch harness against a foreign guest configuration:
     - a plain run, check mode and `--start-at-task` at the first changing
       task;
@@ -149,7 +150,26 @@ something it did not create:
     - `pct`/`qm`/Proxmox guest changes without the verified VMID;
     - any module, plugin or code file shipped inside the roles or the
       playbook directory (`library/`, `*_plugins/`, `module_utils/`, `.py`).
-      There is a hash allowlist, which is empty.
+      There is a hash allowlist, which is empty;
+    - any backslash inside a Jinja expression or condition, after YAML
+      parsing and in templates (the pinned ansible-core does not process
+      escapes in Jinja string literals; other versions do, so such code means
+      different things on different versions);
+    - a Proxmox VE API call without `validate_certs: true` and `ca_path`, a
+      TLS switch in the example inventory, and the Controller token in the
+      example vault;
+    - a bare size as the API path's root disk, and a playbook-level `when:`
+      that uses a role default;
+    - disabled TLS verification in a command or environment (`curl -k`,
+      `wget --no-check-certificate`, `http.sslVerify=false`,
+      `GIT_SSL_NO_VERIFY`, `PYTHONHTTPSVERIFY=0`, `verify=False`,
+      `validate_certs: false`), and disabled SSH host-key checking
+      (`host_key_checking = False`, `StrictHostKeyChecking=no`,
+      `UserKnownHostsFile=/dev/null`);
+    - the reviewed structure of logic only the harness can run: the
+      verification gate, attempt directories (unique names, exclusive
+      creation, reuse only through a receipt of the same inputs), the queue
+      change detection and the CA fetch's preconditions.
   - It cannot see what a program does once it runs, nor code that arrives
     through an installed collection or package.
 - **Nothing existing is rewritten in Proxmox access control.** Roles, the
@@ -205,15 +225,116 @@ something it did not create:
 
 | Item | Requirement |
 | --- | --- |
-| Proxmox VE | 9.x (the reference deployment runs 9.3). One node. |
-| Storage | A directory storage for root disks (raw files) with at least ~100 GB free: Controller 32 GB, K3s server 32 GB, template 16 GB, one 16 GB full clone per running task, and during a template upgrade a second copy of the template disk plus a 10 GiB reserve. Large build files go to a separate root-only directory on large storage (`homelab_pve_record_dir`). |
-| Network | One bridge with DHCP for workers and fixed addresses for the two guests. The Controller must reach the Proxmox API (8006) and the K3s API (6443); workers must reach the K3s API. |
-| Outbound internet | Control node: Python package index, Ansible Galaxy, GitHub releases (K3s, Kueue, cloudflared), the Go module proxy and the npm registry (build), the Go download site (when `homelab_go_install`), and the Git release directory on the kernel archive (worker image). Guests: the Ubuntu package mirrors (apt). Workers need no internet for the image (it is preloaded). |
+| Proxmox VE | 9.x, one node (the test run used 9.3.1). |
+| Storage | A **directory** storage with the content types `rootdir` and `images`, holding raw root-disk files, with at least ~100 GB free: Controller 32 GB, K3s server 32 GB, template 16 GB, one 16 GB full clone per running task, and during a template upgrade a second copy of the template disk plus a 10 GiB reserve. The identity check reads a stopped guest's marker from its raw file with `debugfs`, and the template upgrade copies that file, so ZFS and LVM-thin volumes are not supported for these guests. |
+| Record directory | A root-only directory on the node for preload archives and the upgrade's mount point (`homelab_pve_record_dir`, several GiB free). |
+| Network | One bridge. The two persistent guests get fixed addresses; the template and every worker take an address by **DHCP** on that bridge. The Controller must reach the Proxmox API (8006) and the K3s API (6443); workers must reach the K3s API. |
+| Outbound internet | Control node: the Python package index, Ansible Galaxy, GitHub releases (K3s, Kueue, cloudflared), the Go module proxy and the npm registry (build), the Go download site (with `homelab_go_install`), the Linux kernel archive (Git release and its signing key, worker image). Guests: the Ubuntu package mirrors (apt). Workers need no internet for the image (it is preloaded). |
 | Container template | An Ubuntu standard container template on a storage with `vztmpl` content (the example names 24.04; the reference deployment runs 26.04). |
-| Control node | Linux with Python 3.11 or newer, `git`, and SSH access as root to the Proxmox host (for root steps, identity checks and the template). For builds: Go 1.27.5 (or `homelab_go_install`, with `homelab_go_tarball_sha256` set to the published sha256 of `go1.27.5.linux-amd64.tar.gz`, `174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91` on the Go download page; Go 1.24.11 was required before 2026-12-13) and Node.js 22 with npm. For the worker image: `bwrap`, `gpg`/`gpgv`, `xz`, `taskset`. |
-| Operator credential | An administrator's Proxmox API token for Ansible itself (role `Administrator` on `/` is the simple choice). It is used only by the playbooks, never by the Controller. Privileged containers cannot be created with any API token (see "Guests"). |
+| Control node | Linux with Python 3.12 or newer (the pinned ansible-core 2.21.7 requires it; `make venv` refuses an older one), `git`, and SSH as root to the Proxmox host with a key and a pinned host key (below). For builds: Go 1.27.5 (or `homelab_go_install`, with `homelab_go_tarball_sha256` set to the published sha256 of `go1.27.5.linux-amd64.tar.gz`, `174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91` on the Go download page) and Node.js 22 with npm. For the worker image: `bwrap`, `gpg`/`gpgv`, `xz`, `taskset`, and the base image (below). |
+| Operator credential | An administrator's Proxmox API token for Ansible itself (below). It is used only by the playbooks, never by the Controller. Privileged containers cannot be created with any API token (see "Guests"). |
 | Model provider | A Chat Completions endpoint that serves the model id `glm-5.3-flash`, and its API key. That is the single-provider route `cmd/controller` accepts. |
-| Worker base image | An OCI layout archive of the worker base, with its sha256 and manifest digest (see "The worker image build"). |
+
+### Prepare the Proxmox VE node (by hand, once)
+
+These are the steps the test run had to do by hand before the first
+playbook. The playbooks check most of them and stop with a message, but they
+do not make these changes to your node.
+
+1. **Packages on the node** (only if you install anything there with apt):
+   a fresh node without a subscription has only the enterprise repository
+   enabled; switch to the no-subscription repository as the Proxmox VE
+   documentation describes. The playbooks themselves install nothing on the
+   node; they use `pct`, `debugfs` (e2fsprogs) and Python, which a standard
+   install has.
+2. **A directory storage for root disks.** A fresh node's `local` storage is
+   a directory but allows only `iso`, `vztmpl` and `backup`. Either allow
+   root disks there, if the root filesystem has the space:
+
+   ```sh
+   pvesm set local --content iso,vztmpl,backup,rootdir,images
+   ```
+
+   or add a separate directory storage on a large filesystem and name it in
+   `homelab_pve_storage` and `homelab_pve_storage_path`:
+
+   ```sh
+   mkdir -p /srv/homelab-disks
+   pvesm add dir homelab-disks --path /srv/homelab-disks --content rootdir,images
+   ```
+
+   On a ZFS install, `/srv/homelab-disks` can be its own dataset; on an
+   LVM-thin install, it must be a filesystem with enough space.
+3. **A bridge with DHCP.** Either the node's LAN bridge with a DHCP server on
+   that LAN, or a private bridge with NAT and a DHCP server on the node (the
+   test run used a bridge without an uplink, NAT to the node's address, and
+   `dnsmasq` serving DHCP and DNS on it). Set `homelab_pve_bridge`,
+   `homelab_guest_gateway`, `homelab_guest_nameserver` and the two fixed
+   guest addresses accordingly.
+4. **The container template:**
+
+   ```sh
+   pveam update
+   pveam download local ubuntu-24.04-standard_24.04-2_amd64.tar.zst
+   ```
+
+   (`pveam` verifies the template's checksum.) Set `homelab_pve_ostemplate`
+   to `<storage>:vztmpl/<file>`.
+5. **The operator's API token** (for Ansible only):
+
+   ```sh
+   pveum user add ansible@pve --comment "agent-homelab deployment (Ansible)"
+   pveum acl modify / --users ansible@pve --roles Administrator
+   pveum user token add ansible@pve deploy --privsep 0   # prints the secret once
+   ```
+
+   Put the secret (the UUID) into `vault_homelab_pve_operator_token_secret`.
+6. **SSH from the control node to `root` on the node, with a pinned host
+   key.** Compare the host key's fingerprint with the node's console
+   (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` there) before the first
+   login, and keep it in the `known_hosts` file of the user who runs
+   Ansible (or the system-wide one). Name the key in the inventory
+   (`ansible_private_key_file` on the node's entry; the playbooks pass the
+   same port and key to the guest connection). The guests are reached with
+   `pct exec` through this same connection (paramiko), which reads only
+   those `known_hosts` files, not an `ssh_args` option.
+7. **The API certificate's CA** (next section).
+
+### The Proxmox VE API certificate
+
+Certificate verification of the Proxmox VE API is always on; there is no
+setting that turns it off (the old `homelab_pve_validate_certs` is refused).
+A fresh node's API certificate is issued by the node's own cluster CA, which
+the control node does not trust, so name that CA's file:
+
+- `homelab_pve_ca_file: "{{ inventory_dir }}/pve-root-ca.crt"` (the example)
+  and `homelab_pve_ca_fetch: true`. Then `proxmox.yml`, `guests.yml` and
+  `verify.yml` copy `/etc/pve/pve-root-ca.pem` from the node into that file
+  over the SSH connection whose host key you pinned (step 6), never over
+  the unverified API connection, and print its sha256.
+- Compare that sha256 with `sha256sum /etc/pve/pve-root-ca.pem` on the
+  node's console once, and record it in `homelab_pve_ca_sha256`: every later
+  run then requires the CA file to match it and stops otherwise. The file is
+  never overwritten; to replace it, move it away by hand.
+- **The trust chain, plainly.** TLS verification proves only that the API
+  presents a certificate issued by the CA in that file. The file is as
+  trustworthy as the way you got it: the fetch uses the SSH connection to the
+  node, so it is sound only if you verified the node's SSH host key out of
+  band once (preparation step 6), or compared the CA's sha256 with the
+  console and pinned it. Without either, verification only proves
+  consistency with whatever was fetched. The fetch therefore refuses to run
+  when SSH host-key checking is off in effect: `host_key_checking`,
+  `ANSIBLE_HOST_KEY_CHECKING`, the node's `ansible_*host_key_checking`, and
+  `StrictHostKeyChecking=no`/`accept-new` or `UserKnownHostsFile=/dev/null`
+  in its ssh arguments.
+- Or copy the file yourself (`scp root@<node>:/etc/pve/pve-root-ca.pem
+  inventory/<site>/pve-root-ca.crt`, same comparison) and leave
+  `homelab_pve_ca_fetch` off.
+- With a certificate from a publicly trusted CA, leave `homelab_pve_ca_file`
+  empty: the control node's system CAs are used.
+
+The Controller trusts the same CA inside its guest (`controller.yml` installs
+it), so its own API calls verify too.
 
 ### The Controller's Proxmox identity (least privilege)
 
@@ -239,29 +360,38 @@ default `HomelabCodex`):
 | `/storage/<storage>` | no | `HomelabCodexStorage` | `Datastore.AllocateSpace` |
 | `/sdn/zones/localnetwork/<bridge>` | no | `HomelabCodexBridge` | `SDN.Use` |
 
-Grant each entry to the user and to its token. With `privsep=1`, the token's
-rights are the intersection of both. The token needs no `Pool.Allocate`
-(pool membership on a clone is checked with `VM.Allocate` on the pool), no
-`VM.Config.*`, `VM.Console`, `VM.Snapshot*`, `Sys.*`,
-`Permissions.Modify` or `Datastore.Audit`, and nothing on `/`. The reference
-deployment grants more. This minimum is **not yet proven by a live clone**.
-If your version refuses a clone, add only the missing privilege, by hand,
-and note why.
+Each entry is granted to the user and to its token. With `privsep=1`, the
+token's rights are the intersection of both. The token needs no
+`Pool.Allocate` (pool membership on a clone is checked with `VM.Allocate` on
+the pool), no `VM.Config.*`, `VM.Console`, `VM.Snapshot*`, `Sys.*`,
+`Permissions.Modify` or `Datastore.Audit`, and nothing on `/`. The test run
+proved this minimum on Proxmox VE 9.3.1: with this token a full clone into
+the pool, its status, configuration and resource reads, start, stop and
+destroy all succeeded, while stopping the K3s guest and reading the
+Controller guest's configuration were refused (403).
 
 Without `-e homelab_pve_prereqs_mode=apply`, `proxmox.yml` only reads and
-reports. To create the user and token by hand:
+reports. To create the user and token by hand instead:
 
 ```sh
 pveum user add codex-controller@pve --comment "agent-homelab Controller"
 pveum user token add codex-controller@pve controller --privsep 1   # prints the secret once
-# then: vault_homelab_pve_controller_token = codex-controller@pve!controller=<secret>
+# then, in vault.yml: vault_homelab_pve_controller_token = codex-controller@pve!controller=<secret>
 ```
 
 With `homelab_pve_create_controller_token: true` (and
-`homelab_pve_vault_password_file`), the apply run creates them instead. It
-does so only when both are absent. It writes the secret encrypted with your
-vault password to `group_vars/all/pve_controller_token.vault.yml` and never
-prints it. A rerun finds that file and changes nothing.
+`homelab_pve_vault_password_file`), the apply run creates them. It does so
+only when both are absent, writes the secret encrypted with your vault
+password to `group_vars/all/pve_controller_token.vault.yml` (one vault
+envelope) and never prints it. A rerun finds that file and changes nothing.
+
+**One source for the Controller's token.** When that file exists it is the
+only place that defines `vault_homelab_pve_controller_token`: do not put the
+key into `vault.yml` as well. Group-vars files load alphabetically, so a
+second definition in `vault.yml` would silently replace the created token
+(in the test run, with the example's placeholder). The example vault
+therefore does not define it, and `proxmox.yml` and `controller.yml` refuse to
+continue when the token file exists and the effective value differs from it.
 
 ## Guests
 
@@ -271,11 +401,18 @@ prints it. A rerun finds that file and changes nothing.
 | K3s server | privileged | `nesting=1`, `/dev/kmsg`, `lxc.apparmor.profile: unconfined`, `lxc.mount.auto: proc:rw sys:rw` | a **root step** on the Proxmox host, or by hand |
 | Worker template and its clones | privileged | `nesting=1`, `/dev/kmsg` | a **root step** on the Proxmox host, or by hand |
 
+- **What the API path may do.** Creating an unprivileged container with
+  `nesting=1` needs no root: the operator token does it. Its root disk is
+  requested as `<storage>:<GiB>`, which makes Proxmox VE allocate a new
+  volume. (A bare size was sent by the collection as `rootfs=<n>`, which
+  Proxmox VE 9 reads as a host path and refuses for any token: "Only root
+  can pass arbitrary filesystem paths". That was the API failure of the test
+  run; nothing about the Controller guest needs root.)
 - **Why root steps.** Proxmox VE lets only `root@pam` create a privileged
   container, set its feature flags, or pass a device through. No API token
   can do it, so those steps run as root on the Proxmox host over SSH
   (`pct create`/`pct set`/`pct start`, `lineinfile` on
-  `/etc/pve/lxc/<vmid>.conf`).
+  `/etc/pve/lxc/<vmid>.conf`, tested on the test node).
 - **Root steps are off by default** (`homelab_pve_root_steps: false`). Then
   you create the privileged guests yourself, and the playbooks only check
   them:
@@ -284,12 +421,10 @@ prints it. A rerun finds that file and changes nothing.
     `deploy/ansible/roles/guest/tasks/host_create.yml`;
   - then start the guest and write its marker:
     `pct exec <vmid> -- sh -c 'echo "agent-homelab component=k3s vmid=<vmid>" > /etc/homelab-managed'`.
-- **Editing the cluster filesystem is untested.** Writing the raw keys with
-  `lineinfile` on `/etc/pve` has not been tried on a real host.
-- **The Controller guest's mode is a choice.** The reference deployment runs
-  it privileged. Unprivileged is the safer default and is **not yet proven**
-  live; set `homelab_controller_guest.unprivileged: false` to match the
-  reference.
+- **The Controller guest's mode is a choice.** Unprivileged is the default
+  and ran in the test run. The reference deployment runs it privileged; set
+  `homelab_controller_guest.unprivileged: false` to match it (not tested by
+  these playbooks).
 
 What the privileged settings mean. They apply only to guests that carry this
 project's tags:
@@ -312,6 +447,95 @@ project's tags:
 Give the K3s guest and the workers no other workload, keep their network
 private, and keep the Proxmox API reachable only from where it must be.
 
+## The K3s server and Kueue
+
+- The server carries the taint `codex-control=true:NoSchedule`, so worker
+  Pods never run on it. CoreDNS, local-path-provisioner and metrics-server get
+  the matching toleration from `tools/provisioning/render_k3s_addons.py`.
+- **The Kueue controller gets the same toleration**
+  (`homelab_k3s_control_toleration`, compared with the renderer's by the
+  contract test). On a new deployment the server is the only node that never
+  goes away (workers are cloned and destroyed per task), and an upstream
+  Kueue manager without the toleration stays Pending, so no Job is ever
+  admitted (the test run's finding). The reference deployment runs Kueue on
+  a persistent worker node instead; a fresh deployment has none.
+- Readiness is read as the server's admin (`k3s kubectl get --raw=/readyz`
+  with the server's kubeconfig): K3s runs the API server with anonymous
+  access off, so an unauthenticated probe is refused (401) forever.
+- After the Kueue manifest is applied, the play waits for its controller to
+  be Available and only then applies `deploy/kueue/codex-queues.yaml`
+  (retrying while the controller's webhook starts). A queue object counts
+  as changed only when it was absent or its spec differs, so a rerun changes
+  nothing.
+- Known, without effect in the test run: K3s 1.37 also ships a packaged
+  `helm-install-gateway-api-crd` Job that stays Pending on the tainted
+  server (the renderer does not cover it). Workers carry no taint, so it will
+  schedule onto the first worker clone that joins: it pulls its image there,
+  shares the worker with the task's Job, and starts again on the next clone
+  after that worker is destroyed. It blocks nothing, but expect it in
+  `kubectl get pods -A` during the first task. A cloned worker's agent also
+  logs `failed to retag images ... can't cast reference.canonicalReference
+  to NamedTagged` for the digest name while both names are present.
+
+## The worker base image
+
+`worker-image.yml` derives the worker image from a **base image** that you
+provide as a file. The repository does not ship one. What it must be, and
+why:
+
+| Requirement | Why |
+| --- | --- |
+| linux/amd64 | The rootfs tool refuses other platforms; the K3s binary and the Go toolchain are amd64. |
+| Debian 12 (bookworm) userland, glibc 2.36 | Git is built offline *inside* the base's own userland and must link only against its libraries (`libc.so.6`, `libz.so.1`, `libpcre2-8.so.0`). |
+| `gcc-12`, `make`, the zlib and PCRE2 headers | Building Git (with `USE_LIBPCRE2`). The build root records the sha256 of `usr/bin/x86_64-linux-gnu-gcc-12`, the real compiler driver (`usr/bin/gcc-12` is a symbolic link to it in bookworm). |
+| `/bin/sh`, `ldd`, `/usr/bin/prlimit` (util-linux), `/etc/os-release` | Gate G and the worker's source policy (`ResourceLimiterBinary`). |
+| Node.js and the Codex CLI (`codex` on `PATH`) | `codex-agentd` runs the Codex CLI for every turn. |
+| No credential in its configuration | The derive tool refuses a base with a non-empty credential-named environment variable. |
+| An OCI image layout archive (`index.json`, `blobs/sha256/...`) | The form the tools read; they select the image by its manifest digest, never by name. |
+
+The reference deployment's base was built from the official Docker
+`node:20-bookworm` image (a Debian bookworm image with the build tools
+above) plus the Codex CLI. One way to make such a base yourself, pinned by
+digest:
+
+```sh
+# 1. The public base, by digest. <docker-hub> is Docker Hub's registry host.
+#    The sha256 of the raw manifest the tag names today is its digest (an
+#    index over all platforms, which pins each of them). Compare it with a
+#    second, independent record of the same tag (the official images'
+#    published digest list) before you use it.
+skopeo inspect --raw docker://<docker-hub>/library/node:20-bookworm | sha256sum
+# 2. Add the Codex CLI in one layer (pin its version).
+cat > Containerfile <<'EOF'
+FROM <docker-hub>/library/node@sha256:<digest-recorded-by-the-deployer>
+RUN npm install --global @openai/codex@<version> && codex --version
+EOF
+buildah build --platform linux/amd64 -t localhost/codex-worker-base:<version> .
+# 3. Export it as an OCI layout archive and record what the inventory needs.
+skopeo copy containers-storage:localhost/codex-worker-base:<version> \
+  oci-archive:/srv/codex-images/worker-base.tar
+sha256sum /srv/codex-images/worker-base.tar          # homelab_worker_image_base_sha256
+tar -xOf /srv/codex-images/worker-base.tar index.json # manifests[0].digest: homelab_worker_image_base_manifest
+```
+
+`docker build` and then `docker save` (Docker 25 or newer writes an OCI
+layout) work as well. Set `homelab_worker_image_base_layers` to the number of
+layers of that manifest.
+
+**The digest of `node:20-bookworm` is not given here**: it changes with every
+rebuild of that image, and it could not be verified offline when this guide
+was written. Record the index digest that `skopeo inspect --raw ... |
+sha256sum` prints, and compare it with the digest that the Docker official
+images' `repo-info` repository lists for `node:20-bookworm` on the same day
+(`repos/node/remote/20-bookworm.md`). Use the image only when both agree,
+write the digest into your site notes next to
+`homelab_worker_image_base_sha256`, and pin `@openai/codex@<version>`. The
+Codex CLI layer is a supply-chain input **without a hash pin**: that npm
+install relies on the registry's integrity data.
+The optional layer-by-layer comparison with a previous image
+(`homelab_worker_image_control_archive`) assumes the reference deployment's
+12-layer base; leave it empty for any other base.
+
 ## Supported topology and what is not automated
 
 Supported: one Proxmox VE node, one Controller guest, one K3s server guest,
@@ -324,82 +548,179 @@ Not automated, on purpose:
 | Item | Why |
 | --- | --- |
 | Deleting anything | See "Guarantees". Clean-up is a manual, deliberate decision. |
-| The worker **base** image | The worker image is derived from a base OCI image that this repository does not yet provide a recipe for (see below). |
+| The node preparation above | It changes the node's storage, network and access control. |
+| The worker **base** image | It is a supply-chain input you choose and verify (see above). |
 | Cloudflare account setup | Ansible never automates a third-party account. |
 | The Session runtime, Hermes | Separate components, outside a first deployment. |
 | Privileged guest creation without `homelab_pve_root_steps` | Needs `root@pam`; you decide whether Ansible may act as root on the host. |
 
-## Run sequence
+## First deployment, step by step
 
-All commands run in `deploy/ansible` on the control node; add
-`--ask-vault-pass` (or `--vault-password-file`). `--check --diff` is
-meaningful per stage once the previous stages exist. On a fresh host, the
-later stages' checks cannot read guests or clusters that do not exist yet, and
-they stop with a clear message.
+All commands run in `deploy/ansible` on the control node with
+`-i inventory/<site>/hosts.yml` and `--ask-vault-pass` (or
+`--vault-password-file <file>`). Before each run, `ansible-inventory --graph`
+shows what the inventory names. Times are from the nested test run.
 
 1. **Control node.** `make venv` (pip with `--require-hashes`) and
    `make collections` (downloads the pinned collections and checks their
-   sha256 before installing).
-2. **Inventory.**
+   sha256 before installing). `make lint` is optional.
+2. **Prepare the node** as described above (storage, bridge, template,
+   operator token, SSH with a pinned host key, CA file).
+3. **Inventory.**
    - Copy `inventory/example` to `inventory/<site>` (ignored by Git) and
-     replace every documentation value. The guests are not inventory hosts;
-     their VMIDs are the variables `homelab_controller_vmid`,
-     `homelab_k3s_vmid` and `homelab_worker_template_vmid`.
+     replace every documentation value (see "Settings you must set").
    - Create `group_vars/all/vault.yml` from `vault.example.yml`, fill it in,
-     run `ansible-vault encrypt` on it, and delete the example file from your
-     copy. Generate tokens with
-     `python3 -c 'import secrets; print(secrets.token_urlsafe(48))'`.
-   - Pin `homelab_k3s_binary_sha256`. The play also checks it against the
-     release's published `sha256sum-amd64.txt`; both come from the same
-     release origin.
-   - Pin `homelab_kueue_manifest_sha256` by hashing the release's
-     `manifests.yaml` after reviewing it.
-   - Set `homelab_controller_retirement_optin: true` if you accept running
-     the retained executable line (see "Security notes"). Without it the
-     roles refuse to deploy the Controller.
-3. **Proxmox prerequisites.** `ansible-playbook proxmox.yml` reports what
-   exists. Create what is missing by hand, or run with
-   `-e homelab_pve_prereqs_mode=apply`.
-4. **Guests.** `ansible-playbook guests.yml`, with
-   `-e homelab_pve_root_steps=true` if Ansible may create the privileged K3s
-   guest as root (otherwise create it by hand first).
-5. **K3s server.** `ansible-playbook k3s-server.yml`.
-6. **Build.** `ansible-playbook build.yml` builds the binaries, the UI and
-   `codex-agentd` from one exported Git tree. Steps 3-6 together are
-   `site.yml`.
-7. **Worker image.** `ansible-playbook worker-image.yml` (long-running). It
+     `ansible-vault encrypt` it, and delete the example file from your copy.
+     Generate tokens with
+     `python3 -c 'import secrets; print(secrets.token_urlsafe(48))'`. Leave
+     `vault_homelab_pve_controller_token` out when `proxmox.yml` creates the
+     token (step 4).
+4. **Proxmox prerequisites.** `ansible-playbook proxmox.yml` reads and
+   reports (and fetches the CA file, step 2). Then create what is missing:
+   `-e homelab_pve_prereqs_mode=apply -e homelab_pve_create_controller_token=true`
+   (with `homelab_pve_vault_password_file` set). The token goes into
+   `group_vars/all/pve_controller_token.vault.yml`. A rerun changes nothing.
+5. **Guests.** `ansible-playbook guests.yml -e homelab_pve_root_steps=true`
+   (or create the K3s guest by hand first). About 2 minutes.
+6. **K3s server.** `ansible-playbook k3s-server.yml`. About 12 minutes
+   (every task in a guest is a `pct exec` round trip).
+7. **Build.** `ansible-playbook build.yml` builds the binaries, the UI and
+   `codex-agentd` from one exported Git tree into
+   `<artifact root>/<tree>/` and writes the **release receipt**
+   `<private dir>/release-receipt.json`. Every later playbook takes
+   `homelab_release_tree` from that receipt and prints the tree it uses
+   (with a warning when an explicit `homelab_release_tree` differs from the
+   receipt); you never copy the tree by hand (set `homelab_release_tree`
+   only to roll back). The receipt is read on the control node, so with a
+   separate build host set `homelab_release_tree` explicitly. Steps 4-7
+   together are `site.yml`.
+8. **Worker image.** Make the base image (above), clone the mirror bare
+   (`git clone --bare <this repository> /srv/codex-mirror/agent-homelab.git`,
+   then read its `git -C <mirror> rev-parse refs/heads/main` into
+   `homelab_worker_mirror_commit`), and set the image settings. Then
+   `ansible-playbook worker-image.yml` (build 3-5 minutes, pin about 6). It
    prints the image digest; set
    `homelab_worker_image: localhost/codex-worker@sha256:<digest>`.
-8. **Worker template.**
+9. **Worker template.** About 8 minutes:
 
    ```sh
    ansible-playbook worker-template.yml -e homelab_pve_root_steps=true \
      -e homelab_confirm_create_template=<vmid> -e homelab_confirm_convert_template=<vmid>
    ```
 
-9. **Controller.** `ansible-playbook controller.yml`. Intake stays paused
-   (`homelab_controller_intake_paused: true` in the example).
-10. **Verify** (read-only, any time): `ansible-playbook verify.yml`.
-11. **First test task** (optional). Open intake with
+10. **Controller.** `ansible-playbook controller.yml` (about 20 minutes on
+    the first run, most of it copying the UI file by file). Intake stays
+    paused (`homelab_controller_intake_paused: true` in the example). It
+    ends with a read-back of health, readiness, the UI and gateway, the
+    running environment and the listeners.
+11. **Verify** (read-only, any time): `ansible-playbook verify.yml`. It
+    prints one PASS/FAIL row per check and how many checks ran against how
+    many were expected (26: 6 Proxmox, 13 K3s, 7 Controller). A check that
+    did not run is a FAIL. To leave a component out deliberately (for
+    example before step 10), pass
+    `-e '{"homelab_verify_skip": ["controller"]}'` (a list; `k3s` and
+    `controller` only); it is then reported as SKIPPED, never as PASS.
+    The run ends with `VERIFIED: N of N expected checks ran, all PASS`, or
+    fails with `NOT VERIFIED`: `--limit` is refused, and a tag selection or
+    `--start-at-task` that skips the report fails the final gate. **A run
+    that does not end with the `VERIFIED` line is not a verification.**
+12. **First test task** (optional; not exercised yet). Open intake with
     `controller.yml --tags intake -e homelab_controller_intake_paused=false`,
     then run
     `first-task.yml -e homelab_first_task_confirm=submit-one-task`. It submits
     one task, starts at most one attempt and only reads the states back.
+
+### Settings you must set
+
+Documentation values below; the example inventory has every one of them.
+Secrets go into `vault.yml` (see `vault.example.yml`), never into `main.yml`.
+
+| Setting | Meaning | Example |
+| --- | --- | --- |
+| `ansible_host`, `ansible_user`, `ansible_private_key_file` (in `hosts.yml`) | SSH to the node as root | `192.0.2.10`, `root`, `/home/<user>/.config/homelab/node_ed25519` |
+| `homelab_pve_api_url`, `homelab_pve_api_host`, `homelab_pve_node` | The API endpoint and the node's name | `https://192.0.2.10:8006`, `192.0.2.10`, `pve-node` |
+| `homelab_pve_ca_file`, `homelab_pve_ca_fetch` | The API certificate's CA (above) | `{{ inventory_dir }}/pve-root-ca.crt`, `true` |
+| `homelab_pve_operator_token_user`, `_id`, `vault_homelab_pve_operator_token_secret` | The operator token (step 5 of the preparation) | `ansible@pve`, `deploy` |
+| `homelab_pve_storage`, `homelab_pve_storage_path` | The directory storage for root disks and its path | `local`, `/var/lib/vz` |
+| `homelab_pve_bridge`, `homelab_guest_gateway`, `homelab_guest_nameserver` | The bridge and the guests' gateway and resolver | `vmbr0`, `192.0.2.1`, `192.0.2.53` |
+| `homelab_pve_ostemplate` | The container template | `local:vztmpl/ubuntu-24.04-standard_24.04-2_amd64.tar.zst` |
+| `homelab_pve_record_dir` | Root-only directory on the node for archives | `/var/lib/homelab-records` |
+| `homelab_controller_vmid`, `homelab_k3s_vmid`, `homelab_worker_template_vmid` | Guest VMIDs (persistent guests outside 3000-4999; template 3900-3902) | `2300`, `2301`, `3900` |
+| `homelab_controller_guest_address`, `homelab_k3s_guest_address`, `homelab_k3s_api_url` | Fixed guest addresses and the K3s API as the Controller reaches it | `192.0.2.30/24`, `192.0.2.31/24`, `https://192.0.2.31:6443` |
+| `homelab_k3s_version`, `homelab_k3s_binary_sha256` | The pinned K3s release and the sha256 of its `k3s` binary (also checked against the release's `sha256sum-amd64.txt`) | `v1.37.0+k3s1` |
+| `homelab_kueue_version`, `homelab_kueue_manifest_sha256` | The pinned Kueue release and the sha256 of its reviewed `manifests.yaml` | `v0.19.5` |
+| `homelab_worker_image_base_archive`, `_base_sha256`, `_base_manifest`, `_base_layers` | The base image (above) | `/srv/codex-images/worker-base.tar`, `12` |
+| `homelab_git_version`, `homelab_git_tarball_url`, `homelab_git_tarball_sha256`, `homelab_git_signature_url`, `homelab_git_release_key_url` | Git's signed release tarball on the Linux kernel archive (`pub/software/scm/git/`) and the release key (kernel `pgpkeys` repository); the key's fingerprint is pinned in `homelab_git_release_fingerprint` | `2.56.1` |
+| `homelab_worker_mirror_source`, `homelab_worker_mirror_commit` | A **bare** clone of this repository and the commit its `refs/heads/main` names | `/srv/codex-mirror/agent-homelab.git` |
+| `homelab_worker_repositories` | The worker's source policy: `Location` must be `/opt/codex-repositories/agent-homelab.git` (where the image keeps the mirror), `Transport: file`, `AllowFile: true` | see the example |
+| `homelab_controller_repositories` | Repositories the Controller may fetch (same names as above) | see the example |
+| `homelab_worker_image` | The gated image, by digest (printed by step 8) | `localhost/codex-worker@sha256:<digest>` |
+| `homelab_controller_routes.cch.base_url`, `vault_homelab_model_route_api_key` | The model endpoint and its key | `https://llm-gateway.example.invalid/v1` |
+| `homelab_worker_result_author_name`, `_email` | GitHub noreply identity of worker commits | `0+example@users.noreply.github.com` |
+| `homelab_controller_retirement_optin` | You accept the retained executable line (see "Security notes") | `true` |
+| `vault_homelab_*` | Every credential (see `vault.example.yml`) | |
+
+The private directory on the control node (`homelab_private_dir`, default
+under `$HOME/.local/share/codex-homelab`) holds the build artifacts, the
+release receipt, the identity nonces and the worker image's work
+directories; keep it on a filesystem with ~10 GB free.
+
+### Check mode (`--check --diff`), stage by stage
+
+Check mode never changes anything. Where a stage needs the output of an
+earlier step that check mode does not produce, it reports what an apply run
+would do (as a change) instead of failing:
+
+| Playbook | What `--check --diff` shows |
+| --- | --- |
+| `proxmox.yml` | In apply mode, the list of what an apply run would create (pool, roles, user and token, ACL entries), reported as a change; nothing is sent. Needs the CA file: on a fresh control node check mode stops with that reason (it does not write the file); run once without `--check` first, or copy it by hand. |
+| `guests.yml` | Guests that would be created; existing guests are checked. |
+| `k3s-server.yml` | On a guest without K3s: one "would install K3s ..." change, and nothing that needs the binary or the API. With K3s running: the real differences, and the queues only once the Kueue API exists. |
+| `build.yml` | A complete build of this tree: nothing to do. Otherwise: "would build tree ...". |
+| `worker-image.yml` | Not supported; the play stops with that message (every step needs the previous step's output). |
+| `worker-template.yml` | Without the template: a clear refusal ("does not exist"). |
+| `controller.yml` | The files that would change. Units not yet installed are reported as "would install and start"; a Kubernetes token that only an apply run can read is noted, not refused. The read-back runs only in apply mode. |
+| `template-upgrade.yml`, `first-task.yml` | Not meaningful (they act on the confirmed target); use the confirmations instead. |
+
+### Restarting after a failure
+
+Every stage can be rerun after a failure; nothing has to be deleted by hand:
+
+- `build.yml` builds each attempt into a new work directory and a staging
+  directory that becomes `<artifact root>/<tree>/` only after its manifest is
+  written. An interrupted attempt is left as it is; the next run starts a new
+  one. Attempt names carry a timestamp and a random suffix and are created
+  with an exclusive `mkdir`, so a name never comes back, even after you
+  removed directories by hand, and nothing of an interrupted attempt can be
+  published.
+- `worker-image.yml` keeps one work directory per set of inputs. Every step
+  (Git build, Git layer, worker layer, derived image) writes into its own
+  numbered attempt directory and is finished only when its completion
+  receipt `<step>-<n>.json` exists; that receipt is written only by the run
+  that produced the output. A rerun reuses finished steps and starts an
+  unfinished one in a new directory; the tools themselves write to a
+  `.pending` name and link the output only after their checks. The build
+  root and the gate's rootfs work the same way. Every run prints how many
+  unfinished attempt directories it found (kept, never deleted).
+- On the K3s server, the preload archive is exported to a pending name and
+  becomes `worker-image-pinned.tar` only after its check passed.
+- Abandoned attempt directories are never deleted by the playbooks; remove
+  them yourself when you need the space.
 
 ## What each playbook does
 
 | Playbook | Hosts | Changes |
 | --- | --- | --- |
 | `site.yml` | all | `proxmox.yml`, `guests.yml`, `k3s-server.yml`, `build.yml` in order |
-| `proxmox.yml` | control node (API) | reads and reports (default); apply mode creates absent pool, roles, ACL entries and, opt-in, the user and token |
+| `proxmox.yml` | control node (API), Proxmox host (CA file) | reads and reports (default); apply mode creates absent pool, roles, ACL entries and, opt-in, the user and token |
 | `guests.yml` | API + Proxmox host | creates the Controller guest through the API if absent; creates the K3s guest as root if absent and allowed; checks identity; starts them |
-| `k3s-server.yml` | K3s guest | pinned K3s binary (checked against the release's checksums), config with the control taint and agent token, containerd drop-in, tolerating addons rendered by `tools/provisioning/render_k3s_addons.py`, namespace, accounts, RBAC (`deploy/kubernetes` plus the namespaced Role), Kueue and queues (`deploy/kueue`), the two Secrets and the Controller's token Secret |
-| `build.yml` | build host | builds from one exported Git tree (`CGO_ENABLED=0 -mod=readonly -trimpath -buildvcs=false`, Go version and Node major enforced); writes `manifest.json` with every sha256 |
+| `k3s-server.yml` | K3s guest | pinned K3s binary (checked against the release's checksums), config with the control taint and agent token, containerd drop-in, tolerating addons rendered by `tools/provisioning/render_k3s_addons.py`, namespace, accounts, RBAC (`deploy/kubernetes` plus the namespaced Role), Kueue with the control-taint toleration and the queues (`deploy/kueue`), the two Secrets and the Controller's token Secret |
+| `build.yml` | build host | builds from one exported Git tree (`CGO_ENABLED=0 -mod=readonly -trimpath -buildvcs=false`, Go version and Node major enforced); writes `manifest.json` with every sha256 and the release receipt |
 | `controller.yml` | host, K3s guest, Controller guest | reads the CAs and the Controller's token; validates every input against the binaries' start-up rules; installs the release tree (hashes compared); renders `0600` root-owned configuration, units and the intake drop-in; restarts only what changed; reads back health, loopback listeners and the running environment |
 | `worker-image.yml` | build host + K3s guest | builds the worker image with `tools/provisioning/worker_image_*.py`, runs the offline in-image gate, then imports it and names it by digest on the K3s server |
 | `worker-template.yml` | host, K3s guest, template guest | first creation of the template (root steps, two confirmations) |
-| `template-upgrade.yml` | Controller + host | new image into a **copy** of the template disk, archive checked against the confirmed digest, pointer switch; once per image |
-| `verify.yml` | all | read-only PASS/FAIL table |
+| `template-upgrade.yml` | Controller + host | new image into a **copy** of the template disk (`pct template` names it `base-<vmid>-disk-<n>.raw`; the copy gets the next `vm-<vmid>-disk-<n>.raw`), archive checked against the confirmed digest, pointer switch; once per image |
+| `verify.yml` | all | read-only PASS/FAIL table with the count of checks that ran |
 | `first-task.yml` | Controller guest | optional, confirm-gated single task |
 
 ### The worker image build
@@ -409,10 +730,12 @@ The domain logic stays in the tools: `worker_image_rootfs.py`,
 `worker_image_layers.py`, `worker_image_derive.py` and
 `worker_image_check.py`.
 
-- **Resumable.** Every step writes into a work directory named after all
-  inputs (release tree, base manifest, mirror commit, Git version).
-  `inputs.json` records them, and a directory made from other inputs is
-  refused, never reused.
+- **Inputs.** The work directory is named after every input (release tree,
+  base manifest, mirror commit, Git version); `inputs.json` records them,
+  and a directory made from other inputs is refused, never reused. Before
+  anything runs, the play checks that a release receipt exists, that the
+  mirror source is a bare repository, and that the worker repository points
+  at the image's mirror path.
 - **Steps:**
   1. **Build root.** The base archive is checked against its sha256 and
      assembled offline.
@@ -422,13 +745,12 @@ The domain logic stays in the tools: `worker_image_rootfs.py`,
      full fingerprint. Git is built twice without network inside the base's
      userland, and the two install trees must be identical.
   3. **Layers and image.** A Git layer and a worker layer: `codex-agentd`
-     from the same release as the Controller, the Go toolchain and a pinned
-     bare source mirror. Their receipts are checked against the files and
-     the inputs. Then the derived OCI archive.
+     from the same release as the Controller, the Go toolchain and the
+     pinned mirror. Their receipts are checked against the files and the
+     inputs. Then the derived OCI archive.
   4. **Gate G (mandatory, offline).** It runs in a rootfs assembled from the
      derived archive and checks:
-     - the expected number of layers and the release's agentd hash (from the
-       tool's receipt);
+     - the expected number of layers and the release's agentd hash;
      - the Git version and Git's library links;
      - three runs of `codex-agentd -self-test-source`: a real source checkout
        on one CPU within 15 s, with the policy bound under a tmpfs at `/run`;
@@ -440,22 +762,16 @@ The domain logic stays in the tools: `worker_image_rootfs.py`,
      executable, and the gate fails on the old image.
   5. **Pin.** On the K3s server: import, add the digest name, export both
      names into one archive (checked), and inspect the image as containerd
-     unpacked it.
-- **Base image requirements.**
-  - A 12-layer linux/amd64 Debian bookworm (glibc 2.36) userland with
-    `gcc`, `make`, the zlib and pcre2 headers, `prlimit`, `ldd`, `bash`,
-    `python3` and the `codex` CLI.
-  - The image check tool assumes 12 base layers: 12, then 13 with the Git
-    layer, then 14 with the worker layer.
-  - The self-test runs `codex-agentd`, which refuses to run without
-    `homelab_controller_retirement_optin: true`.
+     unpacked it (in `<record dir>/mnt`, created by the play).
+- The self-test runs `codex-agentd`, which refuses to run without
+  `homelab_controller_retirement_optin: true`.
 
 ## Day-2 operations
 
 | Task | How |
 | --- | --- |
 | Upgrade the Controller, gateway and UI | Check out the new revision, run `build.yml`, then `controller.yml`. A new tree gets its own directory; units switch to it and only changed services restart. |
-| Roll back | `controller.yml -e homelab_release_tree=<previous tree>` (the old tree is still installed and its artifacts are still in the artifact root). |
+| Roll back | `controller.yml -e homelab_release_tree=<previous tree>` (the old tree is still installed and its artifacts are still in the artifact root). The release receipt keeps naming the last build; set the variable in the inventory to stay on the older tree. |
 | Pause or resume intake | `controller.yml --tags intake -e homelab_controller_intake_paused=true` (or `false`). Paused: new work is refused with `503 intake_paused`; observation, cancellation and settlement continue. The switch is read at start-up, so the Controller restarts. |
 | Rotate a credential | Change it in the vault and run `controller.yml` (or `k3s-server.yml` for the Kubernetes Secrets). The principals file stores only sha256 hashes. Rotate the Proxmox token in Proxmox by hand first, then the vault. |
 | Rebuild the worker image | Pause intake; run `worker-image.yml`; run `template-upgrade.yml -e homelab_confirm_template_upgrade=<vmid>:<digest-hex>`; run `controller.yml` with the new `homelab_worker_image`; verify; resume intake when satisfied. Roll back with the reverse pointer switch printed by the upgrade and the previous digest. |
@@ -484,11 +800,13 @@ The domain logic stays in the tools: `worker_image_rootfs.py`,
 
 ## Security notes
 
-- **Vault.** `vault.yml` holds every credential and nothing else. That
-  includes the operator's token secret, the Controller's Proxmox token, the
-  K3s agent token, the optional Kubernetes token, the model provider key,
-  every bearer token and the tunnel token. Encrypt it, keep the password file
-  outside the repository (`0600`), and never commit a site inventory.
+- **Vault.** `vault.yml` holds every credential and nothing else: the
+  operator's token secret, the K3s agent token, the optional Kubernetes
+  token, the model provider key, every bearer token and the tunnel token. The
+  Controller's Proxmox token is in `pve_controller_token.vault.yml` when
+  `proxmox.yml` created it, and only then not in `vault.yml` (see "One source
+  for the Controller's token"). Encrypt both, keep the password file outside
+  the repository (`0600`), and never commit a site inventory.
 - **No secret in output.** Every task that reads, sends or derives a
   credential is `no_log: true` (enforced by the contract test, including
   aliases), so `--diff` never shows a secret file. Read-backs print only
@@ -517,17 +835,26 @@ The domain logic stays in the tools: `worker_image_rootfs.py`,
   - The K3s binary, the Kueue manifest, cloudflared, the Git tarball and the
     optional Go tarball are pinned by sha256; Git is also checked by
     signature.
-  - Nothing is fetched by `curl | sh`.
+  - The Ubuntu container template and the guests' apt packages rely on
+    Proxmox VE's and Ubuntu's own verification; the npm and Go module
+    downloads of `build.yml` rely on the lock files; the worker base image is
+    pinned by the digest you record.
+  - The Proxmox VE API certificate is always verified (with the node's CA
+    file); nothing is fetched by `curl | sh`.
 
 ## Validation of the playbooks (for contributors)
 
 - `tests/provisioning/test_ansible_deploy.py` (registered in
   `scripts/run-python-contracts.py`) runs the safety policy in
   `tests/provisioning/ansible_policy.py` (standard library and PyYAML only)
-  on the tree and on 87 planted defects; each must be found for its reason.
+  on the tree and on 123 planted defects; each must be found for its reason.
 - It also checks the Controller's templates against start-up rules read from
-  the binaries' source.
-- With Jinja2 installed, it renders the templates as well. Without Jinja2,
-  only those rendering tests skip.
+  the binaries' source, and holds the playbooks to the fixes of the
+  2026-12-13 test run (one test per finding).
+- With Jinja2 installed, it renders the Controller's templates as well.
+  **Harness-only:** with ansible-core installed (the `make venv`
+  environment), it renders the playbooks' own Jinja expressions with
+  ansible-core itself, and with `community.proxmox` it checks the
+  collection's disk argument handling. Without them only those tests skip.
 - `make lint` in `deploy/ansible` runs `--syntax-check` on every playbook and
   `ansible-lint --profile production`.

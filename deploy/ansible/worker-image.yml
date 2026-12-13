@@ -1,8 +1,10 @@
 ---
-# Long-running; never part of site.yml. Resumable: rerun after a failure and
-# finished steps are skipped (their outputs exist and belong to the same
-# inputs). The offline in-image gate (Gate G) is part of the build play and
-# has no switch; the pin play refuses a build without a matching gate result.
+# Long-running; never part of site.yml; no check mode. Restartable: rerun
+# after a failure and every finished step (one with its completion receipt)
+# is reused; an unfinished step starts again in a new attempt directory and
+# nothing is deleted. homelab_release_tree comes from build.yml's receipt.
+# The offline in-image gate (Gate G) is part of the build play and has no
+# switch; the pin play refuses a build without a matching gate result.
 # Requires the image tools tools/provisioning/worker_image_*.py.
 - name: Build and gate the worker image on the build host
   hosts: build_hosts

@@ -14,7 +14,8 @@
       - homelab_wi_gate.inputs.release_tree == homelab_release_tree
       - homelab_wi_gate.inputs.base_manifest == homelab_worker_image_base_manifest
       - homelab_wi_gate.inputs.mirror_commit == homelab_worker_mirror_commit
-      - homelab_wi_gate.manifest == (lookup('ansible.builtin.file', homelab_worker_image_workdir ~ '/derive.json') | from_json).manifest
+      - homelab_wi_gate.manifest == (lookup('ansible.builtin.file', homelab_wi_gate.image_receipt) | from_json).manifest
+      - (lookup('ansible.builtin.file', homelab_wi_gate.image_receipt) | from_json).output == homelab_wi_gate.image
     fail_msg: The gate result does not belong to this build; run worker-image.yml's build play to the end first.
 
 - name: Set the image names
@@ -22,13 +23,14 @@
     homelab_wi_digest_ref: "localhost/codex-worker@{{ homelab_wi_gate.manifest }}"
     homelab_wi_k3s: "{{ homelab_worker_image_k3s_dir }}"
 
-- name: A1 create the record directory on the K3s server
+- name: A1 create the record directory and the inspection mount point on the K3s server
   ansible.builtin.file:
-    path: "{{ homelab_wi_k3s }}"
+    path: "{{ item }}"
     state: directory
     mode: "0700"
     owner: root
     group: root
+  loop: ["{{ homelab_wi_k3s }}", "{{ homelab_wi_k3s }}/mnt"]
 
 - name: A1 transfer the derived archive and the check tool
   ansible.builtin.copy:
@@ -38,7 +40,7 @@
     owner: root
     group: root
   loop:
-    - {src: "{{ homelab_worker_image_workdir }}/worker-image.tar", dest: worker-image.tar}
+    - {src: "{{ homelab_wi_gate.image }}", dest: worker-image.tar}
     - {src: "{{ homelab_repo_root }}/tools/provisioning/worker_image_check.py", dest: worker_image_check.py}
   loop_control:
     label: "{{ item.dest }}"
@@ -71,19 +73,55 @@
   failed_when: homelab_wi_ls.rc != 0 or homelab_wi_gate.manifest not in homelab_wi_ls.stdout
   when: not ansible_check_mode
 
-- name: A2c export both names into the preload archive (never over an existing file)
-  ansible.builtin.command:
-    argv:
-      - /usr/local/bin/k3s
-      - ctr
-      - -n
-      - k8s.io
-      - images
-      - export
-      - "{{ homelab_wi_k3s }}/worker-image-pinned.tar"
-      - "{{ homelab_worker_image_tag }}"
-      - "{{ homelab_wi_digest_ref }}"
-    creates: "{{ homelab_wi_k3s }}/worker-image-pinned.tar"
+- name: A2c look for the finished preload archive
+  ansible.builtin.stat:
+    path: "{{ homelab_wi_k3s }}/worker-image-pinned.tar"
+  register: homelab_wi_pinned_done
+
+# ctr writes the export in place, so it goes to a pending name and becomes
+# the preload archive only after the check passed: an interrupted export can
+# never be mistaken for a finished one (a rerun exports again; the pending
+# file is this step's own scratch output).
+- name: A2c export, check and publish the preload archive
+  when: not homelab_wi_pinned_done.stat.exists and not ansible_check_mode
+  block:
+    - name: A2c export both names into a pending archive
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - ctr
+          - -n
+          - k8s.io
+          - images
+          - export
+          - "{{ homelab_wi_k3s }}/worker-image-pinned.tar.pending"
+          - "{{ homelab_worker_image_tag }}"
+          - "{{ homelab_wi_digest_ref }}"
+      changed_when: true
+
+    - name: A2c check the pending archive (two names, one digest, every blob)
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -I
+          - "{{ homelab_wi_k3s }}/worker_image_check.py"
+          - pinned
+          - "{{ homelab_wi_k3s }}/worker-image-pinned.tar.pending"
+          - "{{ homelab_wi_gate.manifest }}"
+          - "{{ homelab_worker_image_tag }}"
+          - "{{ homelab_wi_k3s }}/worker-image.tar"
+      changed_when: false
+
+    - name: A2c publish the checked archive (never over an existing file)
+      ansible.builtin.command:
+        argv:
+          - mv
+          - --no-target-directory
+          - --no-clobber
+          - --
+          - "{{ homelab_wi_k3s }}/worker-image-pinned.tar.pending"
+          - "{{ homelab_wi_k3s }}/worker-image-pinned.tar"
+        creates: "{{ homelab_wi_k3s }}/worker-image-pinned.tar"
 
 - name: A2c check the preload archive (two names, one digest, every blob)
   ansible.builtin.command:

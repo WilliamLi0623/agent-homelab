@@ -46,7 +46,8 @@
   ansible.builtin.uri:
     url: "{{ homelab_pve_api_url }}/api2/json/access/roles/{{ item }}"
     headers: {Authorization: "{{ homelab_pve_auth_header }}"}
-    validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+    validate_certs: true
+    ca_path: "{{ homelab_pve_ca_file | default(omit, true) }}"
     status_code: [200, 400, 403, 404, 500]
   loop: "{{ homelab_pve_expected_roles.keys() | list }}"
   register: homelab_pve_roles_read
@@ -57,7 +58,8 @@
   ansible.builtin.uri:
     url: "{{ homelab_pve_api_url }}/api2/json/access/users/{{ homelab_pve_controller_user | urlencode }}"
     headers: {Authorization: "{{ homelab_pve_auth_header }}"}
-    validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+    validate_certs: true
+    ca_path: "{{ homelab_pve_ca_file | default(omit, true) }}"
     status_code: [200, 400, 403, 404, 500]
   register: homelab_pve_user_read
   check_mode: false
@@ -69,7 +71,8 @@
       {{ homelab_pve_api_url }}/api2/json/access/users/{{ homelab_pve_controller_user | urlencode
       }}/token/{{ homelab_pve_controller_token_id | urlencode }}
     headers: {Authorization: "{{ homelab_pve_auth_header }}"}
-    validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+    validate_certs: true
+    ca_path: "{{ homelab_pve_ca_file | default(omit, true) }}"
     status_code: [200, 400, 403, 404, 500]
   register: homelab_pve_token_read
   check_mode: false
@@ -79,7 +82,8 @@
   ansible.builtin.uri:
     url: "{{ homelab_pve_api_url }}/api2/json/pools/{{ homelab_pve_worker_pool }}"
     headers: {Authorization: "{{ homelab_pve_auth_header }}"}
-    validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+    validate_certs: true
+    ca_path: "{{ homelab_pve_ca_file | default(omit, true) }}"
     status_code: [200, 400, 403, 404, 500]
   register: homelab_pve_pool_read
   check_mode: false
@@ -89,6 +93,28 @@
   ansible.builtin.stat:
     path: "{{ homelab_pve_token_vault_file }}"
   register: homelab_pve_token_file
+  delegate_to: localhost
+
+# One precedence rule: when the token file exists it is the only source of
+# vault_homelab_pve_controller_token. group_vars files load alphabetically,
+# so the same key in vault.yml would silently shadow it.
+- name: Compare the effective Controller token with the token file (no values shown)
+  ansible.builtin.set_fact:
+    homelab_pve_token_sources_agree: >-
+      {{ (lookup('ansible.builtin.file', homelab_pve_token_vault_file) | from_yaml).vault_homelab_pve_controller_token
+         == (vault_homelab_pve_controller_token | default('')) }}
+  when: homelab_pve_token_file.stat.exists
+  no_log: true
+
+- name: Require one source for the Controller's Proxmox token
+  ansible.builtin.assert:
+    that: homelab_pve_token_sources_agree | bool
+    fail_msg: >-
+      {{ homelab_pve_token_vault_file }} holds the token proxmox.yml created, but the effective
+      vault_homelab_pve_controller_token is a different value (another group_vars file, usually
+      vault.yml, also defines it and wins). Remove vault_homelab_pve_controller_token from every
+      other file; the token file is its only source (docs/deploy/README.md, "Secrets").
+  when: homelab_pve_token_file.stat.exists
 
 - name: Summarise what exists (no credential values)
   ansible.builtin.set_fact:
@@ -126,6 +152,37 @@
       - "User {{ homelab_pve_controller_user }}: {{ 'absent' if homelab_pve_user_absent | bool else 'present' }};
          token {{ homelab_pve_controller_token_id }}: {{ 'absent' if homelab_pve_token_absent | bool else 'present' }}"
 
+- name: Read the ACLs before any change
+  ansible.builtin.uri:
+    url: "{{ homelab_pve_api_url }}/api2/json/access/acl"
+    headers: {Authorization: "{{ homelab_pve_auth_header }}"}
+    validate_certs: true
+    ca_path: "{{ homelab_pve_ca_file | default(omit, true) }}"
+  register: homelab_pve_acl_before
+  check_mode: false
+  no_log: true
+
+# In check mode the creating requests below are not sent; this list is what
+# an apply run would create, and it is reported as a change.
+- name: Plan of the apply run (absent objects that apply would create)
+  ansible.builtin.debug:
+    msg: "{{ homelab_pve_plan if homelab_pve_plan | length > 0 else ['nothing to create'] }}"
+  vars:
+    homelab_pve_acl_present: >-
+      {{ homelab_pve_acl_before.json.data | default([]) | selectattr('ugid', 'equalto', homelab_pve_token_ugid)
+         | map(attribute='path') | zip(homelab_pve_acl_before.json.data | default([])
+         | selectattr('ugid', 'equalto', homelab_pve_token_ugid) | map(attribute='roleid')) | map('join', ' ') | list }}
+    homelab_pve_plan: >-
+      {{ (['create pool ' ~ homelab_pve_worker_pool] if homelab_pve_pool_absent | bool else [])
+         + (homelab_pve_expected_roles.keys() | difference(homelab_pve_role_found.keys()) | map('regex_replace', '^', 'create role ') | list)
+         + (['create user ' ~ homelab_pve_controller_user ~ ' and token ' ~ homelab_pve_controller_token_id
+             ~ ' (written encrypted to ' ~ homelab_pve_token_vault_file ~ ')']
+            if homelab_pve_create_controller_token | bool and homelab_pve_user_absent | bool and homelab_pve_token_absent | bool else [])
+         + (homelab_pve_expected_acls | map(attribute='path') | zip(homelab_pve_expected_acls | map(attribute='roleid'))
+            | map('join', ' ') | difference(homelab_pve_acl_present) | map('regex_replace', '^', 'grant ACL ') | list) }}
+  changed_when: ansible_check_mode and homelab_pve_plan | length > 0
+  when: homelab_pve_prereqs_mode == 'apply'
+
 - name: Refuse to change an existing role that differs
   ansible.builtin.assert:
     that: >-
@@ -147,7 +204,8 @@
         url: "{{ homelab_pve_api_url }}/api2/json/pools"
         method: POST
         headers: {Authorization: "{{ homelab_pve_auth_header }}"}
-        validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+        validate_certs: true
+        ca_path: "{{ homelab_pve_ca_file | default(omit, true) }}"
         body_format: form-urlencoded
         body: {poolid: "{{ homelab_pve_worker_pool }}", comment: "agent-homelab workers (managed by Ansible)"}
       when: homelab_pve_pool_absent | bool
@@ -159,7 +217,8 @@
         url: "{{ homelab_pve_api_url }}/api2/json/access/roles"
         method: POST
         headers: {Authorization: "{{ homelab_pve_auth_header }}"}
-        validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+        validate_certs: true
+        ca_path: "{{ homelab_pve_ca_file | default(omit, true) }}"
         body_format: form-urlencoded
         body: {roleid: "{{ item.key }}", privs: "{{ item.value | join(',') }}"}
       loop: "{{ homelab_pve_expected_roles | dict2items }}"
@@ -176,7 +235,8 @@
         url: "{{ homelab_pve_api_url }}/api2/json/access/roles/{{ homelab_pve_replace_role }}"
         method: PUT
         headers: {Authorization: "{{ homelab_pve_auth_header }}"}
-        validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+        validate_certs: true
+        ca_path: "{{ homelab_pve_ca_file | default(omit, true) }}"
         body_format: form-urlencoded
         body: {privs: "{{ homelab_pve_expected_roles[homelab_pve_replace_role] | join(',') }}"}
       when:
@@ -205,7 +265,8 @@
         url: "{{ homelab_pve_api_url }}/api2/json/access/users"
         method: POST
         headers: {Authorization: "{{ homelab_pve_auth_header }}"}
-        validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+        validate_certs: true
+        ca_path: "{{ homelab_pve_ca_file | default(omit, true) }}"
         body_format: form-urlencoded
         body: {userid: "{{ homelab_pve_controller_user }}", comment: "agent-homelab Controller (API token only)", enable: 1}
       when:
@@ -222,7 +283,8 @@
           }}/token/{{ homelab_pve_controller_token_id | urlencode }}
         method: POST
         headers: {Authorization: "{{ homelab_pve_auth_header }}"}
-        validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+        validate_certs: true
+        ca_path: "{{ homelab_pve_ca_file | default(omit, true) }}"
         body_format: form-urlencoded
         body: {privsep: 1, expire: "{{ homelab_pve_controller_token_expire | int }}", comment: "agent-homelab Controller"}
         return_content: true
@@ -257,10 +319,12 @@
     - name: Grant the ACL entries to the user and to its token
       community.proxmox.proxmox_access_acl:
         api_host: "{{ homelab_pve_api_host }}"
+        api_port: "{{ homelab_pve_api_port }}"
         api_user: "{{ homelab_pve_operator_token_user }}"
         api_token_id: "{{ homelab_pve_operator_token_id }}"
         api_token_secret: "{{ homelab_pve_operator_token_secret }}"
-        validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+        validate_certs: true
+        ca_path: "{{ homelab_pve_ca_file | default(omit, true) }}"
         path: "{{ item.0.path }}"
         roleid: "{{ item.0.roleid }}"
         type: "{{ item.1 }}"
@@ -280,7 +344,8 @@
   ansible.builtin.uri:
     url: "{{ homelab_pve_api_url }}/api2/json/access/acl"
     headers: {Authorization: "{{ homelab_pve_auth_header }}"}
-    validate_certs: "{{ homelab_pve_validate_certs | bool }}"
+    validate_certs: true
+    ca_path: "{{ homelab_pve_ca_file | default(omit, true) }}"
   register: homelab_pve_acl_read
   check_mode: false
   no_log: true

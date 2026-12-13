@@ -1,0 +1,106 @@
+---
+# Trust for the Proxmox VE API (runs on the Proxmox host's inventory entry;
+# every file task is delegated to the control node). Certificate
+# verification stays on; this only provides the CA file it verifies with.
+- name: Refuse the removed switch that turned certificate verification off
+  ansible.builtin.assert:
+    that: homelab_pve_validate_certs | default(true) | bool
+    fail_msg: >-
+      The setting 'homelab_pve_validate_certs' was removed: the Proxmox VE API certificate is always verified.
+      Delete the setting and set homelab_pve_ca_file to the node's CA (docs/deploy/README.md,
+      "The Proxmox VE API certificate").
+
+- name: Look for the Proxmox VE CA file on the control node
+  ansible.builtin.stat:
+    path: "{{ homelab_pve_ca_file }}"
+  register: homelab_pve_ca_stat
+  delegate_to: localhost
+  when: homelab_pve_ca_file | length > 0
+
+# The fetch's trust root is the node's SSH host key, which the deployer
+# verified out of band once. It is worth nothing if host-key checking is off,
+# so require it as Ansible will actually apply it: the effective
+# configuration (ansible.cfg and ANSIBLE_* environment), the node's
+# connection variables and its ssh arguments.
+- name: Require SSH host-key checking for the CA fetch (its trust root)
+  ansible.builtin.assert:
+    that:
+      - lookup('ansible.builtin.config', 'HOST_KEY_CHECKING') | bool
+      - lookup('ansible.builtin.config', 'host_key_checking', plugin_type='connection', plugin_name='ssh') | bool
+      - ansible_host_key_checking | default(true) | bool
+      - ansible_ssh_host_key_checking | default(true) | bool
+      - ansible_paramiko_host_key_checking | default(true) | bool
+      - homelab_pve_ssh_arguments is not search('(?i)StrictHostKeyChecking[ =]*(no|off|accept-new)')
+      - homelab_pve_ssh_arguments is not search('(?i)UserKnownHostsFile[ =]*/dev/null')
+    fail_msg: >-
+      The CA file is fetched over the SSH connection to the node, so SSH host-key checking must be on
+      (host_key_checking, ANSIBLE_HOST_KEY_CHECKING, ansible_*host_key_checking, and no
+      StrictHostKeyChecking/UserKnownHostsFile options that turn it off). Turn it on, or copy the CA
+      file by hand and set homelab_pve_ca_sha256 (docs/deploy/README.md, "The Proxmox VE API certificate").
+  vars:
+    homelab_pve_ssh_arguments: >-
+      {{ [ansible_ssh_common_args | default(''), ansible_ssh_extra_args | default(''), ansible_ssh_args | default(''),
+          lookup('ansible.builtin.config', 'ssh_args', plugin_type='connection', plugin_name='ssh'),
+          lookup('ansible.builtin.config', 'ssh_common_args', plugin_type='connection', plugin_name='ssh'),
+          lookup('ansible.builtin.config', 'ssh_extra_args', plugin_type='connection', plugin_name='ssh')]
+         | map('string') | join(' ') }}
+  when:
+    - homelab_pve_ca_file | length > 0
+    - homelab_pve_ca_fetch | bool
+
+- name: Fetch the node's CA certificate over the pinned SSH connection (public certificate)
+  when:
+    - homelab_pve_ca_file | length > 0
+    - homelab_pve_ca_fetch | bool
+    - not homelab_pve_ca_stat.stat.exists
+  block:
+    - name: Read /etc/pve/pve-root-ca.pem on the node
+      ansible.builtin.slurp:
+        src: /etc/pve/pve-root-ca.pem
+      register: homelab_pve_ca_read
+      check_mode: false
+
+    - name: Write the CA file on the control node (never over an existing file)
+      ansible.builtin.copy:
+        content: "{{ homelab_pve_ca_read.content | b64decode }}"
+        dest: "{{ homelab_pve_ca_file }}"
+        mode: "0644"
+        force: false
+      delegate_to: localhost
+
+- name: Hash the CA file
+  ansible.builtin.stat:
+    path: "{{ homelab_pve_ca_file }}"
+    checksum_algorithm: sha256
+  register: homelab_pve_ca_hash
+  delegate_to: localhost
+  when: homelab_pve_ca_file | length > 0
+
+# Check mode does not write the CA file, and every API read needs it: stop
+# with the reason instead of a certificate error later.
+- name: Require the CA file when one is configured
+  ansible.builtin.assert:
+    that: homelab_pve_ca_hash.stat.exists
+    fail_msg: >-
+      {{ homelab_pve_ca_file }} does not exist{{ ' (check mode does not write it)' if ansible_check_mode else '' }}.
+      Run once without --check with homelab_pve_ca_fetch: true (in verify mode that run only writes this
+      public CA file and reads), or copy the node's /etc/pve/pve-root-ca.pem there by hand; then compare its
+      sha256 with `sha256sum /etc/pve/pve-root-ca.pem` on the node's console and record it in
+      homelab_pve_ca_sha256 (docs/deploy/README.md, "The Proxmox VE API certificate").
+  when: homelab_pve_ca_file | length > 0
+
+- name: Require the recorded CA fingerprint (when homelab_pve_ca_sha256 is set)
+  ansible.builtin.assert:
+    that: homelab_pve_ca_hash.stat.checksum == homelab_pve_ca_sha256 | lower
+    fail_msg: >-
+      {{ homelab_pve_ca_file }} has sha256 {{ homelab_pve_ca_hash.stat.checksum }}, not the recorded
+      homelab_pve_ca_sha256. Nothing was sent to the API. Compare both with the node's console.
+  when: homelab_pve_ca_file | length > 0 and homelab_pve_ca_sha256 | length > 0
+
+- name: Show the CA file's sha256 (compare it with the node's console once, then record it)
+  ansible.builtin.debug:
+    msg: >-
+      Proxmox VE API CA {{ homelab_pve_ca_file }} sha256 {{ homelab_pve_ca_hash.stat.checksum }}
+      ({{ 'matches homelab_pve_ca_sha256' if homelab_pve_ca_sha256 | length > 0
+          else 'not pinned: compare it with the console, then set homelab_pve_ca_sha256 to it' }})
+  when: homelab_pve_ca_file | length > 0

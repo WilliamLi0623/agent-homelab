@@ -47,7 +47,7 @@
     - name: U0 parse the current root disk
       ansible.builtin.set_fact:
         homelab_up_rootfs: >-
-          {{ (homelab_up_conf_raw.content | b64decode).split('\n')
+          {{ (homelab_up_conf_raw.content | b64decode).splitlines()
              | select('match', '^rootfs: ') | first | regex_replace('^rootfs: ', '') }}
         homelab_up_is_template: "{{ (homelab_up_conf_raw.content | b64decode) is search('(?m)^template: 1$') }}"
 
@@ -56,7 +56,7 @@
         homelab_up_volume: "{{ homelab_up_rootfs.split(',')[0] }}"
         homelab_up_options: "{{ homelab_up_rootfs.split(',')[1:] | join(',') }}"
         homelab_up_disk_n: >-
-          {{ homelab_up_rootfs | regex_findall('vm-[0-9]+-disk-([0-9]+)[.]raw') | first }}
+          {{ homelab_up_rootfs | regex_findall('(?:vm|base)-[0-9]+-disk-([0-9]+)[.]raw') | first }}
         homelab_up_image_dir: "{{ homelab_pve_storage_path }}/images/{{ homelab_verified_vmid }}"
 
     - name: U0 require a stopped template on directory storage
@@ -65,7 +65,7 @@
           - homelab_up_is_template | bool
           - >-
             homelab_up_volume is match('^' ~ homelab_pve_storage ~ ':' ~ homelab_worker_template_vmid
-                                       ~ '/vm-' ~ homelab_worker_template_vmid ~ '-disk-[0-9]+\.raw$')
+                                       ~ '/(vm|base)-' ~ homelab_worker_template_vmid ~ '-disk-[0-9]+[.]raw$')
         fail_msg: >-
           Template {{ homelab_worker_template_vmid }} must be a template whose root disk is a raw
           file on {{ homelab_pve_storage }}; other layouts are not supported by this flow.
@@ -73,7 +73,8 @@
     - name: U1 list the existing disk files of the template (none is touched)
       ansible.builtin.find:
         paths: "{{ homelab_up_image_dir }}"
-        patterns: ["vm-{{ homelab_worker_template_vmid }}-disk-*.raw"]
+        # pct template renames the disk on directory storage to base-<vmid>-disk-N.raw.
+        patterns: ["vm-{{ homelab_worker_template_vmid }}-disk-*.raw", "base-{{ homelab_worker_template_vmid }}-disk-*.raw"]
       register: homelab_up_disks
 
     - name: U1 choose the next unused disk number
@@ -84,7 +85,7 @@
 
     - name: U1 set the paths
       ansible.builtin.set_fact:
-        homelab_up_current: "{{ homelab_up_image_dir }}/vm-{{ homelab_worker_template_vmid }}-disk-{{ homelab_up_disk_n }}.raw"
+        homelab_up_current: "{{ homelab_up_image_dir }}/{{ homelab_up_volume.split('/') | last }}"
         homelab_up_new: "{{ homelab_up_image_dir }}/vm-{{ homelab_worker_template_vmid }}-disk-{{ homelab_up_next_n }}.raw"
         homelab_up_new_volume: >-
           {{ homelab_pve_storage }}:{{ homelab_worker_template_vmid }}/vm-{{ homelab_worker_template_vmid

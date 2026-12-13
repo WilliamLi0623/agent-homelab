@@ -53,10 +53,25 @@
 - name: Apply the changes (validation above has passed)
   ansible.builtin.meta: flush_handlers
 
+# Check mode does not write the units, so on a fresh guest they do not exist
+# yet: those services are reported as "would start", not as an error.
+- name: Look for the installed units
+  ansible.builtin.stat:
+    path: "{{ homelab_target_root }}/etc/systemd/system/{{ item }}.service"
+  loop: ["{{ homelab_controller_unit }}", "{{ homelab_gateway_unit }}", "{{ homelab_ui_unit }}"]
+  register: homelab_unit_files
+
 - name: Enable and start the services
   ansible.builtin.systemd_service:
-    name: "{{ item }}"
+    name: "{{ item.item }}"
     enabled: true
     state: started
-  loop: ["{{ homelab_controller_unit }}", "{{ homelab_gateway_unit }}", "{{ homelab_ui_unit }}"]
-  when: homelab_manage_system | bool and homelab_guest_proof == ''
+  loop: "{{ homelab_unit_files.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: homelab_manage_system | bool and homelab_guest_proof == '' and (item.stat.exists or not ansible_check_mode)
+
+- name: Report the services an apply run would install and start
+  ansible.builtin.debug:
+    msg: "Check mode: would install and start {{ homelab_unit_files.results | rejectattr('stat.exists') | map(attribute='item') | list }}"
+  when: ansible_check_mode and homelab_unit_files.results | rejectattr('stat.exists') | list | length > 0

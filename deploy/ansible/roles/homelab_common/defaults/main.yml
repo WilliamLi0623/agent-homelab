@@ -10,6 +10,36 @@ homelab_manage_system: true
 homelab_file_owner: root
 homelab_file_group: root
 
+# --- Proxmox VE API trust -------------------------------------------------------
+# Certificate verification of the Proxmox VE API is always on; there is no
+# switch to turn it off. homelab_pve_ca_file names the PEM file of the CA that
+# issued the API certificate (on a fresh node: its own cluster CA,
+# /etc/pve/pve-root-ca.pem). Empty: the control node's system trust store
+# (only for a certificate from a publicly trusted CA).
+homelab_pve_ca_file: ""
+# Copy /etc/pve/pve-root-ca.pem of the node into homelab_pve_ca_file over the
+# SSH connection to the node (whose host key you pinned) when the file is
+# absent; the run prints its sha256 to compare with the node's console.
+homelab_pve_ca_fetch: false
+# The sha256 of the CA file as you compared it with the node's console. When
+# set, every run requires the (fetched or supplied) CA file to match it.
+homelab_pve_ca_sha256: ""
+# The API port, from homelab_pve_api_url (8006 when the URL names none).
+homelab_pve_api_port: "{{ homelab_pve_api_url | urlsplit('port') | default(8006, true) }}"
+# Where proxmox.yml writes the Controller token it creates (one vault
+# envelope). When this file exists it is the ONLY source of
+# vault_homelab_pve_controller_token: do not define that key in vault.yml
+# (proxmox.yml and controller.yml refuse a different value).
+homelab_pve_token_vault_file: >-
+  {{ hostvars[(groups['proxmox_api'] | default(['localhost']))[0]]['inventory_dir']
+     | default(playbook_dir ~ '/inventory/example') }}/group_vars/all/pve_controller_token.vault.yml
+
+# K3s issues the Controller's Kubernetes token (k3s-server.yml creates it,
+# controller.yml reads it on every run). Off: the operator supplies
+# vault_homelab_kubernetes_token. Shared here because controller.yml reads it
+# before any K3s role is loaded.
+homelab_k3s_issue_controller_token: true
+
 # Repository checkout that holds the tools this deployment reuses.
 homelab_repo_root: "{{ (playbook_dir ~ '/../..') | realpath }}"
 # Private directory on the control node: build artifacts, rendered addon
@@ -17,10 +47,18 @@ homelab_repo_root: "{{ (playbook_dir ~ '/../..') | realpath }}"
 homelab_private_dir: "{{ lookup('ansible.builtin.env', 'HOME') }}/.local/share/codex-homelab"
 homelab_artifact_root: "{{ homelab_private_dir }}/artifacts"
 
-# Release installed on the Controller guest: the Git tree hash of the build.
-# build.yml sets homelab_build_tree on localhost; set it explicitly to
+# Release installed on the Controller guest and built into the worker image:
+# the Git tree hash of a build. Single source of truth: the receipt that
+# build.yml writes after a complete build (homelab_release_receipt_file), or
+# the build of this same run. Set homelab_release_tree explicitly only to
 # install or roll back to an earlier build that is still in the artifact root.
-homelab_release_tree: "{{ hostvars['localhost']['homelab_build_tree'] | default('') }}"
+# Empty when no build exists; worker-image.yml and controller.yml then stop
+# with an instruction to run build.yml first.
+homelab_release_receipt_file: "{{ homelab_private_dir }}/release-receipt.json"
+homelab_release_tree: >-
+  {{ hostvars['localhost']['homelab_build_tree']
+     | default(((lookup('ansible.builtin.file', homelab_release_receipt_file, errors='ignore') or '{}')
+                | from_json).tree | default('')) }}
 
 # Kubernetes names used by the Controller and by deploy/kubernetes and
 # deploy/kueue (those manifests use exactly these names).

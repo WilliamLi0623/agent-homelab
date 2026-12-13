@@ -10,7 +10,10 @@ git-manifest: print the manifest of a Git install tree (to compare two builds).
 # Changed only: worker_image_derive is loaded from this file's directory (so
 # `python3 -I` works), and the options moved under the `worker` subcommand:
 #   python3 -I tools/provisioning/worker_image_layers.py worker --agentd ... (same options)
-# v5 adds the `git` and `git-manifest` subcommands; `worker` is unchanged.
+# v5 adds the `git` and `git-manifest` subcommands. `worker` writes the same
+# bytes as v4, but into <output>.pending, and links that to <output> only after
+# its checks pass (as `git` does): a failed run never leaves a file under the
+# output name, and a leftover pending file is refused, never overwritten.
 import argparse
 import hashlib
 import importlib.util
@@ -42,6 +45,9 @@ def make_worker_layer(a):
     binary, source, output = Path(a.agentd), Path(a.source), Path(a.output)
     assert hashlib.file_digest(binary.open('rb'), 'sha256').hexdigest() == a.agentd_sha256
     assert not output.exists()
+    pending = output.with_name(output.name + '.pending')
+    if pending.exists() or output.with_suffix('.json').exists():
+        raise ValueError("pending output or receipt exists; inspect it, then use a new output directory")
     head = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'refs/heads/main'], text=True).strip()
     assert head == a.source_commit
     subprocess.run(['git', '-C', str(source), 'fsck', '--full', '--strict'], check=True, capture_output=True)
@@ -56,7 +62,7 @@ def make_worker_layer(a):
             raise ValueError('non-regular build input')
         info.mode = 0o755 if info.isdir() or info.mode & 0o111 else 0o644
         return info
-    with tarfile.open(output, 'x', format=tarfile.PAX_FORMAT) as archive:
+    with tarfile.open(pending, 'x', format=tarfile.PAX_FORMAT) as archive:
         for path in ['usr', 'usr/local', 'usr/local/bin', 'var', 'var/lib', 'var/lib/codex-worker', 'var/lib/codex-worker/control', 'var/lib/codex-worker/source', 'etc', 'etc/codex-worker', 'opt', 'opt/codex-repositories', 'opt/codex-repositories/agent-homelab.git', 'opt/codex-repositories/agent-homelab.git/refs', 'opt/codex-repositories/agent-homelab.git/refs/heads']:
             member = tarfile.TarInfo(path)
             member.type = tarfile.DIRTYPE
@@ -74,7 +80,9 @@ def make_worker_layer(a):
         for name, content in {'HEAD': b'ref: refs/heads/main\n', 'refs/heads/main': (head + '\n').encode(), 'config': derive_image.SAFE_BARE_CONFIG}.items():
             derive_image.add_bytes(archive, prefix + name, content)
         archive.add(source / 'objects', arcname=prefix + 'objects', filter=normalized)
-    derive_image.check_layer(output, a.agentd_sha256, a.source_commit)
+    derive_image.check_layer(pending, a.agentd_sha256, a.source_commit)
+    os.link(pending, output)
+    pending.unlink()
     receipt = {'file': str(output), 'sha256': hashlib.file_digest(output.open('rb'), 'sha256').hexdigest(), 'bytes': output.stat().st_size, 'agentd_sha256': a.agentd_sha256, 'source_commit': a.source_commit, 'source_fsck_rc': 0}
     output.with_suffix('.json').write_text(json.dumps(receipt, indent=2) + '\n')
     print(json.dumps(receipt))

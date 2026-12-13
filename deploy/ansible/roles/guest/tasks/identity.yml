@@ -27,7 +27,7 @@
     homelab_identity_present: "{{ homelab_identity_conf.content is defined }}"
     homelab_identity_config: >-
       {{ dict((homelab_identity_conf.content | default('') | b64decode).split('[')[0]
-              | regex_findall('(?m)^([A-Za-z0-9_.-]+):[ \t]*(.*)$'))
+              | regex_findall('(?m)^([A-Za-z0-9_.-]+): *(.*)$'))
          if homelab_identity_conf.content is defined else {} }}
 
 - name: Require the guest to exist unless this step creates it

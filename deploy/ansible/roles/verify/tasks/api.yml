@@ -2,10 +2,12 @@
 - name: Read the guests and the template through the API
   community.proxmox.proxmox_vm_info:
     api_host: "{{ homelab_pve_api_host }}"
+    api_port: "{{ homelab_pve_api_port }}"
     api_user: "{{ homelab_pve_operator_token_user }}"
     api_token_id: "{{ homelab_pve_operator_token_id }}"
     api_token_secret: "{{ homelab_pve_operator_token_secret }}"
-    validate_certs: "{{ homelab_pve_validate_certs }}"
+    validate_certs: true
+    ca_path: "{{ homelab_pve_ca_file | default(omit, true) }}"
     node: "{{ homelab_pve_node }}"
     type: lxc
     vmid: "{{ item }}"
@@ -20,7 +22,7 @@
 
 - name: Record the Proxmox rows
   ansible.builtin.set_fact:
-    homelab_verify_rows: "{{ homelab_verify_rows + rows }}"
+    homelab_verify_rows: "{{ homelab_verify_rows + (rows | map('combine', {'component': 'proxmox'}) | list) }}"
   vars:
     vms: "{{ homelab_verify_vms.results | map(attribute='proxmox_vms', default=[{}]) | map('first') | list }}"
     rows:

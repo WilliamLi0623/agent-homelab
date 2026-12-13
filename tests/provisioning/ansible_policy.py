@@ -23,7 +23,18 @@ The policy, in short:
 - boolean variables are always tested through `| bool`;
 - every play that changes a guest asserts the guest's identity first;
 - the Proxmox user/token creation reads before it creates;
-- the example inventory holds documentation values only.
+- the example inventory holds documentation values only;
+- no backslash escape inside a Jinja expression or condition (the pinned
+  ansible-core passes Jinja string literals through without processing
+  escapes, other versions process them: `'\\x00'`, `'\\n'` and `'\\.'` mean
+  different things), checked after YAML parsing, in templates too;
+- Proxmox VE API calls always verify the certificate (literal
+  `validate_certs: true`, with `ca_path`); no switch turns that off;
+- the example vault never defines the Controller token that proxmox.yml
+  writes to its own file (a second definition shadows it);
+- a `when:` on a playbook-level task uses only variables that exist where it
+  is evaluated (inventory, play vars, earlier facts, or `| default(...)`),
+  never a role default of a role that is not loaded yet.
 """
 from pathlib import Path
 import ipaddress
@@ -116,6 +127,21 @@ BANNED_TEXT = [
     (r"regex_(?:search|replace)[^\n]*'\\+[0-9]'", "regex backreference argument"),
     (r"\bctr\b[^\n]*\b(?:images|content|snapshots?|leases|namespaces)\b[^\n]*(?<!-)\b(?:rm|del|delete|remove|prune)\b",
      "containerd deletion"),
+    # Disabled TLS verification in a command, a script or an environment.
+    (r"\bcurl\b[^\n]*\s(?:-[A-Za-z]*k[A-Za-z]*|--insecure)\b", "TLS verification disabled (curl -k/--insecure)"),
+    (r"\bwget\b[^\n]*--no-check-certificate\b", "TLS verification disabled (wget --no-check-certificate)"),
+    (r"\bhttp\.sslVerify\s*=?\s*(?:false|no|off|0)\b", "TLS verification disabled (git http.sslVerify)"),
+    (r"\bGIT_SSL_NO_VERIFY\b", "TLS verification disabled (GIT_SSL_NO_VERIFY)"),
+    (r"\bPYTHONHTTPSVERIFY\b[\"']?\s*[:=]\s*[\"']?0", "TLS verification disabled (PYTHONHTTPSVERIFY=0)"),
+    (r"\bverify\s*=\s*False\b", "TLS verification disabled (verify=False)"),
+    (r"\b(?:validate_certs|verify_ssl)\s*:\s*[\"']?(?:false|no|off|0)\b", "TLS verification disabled (validate_certs false)"),
+    (r"--insecure-skip-tls-verify|\binsecure-skip-tls-verify\s*:\s*true", "TLS verification disabled (kubectl)"),
+    # SSH host-key checking is the trust root of the CA fetch (and of every root step).
+    (r"\bStrictHostKeyChecking\s*=?\s*(?:no|off|accept-new)\b", "SSH host-key checking disabled (StrictHostKeyChecking)"),
+    (r"\bUserKnownHostsFile\s*=?\s*/dev/null\b", "SSH host-key checking disabled (UserKnownHostsFile=/dev/null)"),
+    (r"^\s*host_key_checking\s*=\s*(?:false|no|off|0)\s*$", "SSH host-key checking disabled (host_key_checking)"),
+    (r"\b(?:ansible_(?:ssh_|paramiko_)?host_key_checking|ANSIBLE_(?:SSH_|PARAMIKO_)?HOST_KEY_CHECKING)\b[\"']?\s*[:=]\s*[\"']?(?:false|no|off|0)\b",
+     "SSH host-key checking disabled (host_key_checking variable)"),
 ]
 BANNED_ARGV = [("pct", "destroy"), ("qm", "destroy"), ("rm",), ("rmdir",), ("zfs", "destroy"), ("pvesm", "free"),
                ("kubectl", "delete"), ("kubectl", "drain"), ("lvremove",), ("shred",), ("truncate",), ("dd",),
@@ -129,7 +155,15 @@ SECRET_NAME = re.compile(r"\b(vault_homelab_\w+|homelab_\w*(?:token|api_key|_sec
 # homelab_controller_readback holds only status codes, booleans and key names
 # derived from the running environment (roles/controller/tasks/verify.yml).
 NOT_SECRET = {"homelab_controller_readback", "homelab_token_min_length", "homelab_pve_create_controller_token",
-              "homelab_k3s_issue_controller_token", "homelab_pve_token_absent"}
+              "homelab_k3s_issue_controller_token", "homelab_pve_token_absent",
+              # Booleans derived from a comparison of secrets (the values stay hidden).
+              "homelab_pve_token_sources_agree", "homelab_kubernetes_token_missing",
+              # A path, not a secret.
+              "homelab_pve_token_vault_file"}
+# Variables the deployment writes into the site inventory itself (not into the
+# example): the Controller's Proxmox token comes from the file proxmox.yml
+# writes (or from vault.yml when it was created by hand), never from both.
+GENERATED_VARS = {"vault_homelab_pve_controller_token"}
 QM_CHANGING = {"start", "stop", "shutdown", "reboot", "reset", "set", "suspend", "resume", "resize", "move-disk",
                "unlink", "rollback", "template", "migrate", "importdisk", "clone", "create"}
 PLUGIN_DIRS = {"library", "action_plugins", "filter_plugins", "lookup_plugins", "module_utils", "callback_plugins",
@@ -717,7 +751,7 @@ def play_units(tree, play):
 
 
 def defined_in(tree, roles, ordered, play):
-    names = set(ADD_HOST_VARS)
+    names = set(ADD_HOST_VARS) | GENERATED_VARS
     for role in roles:
         path = tree.roles / role / "defaults/main.yml"
         if path.is_file():
@@ -934,6 +968,193 @@ def check_units(tree):
         tree.add(env, "the Controller must run with CODEX_CONTROLLER_AUTH_MODE=enforce")
 
 
+JINJA_SPAN = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.S)
+CONDITION_KEYS = ("when", "changed_when", "failed_when", "until", "that", "var")
+
+
+def check_jinja_escapes(tree):
+    """No backslash inside a Jinja expression or condition, after YAML parsing.
+
+    The pinned ansible-core hands Jinja string literals through without
+    processing escapes ('\\x00' stays four characters, '\\\\.' stays two
+    backslashes), while plain Jinja processes them. Code that depends on
+    either behaviour breaks silently on the other (F-readback-escapes:
+    split('\\x00') never split, '^(127\\\\.' never matched). Write regular
+    expressions with bracket classes ([.] [+] [[]), split lines with
+    splitlines(), and put control characters into a variable written as a
+    YAML escape outside Jinja ("\\0", "\\t").
+    """
+    def strings(node, key=None):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if isinstance(k, str):
+                    yield "(key)", k
+                yield from strings(v, k)
+        elif isinstance(node, list):
+            for v in node:
+                yield from strings(v, key)
+        elif isinstance(node, str):
+            yield key, node
+
+    skip = {".collections", ".venv", ".downloads"}
+    for path in sorted(tree.ansible.rglob("*.yml")):
+        if skip.intersection(path.relative_to(tree.ansible).parts):
+            continue
+        for key, text in strings(load(path)):
+            spans = JINJA_SPAN.findall(text)
+            if key in CONDITION_KEYS and "{{" not in text and "{%" not in text:
+                spans.append(text)
+            for span in spans:
+                if "\\" in span:
+                    tree.add(path, f"backslash escape inside a Jinja expression ({key}): {span[:60]!r}")
+    for path in sorted(tree.roles.rglob("*.j2")):
+        for span in JINJA_SPAN.findall(path.read_text()):
+            if "\\" in span:
+                tree.add(path, f"backslash escape inside a Jinja expression (template): {span[:60]!r}")
+
+
+PVE_MODULE_PREFIXES = ("community.proxmox.", "community.general.proxmox")
+
+
+def check_tls(tree):
+    """Every Proxmox VE API call verifies the certificate; no opt-out exists."""
+    for path in tree.task_files():
+        for task in tree.tasks(path):
+            module, args = module_of(task)
+            if not isinstance(args, dict):
+                continue
+            pve = (module or "").startswith(PVE_MODULE_PREFIXES) or (
+                module == "ansible.builtin.uri" and "homelab_pve_api_url" in flat(args.get("url", "")))
+            if "validate_certs" in args and args["validate_certs"] is not True:
+                tree.add(path, f"task {task.get('name')!r}: TLS verification not enforced (validate_certs must be literal true)")
+            if pve and (args.get("validate_certs") is not True or "ca_path" not in args):
+                tree.add(path, f"task {task.get('name')!r}: Proxmox VE API call without validate_certs: true and ca_path")
+    for path in sorted(tree.example.rglob("*.yml")):
+        for key, value in (load(path) or {}).items():
+            if re.search(r"validate_certs|insecure|skip_tls|tls_skip|no_verify", key):
+                tree.add(path, f"{key}: TLS verification switch in the example inventory (verification is never optional)")
+    vault = tree.example / "group_vars/all/vault.example.yml"
+    if vault.is_file() and "vault_homelab_pve_controller_token" in (load(vault) or {}):
+        tree.add(vault, "vault_homelab_pve_controller_token in the example vault shadows the token file proxmox.yml writes")
+
+
+def check_api_disk(tree):
+    """F-api-rootfs: a bare number as the proxmox module's disk is sent as rootfs=<n>,
+    which Proxmox VE 9 reads as a host path (root only)."""
+    for path in tree.task_files():
+        for task in tree.tasks(path):
+            module, args = module_of(task)
+            if (module or "").endswith(".proxmox") and isinstance(args, dict) and "disk" in args:
+                disk = flat(args["disk"])
+                if not re.fullmatch(r"\{\{ homelab_pve_storage \}\}:\{\{[^}]+\}\}|[A-Za-z0-9_-]+:\S+", disk):
+                    tree.add(path, f"task {task.get('name')!r}: disk {disk!r} is not <storage>:<GiB> (a bare size is a host path to Proxmox VE)")
+
+
+def check_play_level_when(tree):
+    """A `when:` on a playbook-level task is evaluated before any role it
+    includes is loaded: it must not depend on a role default (F-issue-token-undefined)."""
+    group_vars = set()
+    for path in tree.example.rglob("group_vars/all/*.yml"):
+        group_vars.update((load(path) or {}).keys())
+    for path in tree.playbooks:
+        for play in load(path) or []:
+            if not isinstance(play, dict) or "hosts" not in play:
+                continue
+            known = group_vars | set((play.get("vars") or {}).keys()) | GENERATED_VARS | ADD_HOST_VARS
+            if play.get("roles"):
+                continue  # static roles: their defaults are loaded for the play
+            for key in ("pre_tasks", "tasks"):
+                for task in walk(play.get(key) or []):
+                    when = task.get("when")
+                    if when is not None:
+                        for match in re.finditer(r"\b((?:vault_)?homelab_\w+)\b", flat(when)):
+                            after = flat(when)[match.end():match.end() + 30]
+                            if match.group(1) in known or re.match(r"\s*\)?\s*\|\s*default\(|\s+is\s+(?:not\s+)?defined", after):
+                                continue
+                            tree.add(path, f"play {play.get('name')!r}: task {task.get('name')!r}: when uses "
+                                           f"{match.group(1)}, which is not defined where the condition is evaluated")
+                    module, args = module_of(task)
+                    if module == "ansible.builtin.set_fact" and isinstance(args, dict):
+                        known.update(args)
+                    if task.get("register"):
+                        known.add(task["register"])
+
+
+def check_logic_contracts(tree):
+    """Logic whose behaviour only the harness can run, held to its reviewed
+    structure here so that CI (PyYAML only) still catches a regression."""
+    def tasks(relative):
+        path = tree.ansible / relative
+        return path, (list(walk(load(path) or [])) if path.is_file() else [])
+
+    def named(relative, name):
+        path, found = tasks(relative)
+        return path, [t for t in found if t.get("name") == name]
+
+    # verify.yml (NB-1): a skipped report must fail the run.
+    path = tree.ansible / "verify.yml"
+    plays = [p for p in (load(path) or []) if isinstance(p, dict)] if path.is_file() else []
+    first = plays[0] if plays else {}
+    first_text = flat(first.get("tasks") or [])
+    if "ansible_limit is not defined" not in first_text or "homelab_verify_skip" not in first_text:
+        tree.add(path, "verify.yml must start by refusing --limit and an invalid homelab_verify_skip (partial verification)")
+    report = [p for p in plays if "report.yml" in flat(p)]
+    if not report or "ansible.builtin.import_role" not in flat(report[0]):
+        tree.add(path, "verify.yml must import the report statically (an include hides it from --start-at-task)")
+    last = plays[-1] if plays else {}
+    gates = [t for t in walk(last.get("tasks") or []) if "homelab_verify_result" in flat(t)]
+    if last.get("tags") or not any(not t.get("tags") for t in gates) or not any(t.get("tags") == ["always"] for t in gates):
+        tree.add(path, "verify.yml must end with an untagged play whose result gate exists untagged and tagged always")
+    rpath, missing = named("roles/verify/tasks/report.yml", "Add a FAIL row for every component with missing checks")
+    if not missing or missing[0].get("when") != "item.ran != item.expected":
+        tree.add(rpath, "a component with fewer rows than expected must get a FAIL row (when: item.ran != item.expected)")
+    if "homelab_verify_result" not in (rpath.read_text() if rpath.is_file() else ""):
+        tree.add(rpath, "the report must record homelab_verify_result for the final gate")
+    # Attempt directories (NB-3): never numbered by a count, created exclusively,
+    # reused only through a receipt of the same inputs.
+    for relative in ("roles/worker_image/tasks/attempt.yml", "roles/worker_image/tasks/assemble.yml",
+                     "roles/build_artifacts/tasks/main.yml"):
+        apath = tree.ansible / relative
+        text = apath.read_text() if apath.is_file() else ""
+        if re.search(r"matched\s*\+\s*1", text):
+            tree.add(apath, "attempt directory numbered by a count (a deleted directory's name can come back)")
+    names = []
+    for relative, key in (("roles/worker_image/tasks/attempt.yml", "homelab_attempt"),
+                          ("roles/worker_image/tasks/assemble.yml", "homelab_assemble_next"),
+                          ("roles/build_artifacts/tasks/main.yml", "homelab_build_work"),
+                          ("roles/build_artifacts/tasks/main.yml", "homelab_build_stage")):
+        apath, found = tasks(relative)
+        values = [module_of(t)[1].get(key) for t in found
+                  if module_of(t)[0] == "ansible.builtin.set_fact" and isinstance(module_of(t)[1], dict) and key in module_of(t)[1]]
+        values = [v.get("dir") if isinstance(v, dict) else v for v in values]
+        if not values or not all(isinstance(v, str) and "{{ homelab_attempt_suffix }}" in v for v in values):
+            tree.add(apath, f"attempt directory without the unique per-run suffix (homelab_attempt_suffix in {key})")
+    for relative in ("roles/worker_image/tasks/attempt.yml", "roles/build_artifacts/tasks/main.yml"):
+        apath, found = tasks(relative)
+        if not any(flat(module_of(t)[1]).startswith('{"argv": ["mkdir"') and "-p" not in flat(module_of(t)[1]) for t in found):
+            tree.add(apath, "attempt directory not created exclusively (mkdir without -p)")
+    for relative, variable in (("roles/worker_image/tasks/attempt.yml", "reuse"),
+                               ("roles/worker_image/tasks/assemble.yml", "homelab_assemble_reusable")):
+        apath = tree.ansible / relative
+        if "selectattr('inputs_sha256', 'equalto', homelab_wi_inputs_sha256)" not in (apath.read_text() if apath.is_file() else ""):
+            tree.add(apath, f"{variable} must come only from receipts of the same inputs")
+    # Queue change detection (F-queues-idempotence).
+    qpath, queue = named("roles/k3s_server/tasks/objects.yml", "Apply the Controller's queues from deploy/kueue")
+    changed = queue[0].get("changed_when") if queue else None
+    if not isinstance(changed, str) or "item.1.resources | default([]) | length == 0" not in changed or ".spec" not in changed:
+        tree.add(qpath, "the queue apply must report a change exactly when an object was absent or its spec differs")
+    # CA fetch (NB-2): only when absent, only with host-key checking on, pin enforced.
+    cpath = tree.roles / "homelab_common/tasks/pve_ca.yml"
+    ctext = cpath.read_text() if cpath.is_file() else ""
+    for needle, message in (("not homelab_pve_ca_stat.stat.exists", "the CA fetch must run only when the CA file is absent"),
+                            ("'HOST_KEY_CHECKING'", "the CA fetch must require effective SSH host-key checking"),
+                            ("homelab_pve_ca_hash.stat.checksum == homelab_pve_ca_sha256 | lower",
+                             "the CA file must be compared with homelab_pve_ca_sha256 when it is set"),
+                            ("StrictHostKeyChecking", "the CA fetch must refuse ssh arguments that disable host-key checking")):
+        if needle not in ctext:
+            tree.add(cpath, message)
+
+
 def vault_envelope_ok(text):
     """Structure of an Ansible vault 1.1/1.2 AES256 envelope (no decryption).
 
@@ -971,4 +1192,9 @@ def findings(root):
     check_controller_proof(tree)
     check_example(tree)
     check_units(tree)
+    check_jinja_escapes(tree)
+    check_tls(tree)
+    check_api_disk(tree)
+    check_play_level_when(tree)
+    check_logic_contracts(tree)
     return tree.out

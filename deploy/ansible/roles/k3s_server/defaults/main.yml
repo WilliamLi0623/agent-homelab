@@ -18,17 +18,26 @@ homelab_k3s_server_config:
 # Render the tolerating CoreDNS, local-path and metrics-server addons with
 # tools/provisioning/render_k3s_addons.py (docs/runbooks/k3s-control-addons.md).
 homelab_k3s_tolerating_addons: true
+# The toleration of the server's control taint, exactly as
+# tools/provisioning/render_k3s_addons.py adds it to the packaged addons
+# (TOLERATION there; the contract test compares both). The Kueue
+# controller gets it too: on a new deployment the tainted server is the only
+# node that never goes away (workers are cloned and destroyed per task), so a
+# Kueue manager without it stays Pending and no Job is ever admitted.
+homelab_k3s_control_toleration:
+  key: codex-control
+  operator: Equal
+  value: "true"
+  effect: NoSchedule
 homelab_k3s_data_dir: /var/lib/rancher/k3s
 homelab_k3s_kubeconfig: /etc/rancher/k3s/k3s.yaml
 # Kueue upstream manifest (GitHub release of kubernetes-sigs/kueue).
 homelab_kueue_install: true
 homelab_kueue_manifest_url: >-
   https://github.com/kubernetes-sigs/kueue/releases/download/{{ homelab_kueue_version }}/manifests.yaml
-# Create a long-lived token Secret for the codex-controller service account.
-# controller.yml reads it from the cluster on every run (never printed, never
-# written on the control node). Off: the operator supplies
-# vault_homelab_kubernetes_token.
-homelab_k3s_issue_controller_token: true
+homelab_kueue_wait_seconds: 300
+# homelab_k3s_issue_controller_token (default true) is in homelab_common:
+# controller.yml reads it before any K3s role is loaded.
 # Create the Kubernetes Secrets that hold the model route key and the worker
 # repository policy from the vault. Off: verify that they exist.
 homelab_k3s_manage_secrets: true

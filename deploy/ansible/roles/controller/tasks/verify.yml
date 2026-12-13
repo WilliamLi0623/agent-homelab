@@ -72,7 +72,10 @@
 - name: Compare the running environment with the rendered one (no values shown)
   ansible.builtin.set_fact:
     homelab_env_lines: >-
-      {{ (homelab_controller_environ.content | b64decode).split('\x00') | select | list }}
+      {{ (homelab_controller_environ.content | b64decode).split(homelab_nul) | select | list }}
+  vars:
+    # NUL as a YAML escape outside Jinja (/proc/<pid>/environ separator).
+    homelab_nul: "\0"
   no_log: true
 
 - name: Summarise the read-back
@@ -95,7 +98,7 @@
         {{ homelab_listeners.stdout_lines | map('split') | map(attribute=3)
            | select('search', ':(' ~ ([homelab_controller_listen, homelab_gateway_listen, homelab_ui_listen]
                                       | map('split', ':') | map('last') | join('|')) ~ ')$')
-           | reject('match', '^(127\\.|\\[::1\\])') | list }}
+           | reject('match', '^(127[.]|[[]::1[]])') | list }}
   no_log: true
 
 - name: Show the read-back

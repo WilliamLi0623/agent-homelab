@@ -232,6 +232,27 @@ def synthetic_sources(root):
     return sdk, repository, commit, agentd, hashlib.sha256(b"synthetic worker").hexdigest()
 
 
+def argparse_namespace(**values):
+    import argparse
+    return argparse.Namespace(**values)
+
+
+class environment:
+    """Temporarily replace os.environ (the layer tool runs git)."""
+
+    def __init__(self, values):
+        self.values = values
+
+    def __enter__(self):
+        self.saved = dict(os.environ)
+        os.environ.clear()
+        os.environ.update(self.values)
+
+    def __exit__(self, *exc):
+        os.environ.clear()
+        os.environ.update(self.saved)
+
+
 def rewrite(source, target, index=None, drop=(), replace=None):
     """Copy an OCI archive, optionally with a new index, without some blobs, or with changed blob bytes."""
     with tarfile.open(source) as old, tarfile.open(target, "w") as new:
@@ -534,6 +555,42 @@ class V4EquivalenceTests(unittest.TestCase):
                                    env=git_env(), capture_output=True, text=True, timeout=30)
             self.assertEqual(rerun.returncode, 0, rerun.stderr)
             self.assertEqual(second.read_bytes(), output.read_bytes())
+
+
+    def test_failed_worker_layer_leaves_no_output_and_is_never_overwritten(self):
+        """F-partial-output: a failed run must not leave a file under the output name
+        (the deployment treats an existing output as finished); the tool writes a
+        pending file, links it to the output only after its checks, and refuses
+        a leftover pending file instead of overwriting or deleting it."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sdk, repository, commit, agentd, pin = synthetic_sources(root)
+            output = root / "out" / "layer.tar"
+            output.parent.mkdir()
+            original = layers_module.derive_image.check_layer
+
+            def failing_check(*args, **kwargs):
+                raise ValueError("planted failure after the layer was written")
+
+            arguments = argparse_namespace(agentd=str(agentd), agentd_sha256=pin, source=str(repository),
+                                           source_commit=commit, goroot=str(sdk), output=str(output))
+            layers_module.derive_image.check_layer = failing_check
+            try:
+                with self.assertRaises(ValueError):
+                    with environment(git_env()):
+                        layers_module.make_worker_layer(arguments)
+            finally:
+                layers_module.derive_image.check_layer = original
+            self.assertFalse(output.exists(), "a failed run left a file under the output name")
+            self.assertFalse(output.with_suffix(".json").exists())
+            pending = output.with_name(output.name + ".pending")
+            self.assertTrue(pending.exists())
+            before = pending.read_bytes()
+            with self.assertRaises(ValueError):
+                with environment(git_env()):
+                    layers_module.make_worker_layer(arguments)
+            self.assertEqual(pending.read_bytes(), before, "a leftover pending file was overwritten")
+            self.assertFalse(output.exists())
 
 
 class CheckReferenceTests(unittest.TestCase):
