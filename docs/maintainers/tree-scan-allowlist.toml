@@ -217,3 +217,9 @@ class = "uuid"
 path = "docs/superpowers/plans/2026-09-30-p28-linux-multi-backend-codex-session-control-plane.md"
 count = 1
 reason = "Message-ID inside a public Proxmox mailing-list URL (lore.proxmox.com); a public reference, not a session or tunnel identifier."
+
+[[allow]]
+class = "uuid"
+path = "tests/provisioning/test_ansible_deploy.py"
+count = 1
+reason = "Fixed synthetic token value used to render the Controller environment template in the deployment contract test; it is not a real token or tunnel identifier."
