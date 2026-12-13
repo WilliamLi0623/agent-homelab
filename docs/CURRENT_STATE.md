@@ -12,11 +12,11 @@ remain in force.
 
 - 2026-12-07/08: the Controller, the MCP gateway and the UI backend were
   installed from `main` at `40be8b4` (clean shutdown, stricter start-up checks,
-  `KillMode=mixed`). A worker image built from that tree was activated (template
+  `KillMode=mixed`, and the UI audit fixes of #220). A worker image built from that tree was activated (template
   disk copy, pointer switch, Controller image by digest). The owner had approved
   decisions D1-D6 of the worker image procedure.
 - 2026-12-11: the UI backend became reachable through the existing tunnel behind
-  Cloudflare Access (the owner chose Access; #221). UI audit fixes merged (#220).
+  Cloudflare Access (the owner chose Access; #221).
   All three binaries were installed from `1517911` (#222: typed setup-failure
   detail, tool preflight in agentd, checkout optimisation, `-self-test-source`).
 - 2026-12-11: intake was opened on the owner's instruction, and the owner
@@ -37,15 +37,41 @@ remain in force.
   real source checkout; intake was paused first; a mount inspection confirmed
   the old Git files are hidden; new template disk copy, pointer switch,
   Controller image by digest. No rollback; nothing deleted.
-- 2026-12-12: on the owner's instruction ("open intake") the second test task
-  SUCCEEDED. All cells were observed and passed, including setup inside the
+- 2026-12-12: on the owner's instruction ("open intake") intake was reopened
+  after the rebuild and the second test task was submitted; it SUCCEEDED. All cells were observed and passed, including setup inside the
   worker, the model call on the fixed route, the mandatory mid-run Controller
   restart with durable state intact, validation, release and verified stop.
   Submission to release took about 2 minutes 17 seconds.
-- Intake has stayed open since. Only clients on the Controller guest can reach
-  it; the MCP tunnel is gone (see Publication).
+- Intake has stayed open since. Who can reach it: the Controller and the MCP
+  gateway listen on loopback on the Controller guest; the secure MCP tunnel is
+  gone (see Publication); the task console's backend is reachable from outside
+  only through the tunnel behind Cloudflare Access (one policy with one
+  identity), and the console still has a create-task form. In practice the
+  people who can create a task today are clients on the Controller guest that
+  hold a task credential, and whoever passes the Access policy (the owner). The
+  owner's 2026-12-11 decision that only the scheduler may create tasks in
+  service is therefore not yet enforced technically; making the console
+  read-only for creation is an open item. The scheduler is not connected.
+- Items from the 2026-12-05 list "open before intake is resumed":
+  - Token-scope review and template clone question: on 2026-12-08 the operator
+    read, read-only, which Proxmox token the Controller uses (its
+    privilege-separated token) and its rights: on the worker template a role
+    whose only privilege is clone; the worker role on the worker pool and
+    storage. The clone question is answered by execution: both test tasks
+    (2026-12-11 and 2026-12-12) cloned the template with that token, and the
+    worker's start, stop and destroy were done with it. The read-back part is
+    closed. The token's scope has NOT been narrowed: the five older stopped
+    guests the owner added to the worker pool on 2026-12-05 are still covered
+    by the pool permissions, so D40 condition 2 is not fully met (OPEN, see
+    Open items).
+  - Cluster DNS re-check: done in the preflight immediately before each
+    execution (2026-12-11 before intake was opened, 2026-12-12 before the
+    second task): the cluster DNS, local-path and metrics deployments carried
+    the control-node toleration and were ready, and all system Pods were
+    running. Cluster DNS still relies on the live toleration patch until the
+    durable addon configuration of #196 is rolled out (OPEN).
 - On the owner's instruction, the previous template disks were moved to the
-  pool with hash verification (2026-12-11 and 2026-12-13). Only the current disk
+  backup storage pool with hash verification (2026-12-11 and 2026-12-13). Only the current disk
   remains on the template's storage.
 
 Open findings from the successful run:
@@ -64,7 +90,7 @@ Open findings from the successful run:
 | 2026-12-12 | Publish this repository as it is ("publish directly"), accepting the exposures the audit listed. |
 | 2026-12-12 | CI on GitHub-hosted runners only; the self-hosted runner's code stays in the repository. |
 | 2026-12-12 | The AGENTS.md rewordings ("change as recommended"). |
-| 2026-12-12 | One commit on `main` after the 2026-10-05 adoption carries a non-noreply address and is accepted as public history. AGENTS.md refers to this board for it. |
+| 2026-12-12 | One commit on `main` after the 2026-10-05 adoption carries a non-noreply address and is accepted as public history. AGENTS.md records it as an owner decision of 2026-12-12; this row is the board record of that acceptance. |
 | 2026-12-13 | Advance authorization for the orchestrator to change the repository's visibility. |
 | 2026-12-13 | Go toolchain: move to the latest supported release (in progress, see Open items). |
 
@@ -80,8 +106,8 @@ Open findings from the successful run:
   second independent reviewer who found three more blockers (Go missing in the
   Python jobs, a whitespace variant of an always-true condition, a red test).
   Finding recorded: the old trusted-actor gate was a block scalar whose trailing
-  newline made the condition always true, so it never restricted anything; all
-  earlier runs were the owner's. The first hosted run: 13 jobs green, about 6
+  newline made the condition always true, so it never restricted anything; as
+  far as the run history shows, all earlier runs were the owner's. The first hosted run: 13 jobs green, about 6
   minutes wall time (36-40 minutes on the self-hosted runner).
 - Self-hosted runner (supersedes every earlier statement that the runner is in
   service, the baseline 17/18 plans and #214's pending guest deployment, which
@@ -100,9 +126,11 @@ Open findings from the successful run:
   actions, pinned by SHA; read-only default token; secret scanning with push
   protection (0 alerts); Dependabot alerts and security updates; the existing
   ruleset on `main` (no deletion, no force-push, required check).
-- Remote branches were reduced to `main` plus the branches of open pull
-  requests. Local backup refs and one verified bundle hold the deleted unmerged
-  tips; the bundle also exists on the pool.
+- On the owner's instructions of 2026-12-12 and 2026-12-13, the remote branches
+  were reduced to `main` plus the branches of the pull requests open at that
+  time; branches of pull requests merged since are deleted as they merge. Local
+  backup refs and one verified bundle hold the deleted unmerged
+  tips; the bundle also exists on the backup storage pool.
 - The secure MCP tunnel that served the retired ChatGPT entry: its identifier is
   in published history. The owner deleted the tunnel and revoked its key on the
   provider side; the tunnel unit on the Controller guest is disabled. This is
@@ -115,7 +143,11 @@ Open findings from the successful run:
   commit-identity rule by design; maintainers apply the updates in their own
   signed commits. #235 resolved the nine UI alerts and replaced `latest` ranges
   by exact versions. Three medium alerts for `golang.org/x/net` remain; the
-  affected packages are not imported; the toolchain change below resolves them.
+  affected packages are not imported. They are expected to be resolved once
+  the Go toolchain change below, which also moves `golang.org/x/net` to
+  v0.55.0, is merged; Dependabot's #230 for the same bump is still open.
+- #236 removed a bytecode file committed by mistake in #234 and added Python
+  bytecode to `.gitignore`; the tree scanner passes on `main` again.
 - #234 added the Ansible deployment (`deploy/ansible/`, `docs/deploy/README.md`)
   after four review rounds. Safety model: no deletion, no adoption, an identity
   check per run, create-if-absent tokens and roles. It is validated by lint,
@@ -140,7 +172,9 @@ Open findings from the successful run:
   Controller (as recorded in the earlier checkpoint); the state-lag fix; making
   the "only the scheduler may create tasks" decision a technical control (the
   console read-only for creation); the card-to-task mapping design, still a
-  draft for owner review; how the scheduler guest reaches the gateway.
+  draft for owner review; how the scheduler guest reaches the gateway;
+  narrowing the Controller token's scope so that it no longer covers the five
+  older guests in the worker pool (D40 condition 2).
 - G8 from the 2026-12-05 checkpoints: item (1), the tunnel ingress, is closed in
   substance: it was read from the connector's configuration and then confirmed
   by the owner's Access setup (one public hostname to the UI backend's loopback
@@ -148,9 +182,11 @@ Open findings from the successful run:
   guest holds a credential that can create tasks), is still OPEN with the owner.
 - The owner's browser check of the localised console (layout and glyphs) and of
   the Access login: OPEN.
-- Reviewer route: the external reviewer guest's login is revoked. Reviews since
-  2026-12-09 were done by fresh non-author Claude Opus sessions, an
-  owner-approved substitute. OPEN until the owner signs in again.
+- Reviewer route, a recorded deviation from the reviewer policy in AGENTS.md:
+  the external reviewer guest's login is revoked. The owner approved fresh
+  non-author Claude Opus sessions as the substitute on 2026-12-08 and again when
+  the external reviewer became unavailable; reviews since 2026-12-09 were done
+  that way. OPEN until the owner signs in again or the policy text is changed.
 - Follow-ups not started: the remaining audits (provisioning scripts, test
   suite); the three P2s of #222; the durable cluster DNS addon rollout (#196);
   an immutability guard for the settlement and closure audit events; the
@@ -158,7 +194,9 @@ Open findings from the successful run:
   decision; deletion of old workflow run logs (90-day retention), an owner
   decision.
 - AGENTS.md still names local `replay/*` and `pub/*` recovery refs; those refs
-  now exist only in the backup bundle (documentation follow-up).
+  now exist only in the backup bundle, and it does not name the
+  `refs/backup-remote/*` refs that now hold the deleted remote tips
+  (documentation follow-up).
 
 ## Checkpoint: 2026-12-05 (after the redeploy)
 
