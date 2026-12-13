@@ -27,6 +27,8 @@ homelab_pve_operator_token_secret: "{{ vault_homelab_pve_operator_token_secret }
 # file name: the control node's system CAs (a publicly trusted certificate).
 homelab_pve_ca_file: "{{ inventory_dir }}/pve-root-ca.crt"
 homelab_pve_ca_fetch: true
+# After that comparison, record the sha256 here; every run then requires it.
+homelab_pve_ca_sha256: ""
 # Directory storage that holds the guests' and the template's root disks
 # (raw image files: content types rootdir and images), its path on the host,
 # and the bridge the guests attach to (the worker template and the workers

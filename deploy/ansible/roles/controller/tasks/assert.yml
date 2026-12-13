@@ -126,6 +126,17 @@
       (it writes that receipt after a complete build), or set homelab_release_tree to a tree that is
       still in {{ homelab_artifact_root }} (rollback).
 
+- name: Name the release tree and its source
+  ansible.builtin.debug:
+    msg: >-
+      Installing tree {{ homelab_release_tree }}
+      (release receipt: {{ homelab_release_receipt_tree | default('none', true) }}){{
+      '. WARNING: homelab_release_tree differs from the release receipt (a rollback or an older build?)'
+      if homelab_release_receipt_tree | length > 0 and homelab_release_receipt_tree != homelab_release_tree else '' }}
+  vars:
+    homelab_release_receipt_tree: >-
+      {{ ((lookup('ansible.builtin.file', homelab_release_receipt_file, errors='ignore') or '{}') | from_json).tree | default('') }}
+
 - name: Check the platform endpoints and the worker settings
   ansible.builtin.assert:
     that:

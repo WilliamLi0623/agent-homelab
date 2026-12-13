@@ -21,6 +21,9 @@ homelab_pve_ca_file: ""
 # SSH connection to the node (whose host key you pinned) when the file is
 # absent; the run prints its sha256 to compare with the node's console.
 homelab_pve_ca_fetch: false
+# The sha256 of the CA file as you compared it with the node's console. When
+# set, every run requires the (fetched or supplied) CA file to match it.
+homelab_pve_ca_sha256: ""
 # The API port, from homelab_pve_api_url (8006 when the URL names none).
 homelab_pve_api_port: "{{ homelab_pve_api_url | urlsplit('port') | default(8006, true) }}"
 # Where proxmox.yml writes the Controller token it creates (one vault

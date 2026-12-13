@@ -498,6 +498,89 @@ PLANTED = [
     ("role default in a play-level when", "controller.yml",
      "        tasks_from: controller_token.yml\n",
      "        tasks_from: controller_token.yml\n      when: homelab_k3s_issue_controller_token | bool\n"),
+    # Review RV-ansiblefix (NB-1, NB-2, NB-3, NB-5, NB-6 and the reviewer's missed defects).
+    ("curl -k in argv", "roles/k3s_server/tasks/main.yml", None, task("""
+- name: Planted
+  ansible.builtin.command:
+    argv: [curl, -k, -o, /root/planted, "https://192.0.2.10:8006/pve-root-ca.pem"]
+  changed_when: true""")),
+    ("curl --insecure in a shell", "roles/homelab_common/tasks/pve_ca.yml", None, task("""
+- name: Planted
+  ansible.builtin.shell:
+    cmd: set -o pipefail; curl --insecure -s https://192.0.2.10:8006/ | head -1
+    executable: /bin/bash
+  changed_when: false""")),
+    ("wget --no-check-certificate", "roles/k3s_server/tasks/main.yml", None, task("""
+- name: Planted
+  ansible.builtin.command:
+    argv: [wget, --no-check-certificate, -O, /root/planted, "https://192.0.2.10/x"]
+  changed_when: true""")),
+    ("git http.sslVerify false", "roles/build_artifacts/tasks/main.yml", None, task("""
+- name: Planted
+  ansible.builtin.command:
+    argv: [git, -c, http.sslVerify=false, -C, /tmp, fetch]
+  changed_when: true""")),
+    ("GIT_SSL_NO_VERIFY in the environment", "roles/build_artifacts/tasks/main.yml", None, task("""
+- name: Planted
+  ansible.builtin.command:
+    argv: [git, -C, /tmp, fetch]
+  environment:
+    GIT_SSL_NO_VERIFY: "1"
+  changed_when: true""")),
+    ("PYTHONHTTPSVERIFY=0 in the environment", "roles/worker_image/tasks/build.yml", None, task("""
+- name: Planted
+  ansible.builtin.command:
+    argv: [python3, -I, /tmp/planted.py]
+  environment:
+    PYTHONHTTPSVERIFY: "0"
+  changed_when: true""")),
+    ("get_url with validate_certs no", "roles/k3s_server/tasks/main.yml", None, task("""
+- name: Planted
+  ansible.builtin.get_url:
+    url: https://github.com/example/planted
+    dest: /root/planted
+    checksum: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    mode: "0600"
+    validate_certs: no""")),
+    ("host_key_checking off in ansible.cfg", "ansible.cfg", "[defaults]\n", "[defaults]\nhost_key_checking = False\n"),
+    ("StrictHostKeyChecking=no in the inventory", "inventory/example/hosts.yml",
+     "          ansible_user: root", "          ansible_user: root\n          ansible_ssh_common_args: -o StrictHostKeyChecking=no"),
+    ("UserKnownHostsFile=/dev/null in the inventory", "inventory/example/hosts.yml",
+     "          ansible_user: root", "          ansible_user: root\n          ansible_ssh_common_args: -o UserKnownHostsFile=/dev/null"),
+    ("host-key checking variable off in group_vars", "inventory/example/group_vars/all/main.yml", None,
+     "ansible_host_key_checking: false\n"),
+    ("CA fetch without the host-key assert", "roles/homelab_common/tasks/pve_ca.yml",
+     "      - lookup('ansible.builtin.config', 'HOST_KEY_CHECKING') | bool\n", ""),
+    ("CA fetch even when the file exists", "roles/homelab_common/tasks/pve_ca.yml",
+     "    - not homelab_pve_ca_stat.stat.exists\n", ""),
+    ("CA pin not compared", "roles/homelab_common/tasks/pve_ca.yml",
+     "homelab_pve_ca_hash.stat.checksum == homelab_pve_ca_sha256 | lower", "true"),
+    ("missing rows FAIL only when none ran", "roles/verify/tasks/report.yml",
+     "  when: item.ran != item.expected", "  when: item.ran == 0"),
+    ("report included dynamically", "verify.yml",
+     "    - name: PASS/FAIL table\n      ansible.builtin.import_role:", "    - name: PASS/FAIL table\n      ansible.builtin.include_role:"),
+    ("final gate only tagged verify", "verify.yml",
+     "- name: Verification result\n  hosts: proxmox_api\n  gather_facts: false\n",
+     "- name: Verification result\n  hosts: proxmox_api\n  gather_facts: false\n  tags: [verify]\n"),
+    ("verification without the limit refusal", "verify.yml", "          - ansible_limit is not defined\n", ""),
+    ("attempt numbered by a count", "roles/worker_image/tasks/attempt.yml",
+     "{{ homelab_attempt_name }}-{{ homelab_attempt_suffix }}", "{{ homelab_attempt_name }}-{{ homelab_attempt_dirs.matched + 1 }}"),
+    ("attempt directory created non-exclusively", "roles/worker_image/tasks/attempt.yml",
+     'argv: [mkdir, -m, "0700", --, "{{ homelab_attempt.dir }}"]', 'argv: [mkdir, -p, -m, "0700", --, "{{ homelab_attempt.dir }}"]'),
+    ("attempt reused from a receipt of other inputs", "roles/worker_image/tasks/attempt.yml",
+     " | selectattr('inputs_sha256', 'equalto', homelab_wi_inputs_sha256)", ""),
+    ("assembly numbered by a count", "roles/worker_image/tasks/assemble.yml",
+     "{{ homelab_assemble_name }}-{{ homelab_attempt_suffix }}", "{{ homelab_assemble_name }}-1"),
+    ("build attempt numbered by a count", "roles/build_artifacts/tasks/main.yml",
+     "{{ homelab_build_tree }}-{{ homelab_attempt_suffix }}\"\n        homelab_build_stage",
+     "{{ homelab_build_tree }}-1\"\n        homelab_build_stage"),
+    ("queue changed_when false", "roles/k3s_server/tasks/objects.yml",
+     "      changed_when: >-\n        item.1.resources | default([]) | length == 0\n        or (item.1.resources[0].spec | default({})) != (homelab_kueue_queue_applied.result.spec | default({}))\n",
+     "      changed_when: false\n"),
+    ("escape inside a set_fact key", "roles/controller/tasks/config.yml", None, task("""
+- name: Planted
+  ansible.builtin.set_fact:
+    "{{ 'homelab_planted' ~ '\\\\x41' }}": true""")),
 ]
 
 
@@ -598,7 +681,32 @@ EXPECTED = {'literal pct destroy argv': 'pct destroy',
     'TLS switch in the example': 'TLS verification switch',
     'Controller token in the example vault': 'shadows the token file',
     'bare disk size on the API path': 'is not <storage>:<GiB>',
-    'role default in a play-level when': 'not defined where the condition is evaluated'}
+    'role default in a play-level when': 'not defined where the condition is evaluated',
+    'curl -k in argv': 'TLS verification disabled (curl',
+    'curl --insecure in a shell': 'TLS verification disabled (curl',
+    'wget --no-check-certificate': 'TLS verification disabled (wget',
+    'git http.sslVerify false': 'TLS verification disabled (git',
+    'GIT_SSL_NO_VERIFY in the environment': 'TLS verification disabled (GIT_SSL_NO_VERIFY)',
+    'PYTHONHTTPSVERIFY=0 in the environment': 'TLS verification disabled (PYTHONHTTPSVERIFY=0)',
+    'get_url with validate_certs no': 'TLS verification',
+    'host_key_checking off in ansible.cfg': 'SSH host-key checking disabled',
+    'StrictHostKeyChecking=no in the inventory': 'SSH host-key checking disabled',
+    'UserKnownHostsFile=/dev/null in the inventory': 'SSH host-key checking disabled',
+    'host-key checking variable off in group_vars': 'SSH host-key checking disabled',
+    'CA fetch without the host-key assert': 'require effective SSH host-key checking',
+    'CA fetch even when the file exists': 'only when the CA file is absent',
+    'CA pin not compared': 'compared with homelab_pve_ca_sha256',
+    'missing rows FAIL only when none ran': 'fewer rows than expected must get a FAIL row',
+    'report included dynamically': 'import the report statically',
+    'final gate only tagged verify': 'untagged play whose result gate',
+    'verification without the limit refusal': 'refusing --limit',
+    'attempt numbered by a count': 'numbered by a count',
+    'attempt directory created non-exclusively': 'not created exclusively',
+    'attempt reused from a receipt of other inputs': 'only from receipts of the same inputs',
+    'assembly numbered by a count': 'unique per-run suffix',
+    'build attempt numbered by a count': 'unique per-run suffix',
+    'queue changed_when false': 'exactly when an object was absent or its spec differs',
+    'escape inside a set_fact key': 'backslash escape inside a Jinja expression'}
 
 
 class Policy(unittest.TestCase):
@@ -626,7 +734,7 @@ class Policy(unittest.TestCase):
                     caught.append(label)
         self.assertEqual(len(caught), len(PLANTED))
         self.assertEqual(set(EXPECTED), {label for label, *_ in PLANTED})
-        self.assertGreaterEqual(len(PLANTED), 98)
+        self.assertGreaterEqual(len(PLANTED), 123)
 
 
 class Structure(unittest.TestCase):
@@ -944,7 +1052,8 @@ class ScratchDeploymentFindings(unittest.TestCase):
         self.assertNotIn("homelab_pve_validate_certs", example)
         self.assertTrue(example["homelab_pve_ca_file"])
         for playbook in ("proxmox.yml", "guests.yml", "verify.yml"):
-            first = load(ANSIBLE / playbook)[0]
+            # The first play, after verify.yml's scope guard.
+            first = [p for p in load(ANSIBLE / playbook) if p.get("name") != "Refuse a partial verification"][0]
             self.assertEqual(first["hosts"], "proxmox_nodes")
             self.assertEqual(first["tags"], ["always"])
             self.assertEqual(first["tasks"][0]["ansible.builtin.include_role"]["tasks_from"], "pve_ca.yml")
@@ -1130,6 +1239,15 @@ class ScratchDeploymentFindings(unittest.TestCase):
         self.assertIn("base-{{ homelab_worker_template_vmid }}-disk-*.raw", patterns["ansible.builtin.find"]["patterns"])
         current = named(upgrade, "U1 set the paths")["ansible.builtin.set_fact"]["homelab_up_current"]
         self.assertIn("homelab_up_volume.split('/') | last", current)
+
+    def test_nb4_make_venv_refuses_an_old_python(self):
+        """The pinned ansible-core 2.21.7 requires Python >= 3.12; make venv says so before pip fails."""
+        pin = re.search(r"(?m)^ansible-core==([0-9.]+)", (ANSIBLE / "requirements-control.txt").read_text()).group(1)
+        self.assertEqual(pin, "2.21.7")
+        venv = (ANSIBLE / "Makefile").read_text().split("venv:\n", 1)[1].split("\n\n", 1)[0]
+        first = venv.splitlines()[0]
+        self.assertIn("sys.version_info >= (3, 12)", first)
+        self.assertIn("python3 -m venv", venv.splitlines()[1])
 
     def test_check_mode_reports_instead_of_failing(self):
         units = named("roles/controller/tasks/units.yml", "Enable and start the services")

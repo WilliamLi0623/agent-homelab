@@ -9,7 +9,8 @@ homelab_verify_expected_rows:
   proxmox: 6
   k3s: 13
   controller: 7
-# Components deliberately not verified in this run, for example [controller]
-# before controller.yml has run. Their identity check and rows are skipped
-# and the summary names them as SKIPPED; they are not counted as PASS.
+# Components deliberately not verified in this run, a list of k3s and/or
+# controller, for example [controller] before controller.yml has run (the
+# Proxmox checks always run). Their identity check and rows are skipped and
+# the summary names them as SKIPPED; they are not counted as PASS.
 homelab_verify_skip: []

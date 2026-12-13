@@ -20,6 +20,17 @@
       Run build.yml first (it writes that receipt after a complete build), or set
       homelab_release_tree to a tree that is still in {{ homelab_artifact_root }}.
 
+- name: Name the release tree and its source
+  ansible.builtin.debug:
+    msg: >-
+      Building the image from tree {{ homelab_release_tree }}
+      (release receipt: {{ homelab_release_receipt_tree | default('none', true) }}){{
+      '. WARNING: homelab_release_tree differs from the release receipt (a rollback or an older build?)'
+      if homelab_release_receipt_tree | length > 0 and homelab_release_receipt_tree != homelab_release_tree else '' }}
+  vars:
+    homelab_release_receipt_tree: >-
+      {{ ((lookup('ansible.builtin.file', homelab_release_receipt_file, errors='ignore') or '{}') | from_json).tree | default('') }}
+
 - name: Check the worker image inputs
   ansible.builtin.assert:
     that:
@@ -80,6 +91,11 @@
 
 - name: Set the paths of this build
   ansible.builtin.set_fact:
+    # Unique per run: new attempt directories are named with it, so no name
+    # is ever reused (a timestamp and a random suffix).
+    homelab_attempt_suffix: >-
+      {{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}-{{ lookup('ansible.builtin.password', '/dev/null', length=8,
+         chars=['ascii_lowercase', 'digits']) }}
     homelab_wi: "{{ homelab_worker_image_workdir }}"
     homelab_wi_tools: "{{ homelab_repo_root }}/tools/provisioning"
     homelab_wi_tarball: "{{ homelab_worker_image_workdir }}/git-{{ homelab_git_version }}.tar.xz"
@@ -236,12 +252,12 @@
 - name: BG build Git twice in a new attempt directory
   when: homelab_attempt.reuse is not mapping
   block:
-    - name: BG create the attempt directories
+    - name: BG create the build directories inside the new attempt
       ansible.builtin.file:
         path: "{{ homelab_attempt.dir }}/{{ item }}"
         state: directory
         mode: "0700"
-      loop: ["", src-1, src-2, out-1, out-2]
+      loop: [src-1, src-2, out-1, out-2]
 
     - name: BG unpack the source twice
       ansible.builtin.unarchive:
@@ -357,12 +373,6 @@
 - name: BL make the Git layer in a new attempt directory
   when: homelab_attempt.reuse is not mapping
   block:
-    - name: BL create the attempt directory
-      ansible.builtin.file:
-        path: "{{ homelab_attempt.dir }}"
-        state: directory
-        mode: "0700"
-
     - name: BL make the Git layer
       ansible.builtin.command:
         argv:
@@ -407,12 +417,6 @@
 - name: B4 make the worker layer in a new attempt directory
   when: homelab_attempt.reuse is not mapping
   block:
-    - name: B4 create the attempt directory
-      ansible.builtin.file:
-        path: "{{ homelab_attempt.dir }}"
-        state: directory
-        mode: "0700"
-
     - name: B4 make the worker layer (agentd, Go toolchain, pinned mirror)
       ansible.builtin.command:
         argv:
@@ -477,12 +481,6 @@
 - name: B7 derive the image in a new attempt directory
   when: homelab_attempt.reuse is not mapping
   block:
-    - name: B7 create the attempt directory
-      ansible.builtin.file:
-        path: "{{ homelab_attempt.dir }}"
-        state: directory
-        mode: "0700"
-
     - name: B7 derive the image
       ansible.builtin.command:
         argv:

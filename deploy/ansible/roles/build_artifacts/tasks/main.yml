@@ -113,29 +113,36 @@
       changed_when: true
       when: ansible_check_mode
 
-    - name: Number this build attempt
-      ansible.builtin.find:
-        paths: "{{ homelab_private_dir }}/build-work"
-        patterns: ["{{ homelab_build_tree }}-*"]
-        file_type: directory
-      register: homelab_build_attempts
+    # A timestamp and a random suffix: an attempt name never comes back,
+    # even after directories were removed by hand.
+    - name: Name this build attempt
+      ansible.builtin.set_fact:
+        homelab_attempt_suffix: >-
+          {{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}-{{ lookup('ansible.builtin.password', '/dev/null', length=8,
+             chars=['ascii_lowercase', 'digits']) }}
       when: not ansible_check_mode
 
     - name: Set the paths of this attempt
       ansible.builtin.set_fact:
-        homelab_build_work: "{{ homelab_private_dir }}/build-work/{{ homelab_build_tree }}-{{ homelab_build_attempts.matched + 1 }}"
-        homelab_build_stage: "{{ homelab_artifact_root }}/.staging-{{ homelab_build_tree }}-{{ homelab_build_attempts.matched + 1 }}"
+        homelab_build_work: "{{ homelab_private_dir }}/build-work/{{ homelab_build_tree }}-{{ homelab_attempt_suffix }}"
+        homelab_build_stage: "{{ homelab_artifact_root }}/.staging-{{ homelab_build_tree }}-{{ homelab_attempt_suffix }}"
       when: not ansible_check_mode
 
-    - name: Create the directories of this attempt
+    # Fails if either name exists: an attempt never shares a directory, so no
+    # output of an interrupted attempt can be published.
+    - name: Create the directories of this attempt exclusively
+      ansible.builtin.command:
+        argv: [mkdir, -m, "0700", --, "{{ homelab_build_work }}", "{{ homelab_build_stage }}"]
+      changed_when: true
+      when: not ansible_check_mode
+
+    - name: Create the subdirectories of this attempt
       ansible.builtin.file:
         path: "{{ item }}"
         state: directory
         mode: "0700"
       loop:
-        - "{{ homelab_build_work }}"
         - "{{ homelab_build_work }}/src"
-        - "{{ homelab_build_stage }}"
         - "{{ homelab_build_stage }}/bin"
       when: not ansible_check_mode
 

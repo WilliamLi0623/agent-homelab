@@ -46,6 +46,19 @@
       {{ homelab_verify_all | rejectattr('ok') | list | length }} FAIL;
       skipped components: {{ homelab_verify_summary | selectattr('skipped') | map(attribute='component') | list }}
 
+- name: Record the verification result for the final gate
+  ansible.builtin.set_fact:
+    homelab_verify_result:
+      expected: "{{ homelab_verify_summary | rejectattr('skipped') | map(attribute='expected') | sum }}"
+      ran: "{{ homelab_verify_all | rejectattr('check', 'search', 'checks ran$') | list | length }}"
+      failed: "{{ homelab_verify_all | rejectattr('ok') | list | length }}"
+      skipped: "{{ homelab_verify_summary | selectattr('skipped') | map(attribute='component') | list }}"
+      complete: >-
+        {{ homelab_verify_all | rejectattr('ok') | list | length == 0
+           and homelab_verify_summary | rejectattr('skipped') | selectattr('ran', 'ne', 0) | list | length > 0
+           and (homelab_verify_summary | rejectattr('skipped') | map(attribute='ran') | list)
+               == (homelab_verify_summary | rejectattr('skipped') | map(attribute='expected') | list) }}
+
 - name: Fail if any check failed or did not run
   ansible.builtin.assert:
     that: homelab_verify_all | rejectattr('ok') | list | length == 0

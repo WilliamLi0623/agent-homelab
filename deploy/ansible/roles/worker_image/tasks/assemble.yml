@@ -5,19 +5,14 @@
 # homelab_assemble_manifest, homelab_assemble_layers, homelab_assemble_sha256
 # (list of rootfs paths to hash). Output: homelab_assembled (dir, receipt).
 # A directory without a receipt (an interrupted or failed run) is never
-# reused and never deleted: the next attempt gets a new numbered directory.
+# reused and never deleted: the next attempt gets a new directory whose name
+# carries this run's unique suffix (homelab_attempt_suffix); the rootfs tool
+# refuses an existing output.
 - name: Find earlier receipts of this build's {{ homelab_assemble_name }}
   ansible.builtin.find:
     paths: "{{ homelab_wi }}"
     patterns: ["{{ homelab_assemble_name }}-*.json"]
   register: homelab_assemble_receipts
-
-- name: Find earlier directories of this build's {{ homelab_assemble_name }}
-  ansible.builtin.find:
-    paths: "{{ homelab_wi }}"
-    patterns: ["{{ homelab_assemble_name }}-*"]
-    file_type: directory
-  register: homelab_assemble_dirs
 
 - name: Read the earlier receipts
   ansible.builtin.slurp:
@@ -37,7 +32,7 @@
          | selectattr('inputs_sha256', 'defined')
          | selectattr('inputs_sha256', 'equalto', homelab_wi_inputs_sha256)
          | list }}
-    homelab_assemble_next: "{{ homelab_wi }}/{{ homelab_assemble_name }}-{{ homelab_assemble_dirs.matched + 1 }}"
+    homelab_assemble_next: "{{ homelab_wi }}/{{ homelab_assemble_name }}-{{ homelab_attempt_suffix }}"
 
 - name: Assemble into a new directory (worker_image_rootfs.py)
   ansible.builtin.command:

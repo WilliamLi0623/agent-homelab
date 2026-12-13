@@ -127,6 +127,21 @@ BANNED_TEXT = [
     (r"regex_(?:search|replace)[^\n]*'\\+[0-9]'", "regex backreference argument"),
     (r"\bctr\b[^\n]*\b(?:images|content|snapshots?|leases|namespaces)\b[^\n]*(?<!-)\b(?:rm|del|delete|remove|prune)\b",
      "containerd deletion"),
+    # Disabled TLS verification in a command, a script or an environment.
+    (r"\bcurl\b[^\n]*\s(?:-[A-Za-z]*k[A-Za-z]*|--insecure)\b", "TLS verification disabled (curl -k/--insecure)"),
+    (r"\bwget\b[^\n]*--no-check-certificate\b", "TLS verification disabled (wget --no-check-certificate)"),
+    (r"\bhttp\.sslVerify\s*=?\s*(?:false|no|off|0)\b", "TLS verification disabled (git http.sslVerify)"),
+    (r"\bGIT_SSL_NO_VERIFY\b", "TLS verification disabled (GIT_SSL_NO_VERIFY)"),
+    (r"\bPYTHONHTTPSVERIFY\b[\"']?\s*[:=]\s*[\"']?0", "TLS verification disabled (PYTHONHTTPSVERIFY=0)"),
+    (r"\bverify\s*=\s*False\b", "TLS verification disabled (verify=False)"),
+    (r"\b(?:validate_certs|verify_ssl)\s*:\s*[\"']?(?:false|no|off|0)\b", "TLS verification disabled (validate_certs false)"),
+    (r"--insecure-skip-tls-verify|\binsecure-skip-tls-verify\s*:\s*true", "TLS verification disabled (kubectl)"),
+    # SSH host-key checking is the trust root of the CA fetch (and of every root step).
+    (r"\bStrictHostKeyChecking\s*=?\s*(?:no|off|accept-new)\b", "SSH host-key checking disabled (StrictHostKeyChecking)"),
+    (r"\bUserKnownHostsFile\s*=?\s*/dev/null\b", "SSH host-key checking disabled (UserKnownHostsFile=/dev/null)"),
+    (r"^\s*host_key_checking\s*=\s*(?:false|no|off|0)\s*$", "SSH host-key checking disabled (host_key_checking)"),
+    (r"\b(?:ansible_(?:ssh_|paramiko_)?host_key_checking|ANSIBLE_(?:SSH_|PARAMIKO_)?HOST_KEY_CHECKING)\b[\"']?\s*[:=]\s*[\"']?(?:false|no|off|0)\b",
+     "SSH host-key checking disabled (host_key_checking variable)"),
 ]
 BANNED_ARGV = [("pct", "destroy"), ("qm", "destroy"), ("rm",), ("rmdir",), ("zfs", "destroy"), ("pvesm", "free"),
                ("kubectl", "delete"), ("kubectl", "drain"), ("lvremove",), ("shred",), ("truncate",), ("dd",),
@@ -972,6 +987,8 @@ def check_jinja_escapes(tree):
     def strings(node, key=None):
         if isinstance(node, dict):
             for k, v in node.items():
+                if isinstance(k, str):
+                    yield "(key)", k
                 yield from strings(v, k)
         elif isinstance(node, list):
             for v in node:
@@ -1063,6 +1080,81 @@ def check_play_level_when(tree):
                         known.add(task["register"])
 
 
+def check_logic_contracts(tree):
+    """Logic whose behaviour only the harness can run, held to its reviewed
+    structure here so that CI (PyYAML only) still catches a regression."""
+    def tasks(relative):
+        path = tree.ansible / relative
+        return path, (list(walk(load(path) or [])) if path.is_file() else [])
+
+    def named(relative, name):
+        path, found = tasks(relative)
+        return path, [t for t in found if t.get("name") == name]
+
+    # verify.yml (NB-1): a skipped report must fail the run.
+    path = tree.ansible / "verify.yml"
+    plays = [p for p in (load(path) or []) if isinstance(p, dict)] if path.is_file() else []
+    first = plays[0] if plays else {}
+    first_text = flat(first.get("tasks") or [])
+    if "ansible_limit is not defined" not in first_text or "homelab_verify_skip" not in first_text:
+        tree.add(path, "verify.yml must start by refusing --limit and an invalid homelab_verify_skip (partial verification)")
+    report = [p for p in plays if "report.yml" in flat(p)]
+    if not report or "ansible.builtin.import_role" not in flat(report[0]):
+        tree.add(path, "verify.yml must import the report statically (an include hides it from --start-at-task)")
+    last = plays[-1] if plays else {}
+    gates = [t for t in walk(last.get("tasks") or []) if "homelab_verify_result" in flat(t)]
+    if last.get("tags") or not any(not t.get("tags") for t in gates) or not any(t.get("tags") == ["always"] for t in gates):
+        tree.add(path, "verify.yml must end with an untagged play whose result gate exists untagged and tagged always")
+    rpath, missing = named("roles/verify/tasks/report.yml", "Add a FAIL row for every component with missing checks")
+    if not missing or missing[0].get("when") != "item.ran != item.expected":
+        tree.add(rpath, "a component with fewer rows than expected must get a FAIL row (when: item.ran != item.expected)")
+    if "homelab_verify_result" not in (rpath.read_text() if rpath.is_file() else ""):
+        tree.add(rpath, "the report must record homelab_verify_result for the final gate")
+    # Attempt directories (NB-3): never numbered by a count, created exclusively,
+    # reused only through a receipt of the same inputs.
+    for relative in ("roles/worker_image/tasks/attempt.yml", "roles/worker_image/tasks/assemble.yml",
+                     "roles/build_artifacts/tasks/main.yml"):
+        apath = tree.ansible / relative
+        text = apath.read_text() if apath.is_file() else ""
+        if re.search(r"matched\s*\+\s*1", text):
+            tree.add(apath, "attempt directory numbered by a count (a deleted directory's name can come back)")
+    names = []
+    for relative, key in (("roles/worker_image/tasks/attempt.yml", "homelab_attempt"),
+                          ("roles/worker_image/tasks/assemble.yml", "homelab_assemble_next"),
+                          ("roles/build_artifacts/tasks/main.yml", "homelab_build_work"),
+                          ("roles/build_artifacts/tasks/main.yml", "homelab_build_stage")):
+        apath, found = tasks(relative)
+        values = [module_of(t)[1].get(key) for t in found
+                  if module_of(t)[0] == "ansible.builtin.set_fact" and isinstance(module_of(t)[1], dict) and key in module_of(t)[1]]
+        values = [v.get("dir") if isinstance(v, dict) else v for v in values]
+        if not values or not all(isinstance(v, str) and "{{ homelab_attempt_suffix }}" in v for v in values):
+            tree.add(apath, f"attempt directory without the unique per-run suffix (homelab_attempt_suffix in {key})")
+    for relative in ("roles/worker_image/tasks/attempt.yml", "roles/build_artifacts/tasks/main.yml"):
+        apath, found = tasks(relative)
+        if not any(flat(module_of(t)[1]).startswith('{"argv": ["mkdir"') and "-p" not in flat(module_of(t)[1]) for t in found):
+            tree.add(apath, "attempt directory not created exclusively (mkdir without -p)")
+    for relative, variable in (("roles/worker_image/tasks/attempt.yml", "reuse"),
+                               ("roles/worker_image/tasks/assemble.yml", "homelab_assemble_reusable")):
+        apath = tree.ansible / relative
+        if "selectattr('inputs_sha256', 'equalto', homelab_wi_inputs_sha256)" not in (apath.read_text() if apath.is_file() else ""):
+            tree.add(apath, f"{variable} must come only from receipts of the same inputs")
+    # Queue change detection (F-queues-idempotence).
+    qpath, queue = named("roles/k3s_server/tasks/objects.yml", "Apply the Controller's queues from deploy/kueue")
+    changed = queue[0].get("changed_when") if queue else None
+    if not isinstance(changed, str) or "item.1.resources | default([]) | length == 0" not in changed or ".spec" not in changed:
+        tree.add(qpath, "the queue apply must report a change exactly when an object was absent or its spec differs")
+    # CA fetch (NB-2): only when absent, only with host-key checking on, pin enforced.
+    cpath = tree.roles / "homelab_common/tasks/pve_ca.yml"
+    ctext = cpath.read_text() if cpath.is_file() else ""
+    for needle, message in (("not homelab_pve_ca_stat.stat.exists", "the CA fetch must run only when the CA file is absent"),
+                            ("'HOST_KEY_CHECKING'", "the CA fetch must require effective SSH host-key checking"),
+                            ("homelab_pve_ca_hash.stat.checksum == homelab_pve_ca_sha256 | lower",
+                             "the CA file must be compared with homelab_pve_ca_sha256 when it is set"),
+                            ("StrictHostKeyChecking", "the CA fetch must refuse ssh arguments that disable host-key checking")):
+        if needle not in ctext:
+            tree.add(cpath, message)
+
+
 def vault_envelope_ok(text):
     """Structure of an Ansible vault 1.1/1.2 AES256 envelope (no decryption).
 
@@ -1104,4 +1196,5 @@ def findings(root):
     check_tls(tree)
     check_api_disk(tree)
     check_play_level_when(tree)
+    check_logic_contracts(tree)
     return tree.out

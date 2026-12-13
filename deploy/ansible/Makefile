@@ -17,6 +17,7 @@ ANSIBLE_ARGS ?=
 .PHONY: venv collections syntax lint check apply verify
 
 venv:
+	@python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else "make venv: Python 3.12 or newer is required (the pinned ansible-core 2.21.7 needs it); found " + sys.version.split()[0])'
 	python3 -m venv $(VENV)
 	$(VENV)/bin/pip install --require-virtualenv --require-hashes -r requirements-control.txt
 
