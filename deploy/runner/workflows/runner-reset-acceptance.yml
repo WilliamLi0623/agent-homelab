@@ -1,3 +1,10 @@
+# PRESERVED SELF-HOSTED WORKFLOW - NOT AN ACTIVE WORKFLOW OF THIS REPOSITORY.
+# Kept verbatim below this header as it was in .github/workflows until
+# 2026-12-12. Never attach a self-hosted runner to a public repository: pull
+# requests from forks run the workflow file from the pull request itself.
+# It probes the snapshot reset in docs/runbooks/runner-reset-egress.md; read
+# deploy/runner/workflows/README.md before copying it into the
+# .github/workflows directory of a PRIVATE repository.
 name: Runner reset acceptance
 
 on:

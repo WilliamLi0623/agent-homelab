@@ -1,5 +1,14 @@
 # Self-hosted CI runner prerequisites
 
+> **Superseded for this repository on 2026-12-12.** By the owner's decision of
+> that day, this repository's CI runs only on GitHub-hosted runners, because
+> the repository is public and a self-hosted runner must not be attached to a
+> public repository ([CI layout](ci.md)). The runner code in `deploy/runner/`
+> and its tests remain. The workflows described below are preserved verbatim
+> in `deploy/runner/workflows/` for a private repository, and the checker keeps
+> their contracts (`scripts/check-ci-runner-policy.sh --self-hosted`). The
+> rest of this page is the historical record of the self-hosted setup.
+
 On **2026-11-10**, the owner decided that **every job in every repository
 workflow must run on a self-hosted runner**. The repository is private and the
 account was billed: hosted usage rounds each job up to a whole minute, and six

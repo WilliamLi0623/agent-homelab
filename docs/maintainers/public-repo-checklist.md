@@ -123,6 +123,8 @@ Some of these settings can only be read or changed once the repository is public
     Settings > Code security.
     - `gh api -X PATCH "repos/$R" --input - <<<'{"security_and_analysis":{"secret_scanning":{"status":"enabled"},"secret_scanning_push_protection":{"status":"enabled"}}}'`
     - `gh api -X PUT "repos/$R/vulnerability-alerts"`
+    - `gh api -X PUT "repos/$R/automated-security-fixes"` (Dependabot security
+      updates; optional, the owner's choice)
     - Check: `gh api "repos/$R" --jq .security_and_analysis`, and
       `gh api "repos/$R/vulnerability-alerts"` succeeds (HTTP 204). Then read any
       secret-scanning alerts raised on existing history.

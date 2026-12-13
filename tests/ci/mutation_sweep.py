@@ -80,8 +80,10 @@ def yaml(value, indent=0):
         elif item is None or item == {}:
             lines.append(prefix + '\n')
         elif '\n' in str(item):
-            lines.append(prefix + ' |\n' + ''.join(' ' * (indent + 2) + line + '\n'
-                                                   for line in str(item).splitlines()))
+            # Clip (|) keeps exactly one final line break; strip (|-) keeps none.
+            chomp = ' |' if str(item).endswith('\n') else ' |-'
+            lines.append(prefix + chomp + '\n' + ''.join(' ' * (indent + 2) + line + '\n'
+                                                      for line in str(item).splitlines()))
         else:
             lines.append(prefix + " '" + str(item).replace("'", "''") + "'\n")
     # Sequence dictionaries use a dash line; our strict reader requires '- key:'.
@@ -292,6 +294,97 @@ def history_script_mutations(script):
         yield name, script.replace(before, after, 1)
 
 
+def condition_variants(text):
+    """YAML spellings of each `if:` that GitHub evaluates as always true, or
+    that the strict reader must refuse. Applied to the raw workflow text."""
+    import re
+    lines = text.split('\n')
+    job = None
+    for index, line in enumerate(lines):
+        match = re.match(r'^  ([A-Za-z0-9_-]+):$', line)
+        if match:
+            job = match[1]
+        match = re.match(r'^( *)(- )?if: (.*)$', line)
+        if not match:
+            continue
+        indent = len(match[1]) + len(match[2] or '')
+        value = match[3]
+        label = '{}/'.format(job)
+        def swap(new_lines, end=index + 1):
+            return '\n'.join(lines[:index] + new_lines + lines[end:])
+        if value in ('>-', '|-'):
+            for chomp in ('|', '>', '|+', '>+'):
+                yield label + 'block-clip-' + chomp if '+' not in chomp else label + 'block-keep-' + chomp, \
+                    swap([line[:len(line) - len(value)] + chomp])
+            # Trailing text after the closing braces of a block condition.
+            end = index + 1
+            while end < len(lines) and (not lines[end].strip() or
+                                        len(lines[end]) - len(lines[end].lstrip()) > indent):
+                end += 1
+            last = end - 1
+            yield label + 'block-text-after', '\n'.join(lines[:last] + [lines[last] + ' x'] + lines[last + 1:])
+            yield from whitespace_variants(lines, index, last, label, value)
+            yield label + 'block-text-before', '\n'.join(
+                lines[:index + 1] + [lines[index + 1].replace('${{', 'x ${{', 1)] + lines[index + 2:])
+        elif value.startswith("'") and value.endswith("'"):
+            inner = value[1:-1]
+            body = inner[3:-2].strip() if inner.startswith('${{') and inner.endswith('}}') else inner
+            prefix = line[:len(line) - len(value)]
+            for name, new in (('quoted-trailing-space', "'${{ " + body + " }} '"),
+                              ('quoted-text-before', "'x ${{ " + body + " }}'"),
+                              ('quoted-text-after', "'${{ " + body + " }}x'"),
+                              ('quoted-two-expressions', "'${{ " + body + " }} && ${{ true }}'")):
+                yield label + name + '/' + str(index), swap([prefix + new])
+            for name, new in (('quoted-leading-space', "' ${{ " + body + " }}'"),
+                              ('quoted-tab', "'${{ " + body + " }}\t'"),
+                              ('quoted-nbsp', "'${{ " + body + " }}\u00a0'")):
+                yield label + name + '/' + str(index), swap([prefix + new])
+            pad = ' ' * (indent + 2)
+            for chomp in ('|', '>'):
+                yield (label + 'block-from-quoted-' + chomp + '/' + str(index),
+                       swap([prefix + chomp, pad + '${{ ' + body.replace("''", "'") + ' }}']))
+
+
+def whitespace_variants(lines, index, last, label, value):
+    """Whitespace around a block condition: GitHub sees any of it as text."""
+    first = index + 1
+    content = len(lines[first]) - len(lines[first].lstrip(' '))
+    def insert(at, new):
+        return '\n'.join(lines[:at] + new + lines[at:])
+    def replace(at, new):
+        return '\n'.join(lines[:at] + [new] + lines[at + 1:])
+    other = '|-' if value == '>-' else '>-'
+    yield label + 'ws/spaces-line-after', insert(last + 1, [' ' * (content + 2)])
+    yield label + 'ws/one-space-line-after', insert(last + 1, [' ' * (content + 1)])
+    yield label + 'ws/spaces-line-after-' + other, replace(index, lines[index][:-len(value)] + other)[:0] + \
+        '\n'.join(lines[:index] + [lines[index][:-len(value)] + other] + lines[first:last + 1]
+                  + [' ' * (content + 2)] + lines[last + 1:])
+    yield label + 'ws/blank-then-spaces-after', insert(last + 1, ['', ' ' * (content + 3)])
+    yield label + 'ws/spaces-line-before', insert(first, [' ' * (content + 2)])
+    yield label + 'ws/blank-line-before', insert(first, [''])
+    yield label + 'ws/trailing-spaces', replace(last, lines[last] + '  ')
+    yield label + 'ws/trailing-tab', replace(last, lines[last] + '\t')
+    yield label + 'ws/carriage-return-inside', replace(last, lines[last].replace('}}', '\r}}', 1))
+    yield label + 'ws/nbsp-after', replace(last, lines[last] + '\u00a0')
+    yield label + 'ws/vertical-tab-after', replace(last, lines[last] + '\x0b')
+    yield label + 'ws/form-feed-after', replace(last, lines[last] + '\x0c')
+    yield label + 'ws/comment-line-after', insert(last + 1, [' ' * content + '# note'])
+    yield label + 'ws/comment-line-before', insert(first, [' ' * content + '# note'])
+    for indicator in ('|2', '>2', '|2-', '>-2', '|+2'):
+        yield label + 'ws/indicator-' + indicator, replace(index, lines[index][:-len(value)] + indicator)
+
+
+def text_variants(text):
+    """Whole-file syntax the strict reader must refuse."""
+    yield 'syntax/bom', '\ufeff' + text
+    yield 'syntax/tab-indent', text.replace('\n  ', '\n\t', 1)
+    yield 'syntax/second-document', text + '---\nname: other\n'
+    yield 'syntax/document-end', text + '...\n'
+    import re
+    # YAML needs a space before a comment; GitHub refuses the file otherwise.
+    yield 'syntax/comment-without-space', re.sub(r"(: '[^'\n]*')$", r"\1#c", text, count=1, flags=re.M)
+
+
 def cases(base):
     """Change every field/step, plus semantic security and script counterexamples."""
     def changed(path, value=None, remove=False):
@@ -313,37 +406,49 @@ def cases(base):
     for path in leaves(base):
         yield 'field/change/' + '/'.join(map(str, path)), changed(path, 'unreviewed')
         yield 'field/remove/' + '/'.join(map(str, path)), changed(path, remove=True)
-    steps = base['jobs']['required']['steps']
-    for i, step in enumerate(steps):
-        path = ('jobs', 'required', 'steps', i)
-        yield 'step/remove/' + step['id'], changed(path, remove=True)
-        for key, value in (('continue-on-error','true'), ('env',{'BASH_ENV':'synthetic'}),
-                           ('if','always()'), ('shell','bash')):
-            if step.get(key) != value:
-                yield 'step/bypass/' + step['id'] + '/' + key, changed(path + (key,), value)
-        script = step.get('run', '')
-        families = []
-        if step['id'] == 'openssh': families.append(openssh_script_mutations)
-        if step['id'] == 'decide': families.extend((scope_script_mutations, history_guard_mutations))
-        if step['id'] in ('scan','identity'): families.append(history_script_mutations)
-        for family in families:
-            for label, mutant in family(script):
-                yield 'script/' + step['id'] + '/' + label, changed(path + ('run',), mutant)
-        if script:
-            for k, mutant in enumerate(PRIVILEGED_SCRIPTS + INDIRECT_PRIVILEGED_SCRIPTS):
-                yield 'privileged/' + step['id'] + '/' + str(k), changed(path + ('run',), mutant)
-    for runner in ('ubuntu-latest', '${{ matrix.runner }}', ['self-hosted'], ['Linux','X64']):
-        yield 'routing/' + str(runner), changed(('jobs','required','runs-on'), runner)
+    seen = set()
+    for job, fields in base['jobs'].items():
+        for i, step in enumerate(fields['steps']):
+            path = ('jobs', job, 'steps', i)
+            label = job + '/' + step['id']
+            yield 'step/remove/' + label, changed(path, remove=True)
+            for key, value in (('continue-on-error','true'), ('env',{'BASH_ENV':'synthetic'}),
+                               ('if','always()'), ('shell','bash')):
+                if step.get(key) != value:
+                    yield 'step/bypass/' + label + '/' + key, changed(path + (key,), value)
+            # Shared steps repeat in several jobs: run script families once per id.
+            if step['id'] in seen:
+                continue
+            seen.add(step['id'])
+            script = step.get('run', '')
+            families = []
+            if step['id'] == 'openssh': families.append(openssh_script_mutations)
+            if step['id'] == 'decide': families.extend((scope_script_mutations, history_guard_mutations))
+            if step['id'] in ('scan','identity'): families.append(history_script_mutations)
+            for family in families:
+                for name, mutant in family(script):
+                    yield 'script/' + label + '/' + name, changed(path + ('run',), mutant)
+            if script:
+                for k, mutant in enumerate(PRIVILEGED_SCRIPTS + INDIRECT_PRIVILEGED_SCRIPTS):
+                    yield 'privileged/' + label + '/' + str(k), changed(path + ('run',), mutant)
+        for runner in ('ubuntu-latest', 'ubuntu-22.04', '${{ matrix.runner }}', '${{ vars.CI_RUNNER }}',
+                       ['self-hosted'], ['Linux','X64'], ['ubuntu-24.04']):
+            if fields.get('runs-on') != runner:
+                yield 'routing/' + job + '/' + str(runner), changed(('jobs', job, 'runs-on'), runner)
+        for key, value in (('strategy',{'matrix':{'runner':['ubuntu-latest']}}),
+                           ('needs',['nonexistent']), ('environment','synthetic'),
+                           ('container','synthetic'), ('continue-on-error','true'),
+                           ('permissions', {'contents': 'write'}), ('secrets', 'inherit')):
+            yield 'job/extra/' + job + '/' + key, changed(('jobs', job, key), value)
     for event in ('push','pull_request'):
         for key in ('paths','paths-ignore'):
             value = dict(base['on'][event] or {}, **{key: ['docs/**']})
             yield 'filter/' + event + '/' + key, changed(('on',event), value)
-    for key, value in (('strategy',{'matrix':{'runner':['ubuntu-latest']}}),
-                       ('needs',['nonexistent']), ('environment','synthetic'),
-                       ('container','synthetic'), ('continue-on-error','true')):
-        yield 'job/extra/' + key, changed(('jobs','required',key), value)
+    for event in ('pull_request_target', 'workflow_run', 'issue_comment', 'schedule'):
+        yield 'trigger/' + event, changed(('on', event), None)
     yield 'script/folded-run', yaml(base).replace('run: |', 'run: >', 1)
-    yield 'job/extra', changed(('jobs','surprise'), copy.deepcopy(base['jobs']['required']))
+    first = next(iter(base['jobs']))
+    yield 'job/extra', changed(('jobs','surprise'), copy.deepcopy(base['jobs'][first]))
 
 
 def python_contract_mutations(source):
@@ -619,27 +724,49 @@ def backup_reaper_behavior_results():
 
 
 def run():
-    source = (ROOT / '.github/workflows/ci.yml').read_text()
-    base = parse(source)
+    hosted = parse((ROOT / '.github/workflows/ci.yml').read_text())
+    preserved = parse((ROOT / 'deploy/runner/workflows/ci.yml').read_text())
+    assert all(fields['runs-on'] == 'ubuntu-24.04' for fields in hosted['jobs'].values()), \
+        'every active job must run on the pinned hosted label'
     assert all(fields['runs-on'] == ['self-hosted', 'Linux', 'X64']
-               for fields in base['jobs'].values()), 'baseline must route every job to self-hosted'
-    POLICY.check(base)
-    POLICY.check(parse(yaml(base)))
+               for fields in preserved['jobs'].values()), 'the preserved layout stays self-hosted'
+    POLICY.check(hosted)
+    POLICY.check(parse(yaml(hosted)))
+    POLICY.check_self_hosted(preserved)
+    POLICY.check_self_hosted(parse(yaml(preserved)))
     results = (python_contract_results() + python_contract_behavior_results()
                + backup_reaper_behavior_results())
     with tempfile.TemporaryDirectory() as tmp:
+        sources = (('hosted', ROOT / '.github/workflows/ci.yml', False),
+                   ('preserved', ROOT / 'deploy/runner/workflows/ci.yml', True),
+                   ('manual', ROOT / 'deploy/runner/workflows/runner-reset-acceptance.yml', True))
+        for prefix, source, self_hosted in sources:
+            text = source.read_text()
+            path = Path(tmp) / source.name
+            for name, mutant in list(condition_variants(text)) + list(text_variants(text)):
+                if mutant == text:
+                    raise AssertionError('ineffective text mutation: ' + name)
+                path.write_text(mutant)
+                try:
+                    POLICY.check_path(path, self_hosted=self_hosted)
+                except (POLICY.PolicyError, UnicodeError):
+                    rejected = True
+                else:
+                    rejected = False
+                results.append({'case': prefix + '/text/' + name, 'rejected': rejected})
         path = Path(tmp) / 'workflow.yml'
-        for name, text in cases(base):
-            if parseable_equal(text, base):
-                raise AssertionError('ineffective mutation: ' + name)
-            path.write_text(text)
-            try:
-                POLICY.check_path(path)
-            except POLICY.PolicyError:
-                rejected = True
-            else:
-                rejected = False
-            results.append({'case': name, 'rejected': rejected})
+        for prefix, base, self_hosted in (('hosted', hosted, False), ('preserved', preserved, True)):
+            for name, text in cases(base):
+                if parseable_equal(text, base):
+                    raise AssertionError('ineffective mutation: ' + name)
+                path.write_text(text)
+                try:
+                    POLICY.check_path(path, self_hosted=self_hosted)
+                except POLICY.PolicyError:
+                    rejected = True
+                else:
+                    rejected = False
+                results.append({'case': prefix + '/' + name, 'rejected': rejected})
     return results
 
 

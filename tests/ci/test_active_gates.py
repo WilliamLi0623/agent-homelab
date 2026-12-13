@@ -14,7 +14,7 @@ from mutation_sweep import yaml
 PACKAGES = ('./internal/opsmcp', './cmd/homelab-ops-mcp',
             './internal/responsesbridge', './cmd/responses-bridge',
             './internal/evalscore', './cmd/homelab-eval-score')
-RACE = 'go test -race ' + ' '.join(PACKAGES) + ' -count=1 -timeout=25m'
+RACE = 'go test -race ' + ' '.join(PACKAGES) + ' -count=1 -timeout=30m'
 ORDINARY = 'go test ' + ' '.join(PACKAGES) + ' -count=1 -timeout=10m'
 
 
@@ -26,7 +26,7 @@ class ActiveGates(unittest.TestCase):
         step = step_by_id(self.workflow, 'openssh')
         self.assertEqual(step['name'], 'Check OpenSSH test dependencies')
         self.assertEqual(step['shell'], '/bin/bash --noprofile --norc -p -e -o pipefail {0}')
-        self.assertEqual(self.workflow['jobs']['required']['timeout-minutes'], '180')
+        self.assertEqual(self.workflow['jobs']['go']['timeout-minutes'], '45')
         # Render only the fixed tool directory; the absolute system resolver
         # stays unchanged. Use the exact fresh shell entry, with a script file.
         script = root / 'presence.sh'
@@ -299,29 +299,17 @@ class ActiveGates(unittest.TestCase):
         self.assertEqual(step_by_id(self.workflow, 'race')['run'], RACE)
 
     def test_both_umasks_and_full_compatibility_gates(self):
-        steps = self.workflow['jobs']['required']['steps']
+        steps = [s for job in self.workflow['jobs'].values() for s in job['steps']]
         self.assertEqual(step_by_id(self.workflow, 'go_umask')['run'].strip(), 'umask 077\n' + ORDINARY)
-        for command in ('go build ./...', 'go vet ./...', 'umask 022\ngo test -p 4 ./... -count=1'):
+        for command in ('go build ./...', 'go vet ./...'):
             self.assertIn(command, [s.get('run', '').strip() for s in steps])
+        self.assertTrue(step_by_id(self.workflow, 'go_test')['run'].startswith('umask 022\n'))
 
-    def test_full_go_test_step_sets_umask_independently_of_runner_default(self):
-        step = step_by_id(self.workflow, 'go_test')
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            go = root / 'go'
-            go.write_text('#!/bin/bash\numask\nprintf "%s\\n" "$@"\n')
-            go.chmod(0o755)
-            for inherited in ('002', '077'):
-                with self.subTest(inherited=inherited):
-                    result = subprocess.run(
-                        shlex.split(step['shell'])[:-1] +
-                        ['-c', 'umask ' + inherited + '\n' + step['run']],
-                        env={'PATH': str(root)}, capture_output=True, text=True, timeout=5)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(result.stdout.splitlines(), ['0022', 'test', '-p', '4', './...', '-count=1'])
+    # Shard selection and umask 022 are executed in test_workflow_policy
+    # (HostedWorkflow.test_go_shards_partition_every_package_with_umask_022).
 
     def test_full_go_test_step_without_package_limit_is_rejected(self):
-        step_by_id(self.workflow, 'go_test')['run'] = 'umask 022\ngo test ./... -count=1'
+        step_by_id(self.workflow, 'go_test')['run'] = 'umask 022\ngo test ./... -count=1 -timeout=25m'
         with self.assertRaisesRegex(POLICY.PolicyError, 'contract'):
             POLICY.check(self.workflow)
 
@@ -329,7 +317,7 @@ class ActiveGates(unittest.TestCase):
         from test_python_contracts import runner
         jobs = self.workflow['jobs']
         self.assertEqual(step_by_id(self.workflow, 'python_contracts')['run'].strip(),
-                         '"$RUNNER_TEMP/wp9-python/bin/python" scripts/run-python-contracts.py')
+                         '"$RUNNER_TEMP/wp9-python/bin/python" scripts/run-python-contracts.py --group "$GROUP"')
         run = runner()
         tasks = {name: command[1:] for name, command, _ in run.contract_tasks()}
         self.assertEqual(len(tasks), len(run.CI_SHARDS) + 5)
@@ -338,7 +326,7 @@ class ActiveGates(unittest.TestCase):
             self.assertEqual(tasks['Test ' + label + ' contracts'],
                              ['-B', str(ROOT / 'scripts/run-python-contracts.py'), '--suite', directory])
         self.assertIn('tests/profiles/validate_templates.py',
-                      '\n'.join(s.get('run', '') for s in jobs['required']['steps']))
+                      '\n'.join(s.get('run', '') for job in jobs.values() for s in job['steps']))
         for site in ('a', 'b'):
             self.assertEqual(tasks['Offline synthetic site ' + site],
                              ['-B', 'tools/provisioning/preflight.py', '--offline', '--manifest',
@@ -349,34 +337,54 @@ class ActiveGates(unittest.TestCase):
             self.assertEqual(command, ['-B', str(ROOT / 'scripts/run-python-contracts.py'),
                                        '--ci-shard', str(index + 1)])
 
-    def test_self_hosted_jobs_keep_first_trust_check(self):
-        job = self.workflow['jobs']['required']
-        self.assertEqual(job['runs-on'], ['self-hosted', 'Linux', 'X64'])
-        steps = job['steps']
-        for index, step in enumerate(steps):
-            if step.get('uses', '').startswith('actions/checkout@'):
-                self.assertIn('check-ci-runner-policy.sh', steps[index + 1]['run'])
-                self.assertIn('steps.' + step['id'] + '.outcome', steps[index + 1]['if'])
+    def test_every_checkout_is_followed_by_the_policy_check(self):
+        for name, job in self.workflow['jobs'].items():
+            self.assertEqual(job['runs-on'], 'ubuntu-24.04')
+            steps = job['steps']
+            for index, step in enumerate(steps):
+                if step.get('uses', '').startswith('actions/checkout@'):
+                    with self.subTest(job=name):
+                        self.assertEqual(index, 0)
+                        self.assertIn('check-ci-runner-policy.sh', steps[index + 1]['run'])
+                        # Default success(): nothing runs after a failed checkout.
+                        self.assertNotIn('if', step)
+                        self.assertNotIn('if', steps[index + 1])
 
-    def test_ui_working_directory_does_not_apply_to_trust_check(self):
-        steps = self.workflow['jobs']['required']['steps']
-        self.assertNotIn('working-directory', step_by_id(self.workflow, 'merge_trust'))
+    def test_ui_working_directory_does_not_apply_to_policy_check(self):
+        steps = self.workflow['jobs']['ui']['steps']
+        self.assertNotIn('working-directory', steps[1])
         self.assertEqual([s['working-directory'] for s in steps if s.get('run', '').startswith('npm ')], ['ui'] * 3)
         for directory in ('.', 'ui', '/tmp'):
             candidate = copy.deepcopy(self.workflow)
-            step_by_id(candidate, 'merge_trust')['working-directory'] = directory
+            candidate['jobs']['ui']['steps'][1]['working-directory'] = directory
             with self.assertRaises(POLICY.PolicyError): POLICY.check(candidate)
 
-    def test_new_jobs_cannot_lose_trust_or_required_results(self):
-        for ident in ('submitted', 'trust', 'merge_checkout', 'merge_trust', 'go_test', 'race', 'python_contracts', 'result'):
-            candidate = copy.deepcopy(self.workflow)
-            step_by_id(candidate, ident).pop('if')
-            with self.assertRaises(POLICY.PolicyError): POLICY.check(candidate)
+    def test_jobs_cannot_lose_guards_needs_or_required_results(self):
+        for job, fields in self.workflow['jobs'].items():
+            for key in ('if', 'needs'):
+                if key in fields:
+                    candidate = copy.deepcopy(self.workflow)
+                    candidate['jobs'][job].pop(key)
+                    with self.subTest(job=job, key=key), self.assertRaises(POLICY.PolicyError):
+                        POLICY.check(candidate)
+            for index, step in enumerate(fields['steps']):
+                if 'if' in step:
+                    candidate = copy.deepcopy(self.workflow)
+                    candidate['jobs'][job]['steps'][index].pop('if')
+                    with self.subTest(job=job, step=step['id']), self.assertRaises(POLICY.PolicyError):
+                        POLICY.check(candidate)
+        candidate = copy.deepcopy(self.workflow)
+        candidate['jobs']['required']['needs'].remove('race')
+        with self.assertRaises(POLICY.PolicyError):
+            POLICY.check(candidate)
 
     def test_parser_dependency_is_exactly_pinned(self):
         POLICY.check_requirements(ROOT / 'tests/requirements.txt')
-        for text in ('PyYAML\n', 'PyYAML>=6.0.3\n', 'PyYAML==6.0.2\n',
-                     'PyYAML==6.0.3\nother==1.0.0\n', '-r other.txt\n', ''):
+        pinned = POLICY.REQUIREMENTS
+        for text in ('PyYAML\n', 'PyYAML>=6.0.3\n', 'PyYAML==6.0.2\n', 'PyYAML==6.0.3\n',
+                     pinned + '\nother==1.0.0\n', '-r other.txt\n', '',
+                     pinned.rsplit(' --hash', 1)[0] + '\n',
+                     pinned.replace('sha256:ba1c', 'sha256:ba1d') + '\n'):
             with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / 'requirements.txt'
                 path.write_text(text)

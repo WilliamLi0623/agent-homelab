@@ -24,8 +24,9 @@ NON_DEPENDENCIES = {'cmd/agentd/retirement_test.go': [('const refusal = "agentd 
                                     1,
                                     'Diagnostic text; the document is not opened.')],
  'cmd/controller/legacy_worker_test.go': [('if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 || '
-                                           'string(output) != "agentd is retired and frozen; refusing to run. '
-                                           'See docs/migration/frozen-audit-disposition-2026-10-14.md.\\n" {',
+                                           'string(output) != "agentd is retired and frozen; refusing to '
+                                           'run. See '
+                                           'docs/migration/frozen-audit-disposition-2026-10-14.md.\\n" {',
                                            1,
                                            'Retired agentd refusal output asserted; the document is not '
                                            'opened.')],
@@ -47,10 +48,19 @@ NON_DEPENDENCIES = {'cmd/agentd/retirement_test.go': [('const refusal = "agentd 
                                                  'provider failure starts',
                                                  1,
                                                  'Comment linking historical evidence; no file access.')],
- 'scripts/check-ci-runner-policy.py': [('docs/*|README.md|AGENTS.md|CLAUDE.md|GEMINI.md|CONTRIBUTING.md|REVIEW.md|SECURITY.md|LICENSE) '
+ 'scripts/check-ci-runner-policy-self-hosted.py': [('docs/*|README.md|AGENTS.md|CLAUDE.md|GEMINI.md|CONTRIBUTING.md|REVIEW.md|SECURITY.md|LICENSE) '
+                                                    'return 0 ;;',
+                                                    1,
+                                                    'Preserved self-hosted inert predicate data; no document '
+                                                    'is read.')],
+ 'scripts/check-ci-runner-policy.py': [('docs/*|README.md|README.zh-CN.md|README.zh-TW.md|README.ja.md|README.ko.md|AGENTS.md|CLAUDE.md|GEMINI.md|CONTRIBUTING.md|REVIEW.md|SECURITY.md|LICENSE) '
                                         'return 0 ;;',
                                         1,
-                                        'Pinned inert predicate data; no document is read.')],
+                                        'Pinned inert predicate data; no document is read.'),
+                                       ('SELF_HOSTED_README = "README.md"',
+                                        1,
+                                        'Preserved-workflow inventory name (deploy/runner/workflows), not a '
+                                        'root document read.')],
  'tests/ci/mutation_sweep.py': [("value = dict(base['on'][event] or {}, **{key: ['docs/**']})",
                                  1,
                                  'Workflow mutation data; no document is read.')],
@@ -64,13 +74,20 @@ NON_DEPENDENCIES = {'cmd/agentd/retirement_test.go': [('const refusal = "agentd 
                                      ("'CLAUDE.md', 'GEMINI.md', 'CONTRIBUTING.md', 'REVIEW.md',",
                                       1,
                                       'Synthetic Git tree/path data; no repository document is read.'),
-                                     ("'SECURITY.md', 'LICENSE', 'docs/runbooks-lookalike/guide.md']",
+                                     ("'SECURITY.md', 'LICENSE', 'docs/runbooks-lookalike/guide.md',",
+                                      1,
+                                      'Synthetic Git tree/path data; no repository document is read.'),
+                                     ("'README.zh-CN.md', 'README.zh-TW.md', 'README.ja.md', 'README.ko.md']",
                                       1,
                                       'Synthetic Git tree/path data; no repository document is read.'),
                                      ("'tools/new.py', 'scripts/new.sh', 'ui/README.md', 'deploy/README.md',",
                                       1,
                                       'Synthetic Git tree/path data; no repository document is read.'),
-                                     ("'nested/README.md', 'README.md.bak', 'unknown', 'docs']",
+                                     ("'nested/README.md', 'README.md.bak', 'unknown', 'docs',",
+                                      1,
+                                      'Synthetic Git tree/path data; no repository document is read.'),
+                                     ("'README.fr.md', 'README.zh-cn.md', 'README.ja.md.bak', "
+                                      "'ui/README.ko.md']",
                                       1,
                                       'Synthetic Git tree/path data; no repository document is read.'),
                                      ("for paths, full in ((['docs/first.md', 'README.md'], 'false'),",
@@ -114,6 +131,25 @@ NON_DEPENDENCIES = {'cmd/agentd/retirement_test.go': [('const refusal = "agentd 
                                      ('"  printf \'docs/partial.md\\\\0\'\\n  exit 37\\nfi\\n"',
                                       1,
                                       'Synthetic Git tree/path data; no repository document is read.')],
+ 'tests/ci/test_workflow_policy.py': [("'deploy/runner/workflows/README.md'):",
+                                       1,
+                                       'Copies the preserved deploy/runner/workflows README into a synthetic '
+                                       'root.'),
+                                      ('line = next(row for row in script.splitlines() if '
+                                       "row.strip().startswith('docs/*|'))",
+                                       1,
+                                       'Asserts the docs-only path names in the scope script; no document is '
+                                       'read.'),
+                                      ("for name in ('README.md', 'README.zh-CN.md', 'README.zh-TW.md', "
+                                       "'README.ja.md', 'README.ko.md'):",
+                                       1,
+                                       'Asserts the docs-only path names in the scope script; no document is '
+                                       'read.'),
+                                      ("self.assertFalse([name for name in names if '*' in name and name != "
+                                       "'docs/*'])",
+                                       1,
+                                       'Asserts the docs-only path names in the scope script; no document is '
+                                       'read.')],
  'tests/contracts/test_recovery_manifest.py': [("'templates](../../deploy/hermes/README.md) retain their "
                                                 "independent gates.',",
                                                 1,
@@ -169,7 +205,7 @@ NON_DEPENDENCIES = {'cmd/agentd/retirement_test.go': [('const refusal = "agentd 
 
 
 def inert_contract():
-    steps = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['required']['steps']
+    steps = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['scope']['steps']
     script = next(step for step in steps if step.get('id') == 'decide')['run']
     body = script.split('inert() {\n', 1)[1].split('\n}', 1)[0]
     rows = re.findall(r'^\s+([^\n]+)\) return ([01]) ;;$', body, flags=re.M)

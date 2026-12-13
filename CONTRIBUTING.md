@@ -25,8 +25,12 @@ tool use, account isolation or installation readiness.
    go test ./... -count=1
    git diff --check
    bash scripts/check-public-hygiene.sh
-   python3 -B scripts/run-python-contracts.py
+   python3 -m venv .venv && .venv/bin/pip install --require-hashes -r tests/requirements.txt
+   .venv/bin/python -B scripts/run-python-contracts.py
    ```
+
+   The contract tests need the packages pinned in `tests/requirements.txt`; CI
+   installs them the same way (see [docs/ci.md](docs/ci.md)).
 
    UI changes also run `npm --prefix ui ci --no-audit --no-fund`,
    `npm --prefix ui test -- --run` and `npm --prefix ui run build`. Changes under
@@ -44,8 +48,8 @@ tool use, account isolation or installation readiness.
 
 CI runs on GitHub-hosted runners. For pull requests from forks, a maintainer must
 approve each workflow run before it starts; a maintainer reads the diff first and
-does not approve runs that change `.github/`, `scripts/` or build inputs without a
-review. Until approval the CI check shows as pending, which is expected.
+does not approve runs that change `.github/`, `scripts/`, tests or build inputs
+without a review. Until approval the CI check shows as pending, which is expected.
 
 Documentation-only changes need no new tests, but check accuracy, relative links,
 placeholders and that every command you mention exists.
