@@ -23,7 +23,18 @@ The policy, in short:
 - boolean variables are always tested through `| bool`;
 - every play that changes a guest asserts the guest's identity first;
 - the Proxmox user/token creation reads before it creates;
-- the example inventory holds documentation values only.
+- the example inventory holds documentation values only;
+- no backslash escape inside a Jinja expression or condition (the pinned
+  ansible-core passes Jinja string literals through without processing
+  escapes, other versions process them: `'\\x00'`, `'\\n'` and `'\\.'` mean
+  different things), checked after YAML parsing, in templates too;
+- Proxmox VE API calls always verify the certificate (literal
+  `validate_certs: true`, with `ca_path`); no switch turns that off;
+- the example vault never defines the Controller token that proxmox.yml
+  writes to its own file (a second definition shadows it);
+- a `when:` on a playbook-level task uses only variables that exist where it
+  is evaluated (inventory, play vars, earlier facts, or `| default(...)`),
+  never a role default of a role that is not loaded yet.
 """
 from pathlib import Path
 import ipaddress
@@ -129,7 +140,15 @@ SECRET_NAME = re.compile(r"\b(vault_homelab_\w+|homelab_\w*(?:token|api_key|_sec
 # homelab_controller_readback holds only status codes, booleans and key names
 # derived from the running environment (roles/controller/tasks/verify.yml).
 NOT_SECRET = {"homelab_controller_readback", "homelab_token_min_length", "homelab_pve_create_controller_token",
-              "homelab_k3s_issue_controller_token", "homelab_pve_token_absent"}
+              "homelab_k3s_issue_controller_token", "homelab_pve_token_absent",
+              # Booleans derived from a comparison of secrets (the values stay hidden).
+              "homelab_pve_token_sources_agree", "homelab_kubernetes_token_missing",
+              # A path, not a secret.
+              "homelab_pve_token_vault_file"}
+# Variables the deployment writes into the site inventory itself (not into the
+# example): the Controller's Proxmox token comes from the file proxmox.yml
+# writes (or from vault.yml when it was created by hand), never from both.
+GENERATED_VARS = {"vault_homelab_pve_controller_token"}
 QM_CHANGING = {"start", "stop", "shutdown", "reboot", "reset", "set", "suspend", "resume", "resize", "move-disk",
                "unlink", "rollback", "template", "migrate", "importdisk", "clone", "create"}
 PLUGIN_DIRS = {"library", "action_plugins", "filter_plugins", "lookup_plugins", "module_utils", "callback_plugins",
@@ -717,7 +736,7 @@ def play_units(tree, play):
 
 
 def defined_in(tree, roles, ordered, play):
-    names = set(ADD_HOST_VARS)
+    names = set(ADD_HOST_VARS) | GENERATED_VARS
     for role in roles:
         path = tree.roles / role / "defaults/main.yml"
         if path.is_file():
@@ -934,6 +953,116 @@ def check_units(tree):
         tree.add(env, "the Controller must run with CODEX_CONTROLLER_AUTH_MODE=enforce")
 
 
+JINJA_SPAN = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.S)
+CONDITION_KEYS = ("when", "changed_when", "failed_when", "until", "that", "var")
+
+
+def check_jinja_escapes(tree):
+    """No backslash inside a Jinja expression or condition, after YAML parsing.
+
+    The pinned ansible-core hands Jinja string literals through without
+    processing escapes ('\\x00' stays four characters, '\\\\.' stays two
+    backslashes), while plain Jinja processes them. Code that depends on
+    either behaviour breaks silently on the other (F-readback-escapes:
+    split('\\x00') never split, '^(127\\\\.' never matched). Write regular
+    expressions with bracket classes ([.] [+] [[]), split lines with
+    splitlines(), and put control characters into a variable written as a
+    YAML escape outside Jinja ("\\0", "\\t").
+    """
+    def strings(node, key=None):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                yield from strings(v, k)
+        elif isinstance(node, list):
+            for v in node:
+                yield from strings(v, key)
+        elif isinstance(node, str):
+            yield key, node
+
+    skip = {".collections", ".venv", ".downloads"}
+    for path in sorted(tree.ansible.rglob("*.yml")):
+        if skip.intersection(path.relative_to(tree.ansible).parts):
+            continue
+        for key, text in strings(load(path)):
+            spans = JINJA_SPAN.findall(text)
+            if key in CONDITION_KEYS and "{{" not in text and "{%" not in text:
+                spans.append(text)
+            for span in spans:
+                if "\\" in span:
+                    tree.add(path, f"backslash escape inside a Jinja expression ({key}): {span[:60]!r}")
+    for path in sorted(tree.roles.rglob("*.j2")):
+        for span in JINJA_SPAN.findall(path.read_text()):
+            if "\\" in span:
+                tree.add(path, f"backslash escape inside a Jinja expression (template): {span[:60]!r}")
+
+
+PVE_MODULE_PREFIXES = ("community.proxmox.", "community.general.proxmox")
+
+
+def check_tls(tree):
+    """Every Proxmox VE API call verifies the certificate; no opt-out exists."""
+    for path in tree.task_files():
+        for task in tree.tasks(path):
+            module, args = module_of(task)
+            if not isinstance(args, dict):
+                continue
+            pve = (module or "").startswith(PVE_MODULE_PREFIXES) or (
+                module == "ansible.builtin.uri" and "homelab_pve_api_url" in flat(args.get("url", "")))
+            if "validate_certs" in args and args["validate_certs"] is not True:
+                tree.add(path, f"task {task.get('name')!r}: TLS verification not enforced (validate_certs must be literal true)")
+            if pve and (args.get("validate_certs") is not True or "ca_path" not in args):
+                tree.add(path, f"task {task.get('name')!r}: Proxmox VE API call without validate_certs: true and ca_path")
+    for path in sorted(tree.example.rglob("*.yml")):
+        for key, value in (load(path) or {}).items():
+            if re.search(r"validate_certs|insecure|skip_tls|tls_skip|no_verify", key):
+                tree.add(path, f"{key}: TLS verification switch in the example inventory (verification is never optional)")
+    vault = tree.example / "group_vars/all/vault.example.yml"
+    if vault.is_file() and "vault_homelab_pve_controller_token" in (load(vault) or {}):
+        tree.add(vault, "vault_homelab_pve_controller_token in the example vault shadows the token file proxmox.yml writes")
+
+
+def check_api_disk(tree):
+    """F-api-rootfs: a bare number as the proxmox module's disk is sent as rootfs=<n>,
+    which Proxmox VE 9 reads as a host path (root only)."""
+    for path in tree.task_files():
+        for task in tree.tasks(path):
+            module, args = module_of(task)
+            if (module or "").endswith(".proxmox") and isinstance(args, dict) and "disk" in args:
+                disk = flat(args["disk"])
+                if not re.fullmatch(r"\{\{ homelab_pve_storage \}\}:\{\{[^}]+\}\}|[A-Za-z0-9_-]+:\S+", disk):
+                    tree.add(path, f"task {task.get('name')!r}: disk {disk!r} is not <storage>:<GiB> (a bare size is a host path to Proxmox VE)")
+
+
+def check_play_level_when(tree):
+    """A `when:` on a playbook-level task is evaluated before any role it
+    includes is loaded: it must not depend on a role default (F-issue-token-undefined)."""
+    group_vars = set()
+    for path in tree.example.rglob("group_vars/all/*.yml"):
+        group_vars.update((load(path) or {}).keys())
+    for path in tree.playbooks:
+        for play in load(path) or []:
+            if not isinstance(play, dict) or "hosts" not in play:
+                continue
+            known = group_vars | set((play.get("vars") or {}).keys()) | GENERATED_VARS | ADD_HOST_VARS
+            if play.get("roles"):
+                continue  # static roles: their defaults are loaded for the play
+            for key in ("pre_tasks", "tasks"):
+                for task in walk(play.get(key) or []):
+                    when = task.get("when")
+                    if when is not None:
+                        for match in re.finditer(r"\b((?:vault_)?homelab_\w+)\b", flat(when)):
+                            after = flat(when)[match.end():match.end() + 30]
+                            if match.group(1) in known or re.match(r"\s*\)?\s*\|\s*default\(|\s+is\s+(?:not\s+)?defined", after):
+                                continue
+                            tree.add(path, f"play {play.get('name')!r}: task {task.get('name')!r}: when uses "
+                                           f"{match.group(1)}, which is not defined where the condition is evaluated")
+                    module, args = module_of(task)
+                    if module == "ansible.builtin.set_fact" and isinstance(args, dict):
+                        known.update(args)
+                    if task.get("register"):
+                        known.add(task["register"])
+
+
 def vault_envelope_ok(text):
     """Structure of an Ansible vault 1.1/1.2 AES256 envelope (no decryption).
 
@@ -971,4 +1100,8 @@ def findings(root):
     check_controller_proof(tree)
     check_example(tree)
     check_units(tree)
+    check_jinja_escapes(tree)
+    check_tls(tree)
+    check_api_disk(tree)
+    check_play_level_when(tree)
     return tree.out
