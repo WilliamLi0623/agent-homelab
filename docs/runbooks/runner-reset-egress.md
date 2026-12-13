@@ -286,7 +286,8 @@ The [reliability analysis](../development/ci-reliability-20261201.md) and
 record the new source contracts and current evidence limits. Dated operational
 claims below are historical, not a statement of the installed version today.
 The workflow now needs one acquisition and a baseline containing Go 1.24.11's
-complete toolcache entry. Deploy and verify that new snapshot before publishing
+complete toolcache entry (Go 1.27.5's since 2026-12-13; see
+[the preserved workflows](../../deploy/runner/workflows/README.md)). Deploy and verify that new snapshot before publishing
 the workflow. Hosted-runner and actor restrictions remain in force.
 
 During a closure completed in the current invocation, a Worker probe transport

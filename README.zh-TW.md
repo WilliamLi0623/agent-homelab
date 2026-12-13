@@ -51,7 +51,7 @@ flowchart LR
 
 建置與測試原始碼不需要家用實驗室、模型提供者的登入或任何憑證：
 
-- Go（`go.mod` 宣告 1.22；CI 使用 1.24）
+- Go（`go.mod` 宣告 1.25.0；CI 使用 1.27.5）
 - Git、Bash 與標準 Unix 工具
 - Python 3；部分契約測試另需 [`tests/requirements.txt`](tests/requirements.txt) 中的 `PyYAML`
 - OpenSSH `ssh-keygen`（供本機測試 fixture 使用）

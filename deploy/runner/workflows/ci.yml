@@ -145,14 +145,14 @@ jobs:
         run: |
           # The baseline must contain the exact toolcache entry; never fall back to download.
           cache=${RUNNER_TOOL_CACHE:?runner toolcache required}
-          [ -f "$cache/go/1.24.11/x64.complete" ]
-          [ "$("$cache/go/1.24.11/x64/bin/go" version)" = 'go version go1.24.11 linux/amd64' ]
+          [ -f "$cache/go/1.27.5/x64.complete" ]
+          [ "$("$cache/go/1.27.5/x64/bin/go" version)" = 'go version go1.27.5 linux/amd64' ]
       - uses: 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff'
         id: 'scanner_go'
         if: 'always() && steps.toolchain.outcome == ''success'''
         timeout-minutes: 3
         with:
-          go-version: '1.24.11'
+          go-version: '1.27.5'
           cache: 'true'
           check-latest: 'false'
       - name: 'Install pinned secret scanner'

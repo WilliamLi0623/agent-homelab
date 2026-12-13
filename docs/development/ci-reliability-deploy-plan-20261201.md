@@ -6,6 +6,10 @@ non-sandbox merge gates before publication. The owner confirms each live mutatio
 for its exact target. This plan supplies the reviewable actions; it grants no
 permission. Preserve A01/C-01, UNKNOWN, Controller and Session gates.
 
+**Toolchain change 2026-12-13:** the preserved self-hosted workflow now pins
+Go 1.27.5; read every Go 1.24.11 below (step 6 and the acceptance checks) as
+1.27.5 if this plan is ever executed.
+
 Use one runtime operator. Supply audited deployment values in private shell
 variables, never in source: `SOURCE`, `RECEIPTS`, `RUNNER_VMID`, `RUNNER_SERVICE`,
 `RUNNER_DIR`, `RUNNER_UID`, `OLD_BASELINE`, `NEW_BASELINE`, `RUNNER_TOOL_CACHE`,

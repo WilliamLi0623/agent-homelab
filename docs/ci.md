@@ -25,7 +25,7 @@ status check that branch protection requires.
 | `go` | Go build, vet and umask 077 packages | `go build ./...`, `go vet ./...`, the ops/bridge/scorer packages under umask 077 | `scope` |
 | `go-test` | Go test (shard 1-3) | `go test -p 4 -count=1` under umask 022, packages split into three measured shards | `scope` |
 | `race` | Go race detector (ops, bridge and scorer packages) | `go test -race` for the same six packages | `scope` |
-| `python` | Python and offline contracts (group 1-4) | Go 1.24.11, then `scripts/run-python-contracts.py --group N`: the CI, provisioning, profile and recovery suites and the two offline site preflights | `scope` |
+| `python` | Python and offline contracts (group 1-4) | Go 1.27.5, then `scripts/run-python-contracts.py --group N`: the CI, provisioning, profile and recovery suites and the two offline site preflights | `scope` |
 | `required` | CI required result | Fails unless every job above succeeded, or the heavy jobs were skipped by a docs-only decision | all |
 
 At most 13 jobs run at once, which leaves room under the GitHub Free plan's 20
@@ -103,7 +103,7 @@ explains how to rewrite the commits with a GitHub noreply address.
 - Only GitHub-owned actions are used, each pinned by its full commit SHA with
   the release in a comment: `actions/checkout`, `actions/setup-go` and
   `actions/setup-node`.
-- Go is installed at the exact version `1.24.11` with `GOTOOLCHAIN=local`, so
+- Go is installed at the exact version `1.27.5` with `GOTOOLCHAIN=local`, so
   no other toolchain is downloaded. Node is installed at `22.23.3`. Module and
   npm caches are keyed by `go.sum` and `ui/package-lock.json`; pull request runs
   cannot write the caches that `main` uses.
@@ -228,7 +228,7 @@ rounded up to whole minutes.
 
 ## Running the checks locally
 
-From the repository root, with Go 1.24.11, Node 22 and Python 3.12 or newer:
+From the repository root, with Go 1.27.5, Node 22 and Python 3.12 or newer:
 
 ```sh
 bash scripts/check-ci-runner-policy.sh
@@ -251,23 +251,23 @@ The Python contracts need Linux (`/proc` and pidfd support), `ssh-keygen`,
 | --- | --- | --- |
 | `scope`, `history` | `git`, `bash`, `curl`, `tar`, `sha256sum`; gitleaks 8.30.1 | runner image; gitleaks downloaded and hash-checked |
 | `ui` | Python 3 with `venv`; Node 22.23.3 and npm | runner image (Python); `actions/setup-node` |
-| `go`, `go-test`, `race` | Go 1.24.11; `ssh`, `ssh-keygen` | `actions/setup-go`; runner image (checked by the OpenSSH step) |
-| `python` | Python 3 with `venv`; Go 1.24.11 (group 4 builds Go binaries in `test_reproducible` and `test_worker_image`); `git`, `bash`, `flock`, `openssl`, `ssh`, `timeout` | runner image; `actions/setup-go` in every group |
+| `go`, `go-test`, `race` | Go 1.27.5; `ssh`, `ssh-keygen` | `actions/setup-go`; runner image (checked by the OpenSSH step) |
+| `python` | Python 3 with `venv`; Go 1.27.5 (group 4 builds Go binaries in `test_reproducible` and `test_worker_image`); `git`, `bash`, `flock`, `openssl`, `ssh`, `timeout` | runner image; `actions/setup-go` in every group |
 
 The policy requires that every job which runs `go build`, `go vet`, `go test`,
-`go run`, `go list` or `scripts/run-python-contracts.py` installs Go 1.24.11
+`go run`, `go list` or `scripts/run-python-contracts.py` installs Go 1.27.5
 with `actions/setup-go` before that step. Together with `GOTOOLCHAIN=local`,
 a job therefore never uses the Go that the runner image happens to ship, and
 fails instead of silently downloading another toolchain.
 
 To run a check with only the tools its job provides, start from a `PATH`
 without your own toolchains and add exactly what the job installs. For
-example, for a Python group (the job adds Go 1.24.11 and a virtual
+example, for a Python group (the job adds Go 1.27.5 and a virtual
 environment):
 
 ```sh
 env -i HOME="$HOME" TMPDIR=/tmp LANG=C.UTF-8 GOTOOLCHAIN=local GOFLAGS=-mod=readonly \
-  PATH=/path/to/go1.24.11/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  PATH=/path/to/go1.27.5/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   bash -c 'umask 022; .venv/bin/python scripts/run-python-contracts.py --group 4'
 ```
 
@@ -286,7 +286,7 @@ Local runs cannot prove the following; check them on the first hosted run:
   Local runs were made on a machine that also has other tools installed, so a
   missing image tool could have been hidden in the same way that a
   preinstalled Go hid the Go requirement of the Python groups;
-- that `actions/setup-go` and `actions/setup-node` resolve 1.24.11 and
+- that `actions/setup-go` and `actions/setup-node` resolve 1.27.5 and
   22.23.3, and how the pinned v4/v5 actions run under the current Node
   runtime of the hosted runner;
 - the gitleaks download, and the cache restore and save of nine Go jobs

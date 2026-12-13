@@ -10,10 +10,13 @@ authenticity, authenticated tool use, or clean-guest acceptance.
 
 ## Fixed inputs and environment
 
-Use an already installed **Go 1.24.11 on Linux/amd64**, Python 3.9 or newer,
-Git, and a trusted pre-populated Go module cache. Go 1.24.11 is the existing Linux
-policy recorded in [source bootstrap](../development/bootstrap.md); `go.mod`
-declares the 1.22 minimum, not an exact compiler pin. The tool refuses any other
+Use an already installed **Go 1.27.5 on Linux/amd64**, Python 3.9 or newer,
+Git, and a trusted pre-populated Go module cache. Go 1.27.5 is the Linux
+policy recorded in [source bootstrap](../development/bootstrap.md) (it was
+1.24.11 until `golang.org/x/net` v0.55.0 raised the module minimum on
+2026-12-13); `go.mod` declares the 1.25.0 minimum, not an exact compiler pin.
+Binaries built with 1.24.11 have different hashes; they are not comparable
+with 1.27.5 builds. The tool refuses any other
 compiler or host, module replacement/exclusion directives, missing cached inputs,
 and module archives that disagree with `go.sum`. It never downloads dependencies
 or edits `go.mod`, `go.sum`, workflows or `versions.lock`.

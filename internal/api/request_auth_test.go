@@ -77,7 +77,7 @@ func TestRequestAuthRejectsBeforeDependencies(t *testing.T) {
 	for _, tc := range []struct {
 		method, path string
 		code         int
-	}{{"GET", "/v1/health", 200}, {"GET", "/v1/ready", 503}, {"HEAD", "/v1/tasks", 401}, {"GET", "/missing", 404}, {"DELETE", "/v1/tasks", 405}, {"GET", "/v1//tasks", 301}} {
+	}{{"GET", "/v1/health", 200}, {"GET", "/v1/ready", 503}, {"HEAD", "/v1/tasks", 401}, {"GET", "/missing", 404}, {"DELETE", "/v1/tasks", 405}, {"GET", "/v1//tasks", 307}} {
 		w := httptest.NewRecorder()
 		s.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
 		if w.Code != tc.code {

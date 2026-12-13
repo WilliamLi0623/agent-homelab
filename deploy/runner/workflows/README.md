@@ -24,6 +24,12 @@ now keeps the line break, and for both preserved files (and every workflow in
 `.github/workflows/`) it refuses any job or step condition with text around
 its `${{ }}`, so the old form, a `>` block or a trailing space is refused.
 
+On 2026-12-13 `ci.yml` and its contract also moved from Go 1.24.11 to Go
+1.27.5, with the hosted workflow: `golang.org/x/net` v0.55.0 (a security
+update) requires `go 1.25.0` in `go.mod`, and 1.27.5 is the latest supported
+Go release. A runner baseline that still holds only Go 1.24.11 in its tool
+cache fails the toolchain preflight until Go 1.27.5 is installed there.
+
 | File | What it is |
 | --- | --- |
 | `ci.yml` | The former CI layout: one combined `CI required result` job on `[self-hosted, Linux, X64]`, one runner acquisition per run, steps gated on `CI_TRUSTED_ACTORS` and an OWNER pull request from the same repository. It requires the exact Go toolchain in the runner's tool cache. |
