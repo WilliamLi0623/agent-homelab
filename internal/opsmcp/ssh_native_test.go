@@ -122,6 +122,7 @@ func x4Fixture(t *testing.T, mode, lose string) (*p3Fixture, *nativeSSH, string)
 }
 
 func TestX4NativeLostStartRestartAndBundle(t *testing.T) {
+	t.Parallel()
 	f, n, calls := x4Fixture(t, "finish", "start")
 	ctx := x4Timeout(t, 20*time.Second)
 	var audit bytes.Buffer
@@ -267,6 +268,7 @@ func TestX4NativeLostStartRestartAndBundle(t *testing.T) {
 }
 
 func TestX4NativeExitThreeNeverRelaunches(t *testing.T) {
+	t.Parallel()
 	f, n, calls := x4Fixture(t, "no-launch", "")
 	if _, err := n.StartRun(x4Timeout(t, time.Second), f.req); !errors.Is(err, ErrOutcomeUncertain) || ExitCodeFor(err) != 78 {
 		t.Fatal(err)
@@ -288,6 +290,7 @@ func TestX4NativeExitThreeNeverRelaunches(t *testing.T) {
 }
 
 func TestX4NativeCancelLostReplyAndBudget(t *testing.T) {
+	t.Parallel()
 	for _, budget := range []bool{false, true} {
 		t.Run(strconv.FormatBool(budget), func(t *testing.T) {
 			mode := "async"
@@ -341,6 +344,7 @@ func TestX4NativeCancelLostReplyAndBudget(t *testing.T) {
 }
 
 func TestX4NativeStatusStrictAndReadOnly(t *testing.T) {
+	t.Parallel()
 	s, r := p3Client(t, "exit 1\n")
 	n := &nativeSSH{ssh: s}
 	good := x4JSON(t, x4Status(r))
@@ -399,6 +403,7 @@ func TestX4NativeStatusStrictAndReadOnly(t *testing.T) {
 }
 
 func TestX4NativePreflightAndPollBound(t *testing.T) {
+	t.Parallel()
 	s, r := p3Client(t, "exit 1\n")
 	n := &nativeSSH{ssh: s}
 	calls := filepath.Join(t.TempDir(), "calls")
@@ -455,6 +460,7 @@ func TestX4NativePreflightAndPollBound(t *testing.T) {
 }
 
 func TestX4ProductionFenceHasNoNativeEntry(t *testing.T) {
+	t.Parallel()
 	s, r := p3Client(t, "exit 99\n")
 	ctx := context.Background()
 	id := runIdentity(r)
@@ -509,6 +515,7 @@ func x4Request() StartRunRequest {
 }
 
 func TestX4NativeDecodeWithoutTransport(t *testing.T) {
+	t.Parallel()
 	r := x4Request()
 	good := x4JSON(t, x4Status(r))
 	for _, tc := range []struct {
@@ -597,6 +604,7 @@ func x4Collection(t *testing.T, r StartRunRequest, data []byte) ([]byte, RunReco
 	return x4JSON(t, map[string]any{"run": p, "events": []P3EventObservation{ev}, "bundle": map[string]any{"path": rec.RunID + "/result.bundle", "size": len(data), "sha256": hex.EncodeToString(sum[:])}}), rec
 }
 func TestX4CollectionStrictNestedSchema(t *testing.T) {
+	t.Parallel()
 	r := x4Request()
 	good, rec := x4Collection(t, r, []byte("synthetic bundle"))
 	if _, err := decodeNativeCollection(good, r, rec); err != nil {
@@ -630,6 +638,7 @@ func TestX4CollectionStrictNestedSchema(t *testing.T) {
 }
 
 func TestX4BundleExactLengthAndDigest(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"exact", "short", "long", "wrong-digest", "exit", "timeout"} {
 		t.Run(mode, func(t *testing.T) {
 			s, r := p3Client(t, "exit 1\n")
@@ -683,6 +692,7 @@ func TestX4BundleExactLengthAndDigest(t *testing.T) {
 }
 
 func TestX4LostCollectReplyIsNotResubmitted(t *testing.T) {
+	t.Parallel()
 	f, n, calls := x4Fixture(t, "finish", "collect")
 	ctx := x4Timeout(t, 15*time.Second)
 	rec, err := n.StartRun(ctx, f.req)
@@ -706,6 +716,7 @@ func TestX4LostCollectReplyIsNotResubmitted(t *testing.T) {
 }
 
 func TestX4IntentBeforeSubmissionAndNoReplay(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "intent")
 	first, err := nativeIntent(path, []byte("synthetic-digest"))
 	if err != nil || !first {

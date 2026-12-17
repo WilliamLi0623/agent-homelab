@@ -144,6 +144,7 @@ func x3Writes(t *testing.T, f *x3Platform, completed bool) {
 }
 
 func TestX3RunningThenOK(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"clone", "config", "boot", "destroy"} {
 		t.Run(step, func(t *testing.T) {
 			s, f := x3Fixture(t, step)
@@ -164,6 +165,7 @@ func TestX3RunningThenOK(t *testing.T) {
 }
 
 func TestX3DeniedStatusRetainsOriginal(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"clone", "config", "boot", "destroy"} {
 		t.Run(step, func(t *testing.T) {
 			s, f := x3Fixture(t, step)
@@ -215,6 +217,7 @@ func x3Unknown(t *testing.T, s *Server, f *x3Platform, failed bool) {
 }
 
 func TestX3BoundedWaitAndResume(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"clone", "config", "boot", "destroy"} {
 		for _, cut := range []string{"limit", "cancel", "crash"} {
 			t.Run(step+"/"+cut, func(t *testing.T) {
@@ -278,6 +281,7 @@ func TestX3BoundedWaitAndResume(t *testing.T) {
 }
 
 func TestX3UnprovenStatus(t *testing.T) {
+	t.Parallel()
 	variants := []string{"foreign-upid", "foreign-vmid", "foreign-type", "foreign-node", "foreign-user", "foreign-pid", "duplicate", "alias", "null", "null-field", "partial", "missing-exit", "null-exit", "running-exit", "malformed", "denied", "missing", "server-error", "transport-error"}
 	for _, step := range []string{"clone", "config", "boot", "destroy"} {
 		for _, variant := range variants {
@@ -344,6 +348,7 @@ func TestX3UnprovenStatus(t *testing.T) {
 }
 
 func TestX3FailedTaskIsDurable(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"clone", "config", "boot", "destroy"} {
 		for _, exit := range []string{"synthetic failure", "ok", "OK ", ""} {
 			t.Run(step+"/"+exit, func(t *testing.T) {
@@ -368,6 +373,7 @@ func TestX3FailedTaskIsDurable(t *testing.T) {
 }
 
 func TestX3FailedTaskDuringReconciliation(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"clone", "config", "boot", "destroy"} {
 		t.Run(step, func(t *testing.T) {
 			s, f := x3Fixture(t, step)
@@ -388,6 +394,7 @@ func TestX3FailedTaskDuringReconciliation(t *testing.T) {
 }
 
 func TestX3WaitPolicy(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name              string
 		timeout, interval time.Duration
@@ -423,6 +430,7 @@ func TestX3WaitPolicy(t *testing.T) {
 }
 
 func TestX3WaitBoundsInFlightRead(t *testing.T) {
+	t.Parallel()
 	for step, receipt := range x3Receipts {
 		for _, bound := range []string{"deployment", "caller", "cancellation"} {
 			t.Run(step+"/"+bound, func(t *testing.T) {
@@ -467,6 +475,7 @@ func TestX3WaitBoundsInFlightRead(t *testing.T) {
 }
 
 func TestX3CreateSharesTotalBudget(t *testing.T) {
+	t.Parallel()
 	s, f := x3Fixture(t, "clone")
 	p := s.proxmox.(*ProxmoxHTTP)
 	p.taskWaitTimeout, p.taskPollInterval = 1500*time.Millisecond, time.Second
@@ -496,6 +505,7 @@ func TestX3CreateSharesTotalBudget(t *testing.T) {
 }
 
 func TestX3RealSleeperCancellation(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if err := (realTaskWaitClock{}).Sleep(ctx, time.Hour); !errors.Is(err, context.Canceled) {
@@ -504,6 +514,7 @@ func TestX3RealSleeperCancellation(t *testing.T) {
 }
 
 func TestX3DestroySharesTotalBudget(t *testing.T) {
+	t.Parallel()
 	s, f := x3Fixture(t, "destroy")
 	p := s.proxmox.(*ProxmoxHTTP)
 	p.taskWaitTimeout, p.taskPollInterval = 1500*time.Millisecond, time.Second
@@ -527,6 +538,7 @@ func TestX3DestroySharesTotalBudget(t *testing.T) {
 }
 
 func TestX3LateReadCannotSettle(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"clone", "config", "boot", "destroy"} {
 		t.Run(step, func(t *testing.T) {
 			s, f := x3Fixture(t, step)

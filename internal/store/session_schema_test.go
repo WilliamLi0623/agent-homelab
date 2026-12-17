@@ -9,6 +9,7 @@ import (
 )
 
 func TestSessionSchemaMigrationCreatesDistinctEntitiesAndConstraints(t *testing.T) {
+	t.Parallel()
 	store, err := Open(filepath.Join(t.TempDir(), "sessions.sqlite"))
 	if err != nil {
 		t.Fatalf("Open() error = %v", err)

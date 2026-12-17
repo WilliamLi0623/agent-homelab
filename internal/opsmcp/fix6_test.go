@@ -9,6 +9,7 @@ import (
 )
 
 func TestFix6TailClosedSchema(t *testing.T) {
+	t.Parallel()
 	logs := []string{
 		`INFO "\u0070assword": \n{"a":"inert-first", "b":"inert-second"}; safe=visible`,
 		"password:\u00a0{\nvalue: inert-second\n}",

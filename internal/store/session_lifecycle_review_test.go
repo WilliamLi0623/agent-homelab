@@ -11,6 +11,7 @@ import (
 )
 
 func TestReviewObservationFailureWritesNothing(t *testing.T) {
+	t.Parallel()
 	for i, tc := range []struct {
 		complete  bool
 		listError string
@@ -57,6 +58,7 @@ func TestReviewObservationFailureWritesNothing(t *testing.T) {
 }
 
 func TestReviewTupleCannotProveSenderRevocation(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []sessionadmission.SenderRevocationKind{sessionadmission.SenderRevocationSameProcessSlot, sessionadmission.SenderRevocationInstanceLock} {
 		t.Run(string(kind), func(t *testing.T) {
 			s, before := lifecycleEpochUnknownWithIntentFixture(t, "s-review-proof")

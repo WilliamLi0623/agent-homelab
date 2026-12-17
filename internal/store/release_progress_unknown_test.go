@@ -13,6 +13,7 @@ import (
 // API must not turn an unresolved step into a completed one, whatever step the
 // caller names, or a later Release would skip the unresolved mutation.
 func TestUpdateReleaseProgressCannotCompleteOrSkipPastUnknown(t *testing.T) {
+	t.Parallel()
 	for _, target := range []struct {
 		name, step string
 	}{
@@ -50,6 +51,7 @@ func TestUpdateReleaseProgressCannotCompleteOrSkipPastUnknown(t *testing.T) {
 // drop the original mutation without a settlement and hand its occurrence
 // marker to a different step.
 func TestUpdateReleaseProgressKeepsTheExactUnresolvedStep(t *testing.T) {
+	t.Parallel()
 	for _, target := range []string{ReleaseStepVerifyStopped, ReleaseStepDestroy, ReleaseStepDone} {
 		t.Run(target, func(t *testing.T) {
 			s := openCapacityTestStore(t)
@@ -86,6 +88,7 @@ func TestUpdateReleaseProgressKeepsTheExactUnresolvedStep(t *testing.T) {
 // Re-recording the same unresolved step is idempotent and keeps its occurrence
 // marker, so an observation prepared against it stays valid.
 func TestUpdateReleaseProgressRepeatingTheUnresolvedStepKeepsItsOccurrence(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	ctx := context.Background()
 	if _, _, err := s.EnsureReleaseProgress(ctx, ReleaseProgressRequest{TaskID: "task", AttemptID: "attempt", VMID: 3010, Generation: "gen", KubeNode: "node"}); err != nil {
@@ -114,6 +117,7 @@ func TestUpdateReleaseProgressRepeatingTheUnresolvedStepKeepsItsOccurrence(t *te
 // (step, occurrence marker, single-use nonce, audit). No other exported Store
 // method may reopen a release step from a proof string.
 func TestReleaseProgressHasOnlyTheObservationReconciliationPath(t *testing.T) {
+	t.Parallel()
 	storeType := reflect.TypeOf(&Store{})
 	var reconcilers []string
 	for i := 0; i < storeType.NumMethod(); i++ {
@@ -128,6 +132,7 @@ func TestReleaseProgressHasOnlyTheObservationReconciliationPath(t *testing.T) {
 }
 
 func TestUnknownMutationSettlesOnlyThroughAnObservedEffect(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{ReleaseStepCordon, ReleaseStepDrain, ReleaseStepRemoveNode, ReleaseStepStop, ReleaseStepDestroy} {
 		t.Run(step, func(t *testing.T) {
 			s := openCapacityTestStore(t)

@@ -8,6 +8,7 @@ import (
 // Uses the existing entry points, so this RED is an executed admission failure,
 // not a missing-interface compiler failure.
 func TestCancelledTaskCannotAcquireCapacityOrCreateIntent(t *testing.T) {
+	t.Parallel()
 	db, spec := protocolFixture(t)
 	ctx := context.Background()
 	if _, err := db.CancelTask(ctx, spec.TaskID); err != nil {

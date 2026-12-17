@@ -17,6 +17,7 @@ func occurrenceFixture(t *testing.T) (*Store, ReleaseOccurrence) {
 }
 
 func TestAdvanceReleaseProgressIsConditionalOnTheObservedOccurrence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, observed := occurrenceFixture(t)
 	// Two callers observed the same occurrence: only one write is admitted.
@@ -50,6 +51,7 @@ func TestAdvanceReleaseProgressIsConditionalOnTheObservedOccurrence(t *testing.T
 }
 
 func TestAdvanceReleaseProgressStillRefusesWhatUpdateRefuses(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, observed := occurrenceFixture(t)
 	running, err := s.AdvanceReleaseProgress(ctx, "t", "a", observed, ReleaseStepStop, ReleaseStateRunning, "")

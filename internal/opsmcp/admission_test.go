@@ -14,6 +14,7 @@ import (
 )
 
 func TestAdmissionMissingJournalDoesNotBootstrap(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	if err := os.Remove(cfg.StatePath); err != nil {
 		t.Fatal(err)
@@ -41,6 +42,7 @@ func TestAdmissionMissingJournalDoesNotBootstrap(t *testing.T) {
 }
 
 func TestAdmissionMaintenanceBlocksBackendReads(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	admissionTransition(t, cfg.StatePath, AdmissionMaintenance, 1)
 	p := newFakeProxmox()
@@ -51,6 +53,7 @@ func TestAdmissionMaintenanceBlocksBackendReads(t *testing.T) {
 }
 
 func TestAdmissionMaintenanceCoversEveryReadEntry(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	admissionTransition(t, cfg.StatePath, AdmissionMaintenance, 1)
 	// Nil adapters make any admission bypass observable without network access.
@@ -143,6 +146,7 @@ func preserveAdmissionEvidence(t *testing.T, cfg Config, call func() error) erro
 }
 
 func TestAdmissionRefusalsPreserveEvidence(t *testing.T) {
+	t.Parallel()
 	for _, variant := range []string{"missing", "missing-lock", "missing-both", "older", "newer", "same-generation-changed",
 		"future-format", "legacy-format", "corrupt", "stale-client", "zero-client", "future-client", "copied-lock", "torn-witness", "retained-intent"} {
 		t.Run(variant, func(t *testing.T) {
@@ -223,6 +227,7 @@ func TestAdmissionRefusalsPreserveEvidence(t *testing.T) {
 }
 
 func TestAdmissionTransitionsAreDurableIdempotentAndMonotonic(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	stale := NewServer(nil, nil, cfg, NullAudit())
 	for i, action := range []string{AdmissionMaintenance, "capture", "resume"} {
@@ -271,6 +276,7 @@ func TestAdmissionTransitionsAreDurableIdempotentAndMonotonic(t *testing.T) {
 }
 
 func TestAdmissionInvalidResumeNeverOpensGate(t *testing.T) {
+	t.Parallel()
 	for _, change := range []string{"no-capture", "wrong-snapshot", "no-receipt", "wrong-version", "no-digest", "stale"} {
 		t.Run(change, func(t *testing.T) {
 			cfg := testConfig(t)
@@ -303,6 +309,7 @@ func TestAdmissionInvalidResumeNeverOpensGate(t *testing.T) {
 }
 
 func TestAdmissionCrashCutsRetainClosedGateAndIntent(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{AdmissionMaintenance, AdmissionRecovery, "capture"} {
 		for _, cut := range []string{"intent_synced", "witness_synced", "journal_renamed"} {
 			t.Run(action+"/"+cut, func(t *testing.T) {
@@ -401,6 +408,7 @@ func TestAdmissionCrashCutsRetainClosedGateAndIntent(t *testing.T) {
 }
 
 func TestAdmissionWitnessCapacityPreservesReadablePair(t *testing.T) {
+	t.Parallel()
 	for _, excess := range []int{0, 1} {
 		t.Run(fmt.Sprintf("prospective-excess-%d", excess), func(t *testing.T) {
 			cfg := testConfig(t)
@@ -496,6 +504,7 @@ func TestAdmissionWitnessCapacityPreservesReadablePair(t *testing.T) {
 }
 
 func TestAdmissionFreshKeyAndCardCannotEscapeUnknown(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	p := &recoveryPlatform{fakeProxmox: newFakeProxmox(), lost: "create"}
 	s := NewServer(p, newFakeSSH(), cfg, NullAudit())
@@ -519,6 +528,7 @@ func TestAdmissionFreshKeyAndCardCannotEscapeUnknown(t *testing.T) {
 }
 
 func TestAdmissionTwoClientsSerializeOneMutation(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	p := newFakeProxmox()
 	start := make(chan struct{})
@@ -543,6 +553,7 @@ func TestAdmissionTwoClientsSerializeOneMutation(t *testing.T) {
 }
 
 func TestAdmissionInitializationNeverRepairsEvidence(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	err := preserveAdmissionEvidence(t, cfg, func() error { return InitializeJournal(cfg.StatePath) })
 	if admissionReason(err) == "" {
@@ -556,6 +567,7 @@ func TestAdmissionInitializationNeverRepairsEvidence(t *testing.T) {
 }
 
 func TestAdmissionRejectsAmbiguousFormat(t *testing.T) {
+	t.Parallel()
 	for _, mutate := range []func([]byte) []byte{
 		func(b []byte) []byte { return bytes.Replace(b, []byte(`"Generation":1`), []byte(`"generation":1`), 1) },
 		func(b []byte) []byte {

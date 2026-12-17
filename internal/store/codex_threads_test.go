@@ -9,6 +9,7 @@ import (
 )
 
 func TestRecordCodexThreadPersistsAttemptMappingIdempotently(t *testing.T) {
+	t.Parallel()
 	database := newTestStore(t)
 	task := failedTask(t, database, "task-1")
 	insertAttempt(t, database, "attempt-1", task.ID, 1, domain.AttemptCreated)
@@ -28,6 +29,7 @@ func TestRecordCodexThreadPersistsAttemptMappingIdempotently(t *testing.T) {
 }
 
 func TestRecordCodexThreadRejectsChangedThreadForAttempt(t *testing.T) {
+	t.Parallel()
 	database := newTestStore(t)
 	task := failedTask(t, database, "task-1")
 	insertAttempt(t, database, "attempt-1", task.ID, 1, domain.AttemptCreated)

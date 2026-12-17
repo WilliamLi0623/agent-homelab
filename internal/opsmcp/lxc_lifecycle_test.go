@@ -252,6 +252,7 @@ func lxcRequest() CreateWorkerRequest {
 }
 
 func TestW4LXCThreeWritesAndRunningReceipt(t *testing.T) {
+	t.Parallel()
 	for _, profile := range []Profile{ProfileStandard, ProfileLarge} {
 		t.Run(string(profile), func(t *testing.T) {
 			cfg := testConfig(t)
@@ -279,6 +280,7 @@ func TestW4LXCThreeWritesAndRunningReceipt(t *testing.T) {
 }
 
 func TestW4LXCFakeRejectsWrongRequests(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, method, path, form string
 	}{
@@ -327,6 +329,7 @@ func TestW4LXCFakeRejectsWrongRequests(t *testing.T) {
 }
 
 func TestW4LXCFakeRejectsWrongCloneFields(t *testing.T) {
+	t.Parallel()
 	metadata, _ := json.Marshal(recordMetadata{
 		CardID: "c1", Profile: ProfileStandard, Key: "c1:attempt:1:create", VMID: 3000, Template: 3900,
 		Binding: WorkerBinding{Kind: "lxc", Node: "pve-node", Host: "worker-1", HostKey: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
@@ -361,6 +364,7 @@ func TestW4LXCFakeRejectsWrongCloneFields(t *testing.T) {
 }
 
 func TestW4LXCLostReplies(t *testing.T) {
+	t.Parallel()
 	for _, beforeEffect := range []bool{false, true} {
 		for _, step := range []string{"clone", "config", "boot"} {
 			t.Run(step+map[bool]string{false: "/after-effect", true: "/before-effect"}[beforeEffect], func(t *testing.T) {
@@ -390,6 +394,7 @@ func TestW4LXCLostReplies(t *testing.T) {
 }
 
 func TestW4LXCPersistenceCrashBoundaries(t *testing.T) {
+	t.Parallel()
 	// Fail each durable transition once. Reload the last successfully saved
 	// receipt, never the possibly newer in-memory state.
 	for failAt := 1; failAt <= 9; failAt++ {
@@ -438,6 +443,7 @@ func TestW4LXCPersistenceCrashBoundaries(t *testing.T) {
 }
 
 func TestW4LXCForeignUPIDFields(t *testing.T) {
+	t.Parallel()
 	for _, receipt := range []string{
 		"UPID:other-node:001:002:003:vzclone:3900:<user>:",
 		"UPID:pve-node:001:002:003:vzclone:3000:<user>:",
@@ -462,6 +468,7 @@ func TestW4LXCForeignUPIDFields(t *testing.T) {
 }
 
 func TestW4LXCUnknownCannotEscapeOrDestroy(t *testing.T) {
+	t.Parallel()
 	f := &lxcPlatform{t: t, taskStatus: "stopped", taskExit: "OK", readFail: "boot"}
 	s := lxcServer(t, f, testConfig(t))
 	if _, err := s.CreateWorker(context.Background(), lxcRequest()); !errors.Is(err, ErrOutcomeUncertain) {
@@ -482,6 +489,7 @@ func TestW4LXCUnknownCannotEscapeOrDestroy(t *testing.T) {
 }
 
 func TestW4LXCUnexpectedConfigReceiptCannotSettle(t *testing.T) {
+	t.Parallel()
 	f := &lxcPlatform{t: t, taskStatus: "stopped", taskExit: "OK",
 		receipts: map[string]string{"config": "UPID:foreign-node:001:002:003:vzconfig:3000:<user>:"}}
 	s := lxcServer(t, f, testConfig(t))
@@ -494,6 +502,7 @@ func TestW4LXCUnexpectedConfigReceiptCannotSettle(t *testing.T) {
 }
 
 func TestW4LXCExistingWorkerWithoutJournalCannotBeAdopted(t *testing.T) {
+	t.Parallel()
 	f := &lxcPlatform{t: t, taskStatus: "stopped", taskExit: "OK"}
 	s := lxcServer(t, f, testConfig(t))
 	if _, err := s.CreateWorker(context.Background(), lxcRequest()); err != nil {
@@ -510,6 +519,7 @@ func TestW4LXCExistingWorkerWithoutJournalCannotBeAdopted(t *testing.T) {
 }
 
 func TestW4ReadOnlyRunReconcileCannotAdvanceWorker(t *testing.T) {
+	t.Parallel()
 	f := &lxcPlatform{t: t, taskStatus: "stopped", taskExit: "OK", readFail: "clone"}
 	s := lxcServer(t, f, testConfig(t))
 	if _, err := s.CreateWorker(context.Background(), lxcRequest()); !errors.Is(err, ErrOutcomeUncertain) {
@@ -523,6 +533,7 @@ func TestW4ReadOnlyRunReconcileCannotAdvanceWorker(t *testing.T) {
 }
 
 func TestW4LXCTaskReadback(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{"vzclone", "vzstart"} {
 		for _, outcome := range []string{"delayed", "failed", "foreign", "stopped-guest"} {
 			t.Run(phase+"/"+outcome, func(t *testing.T) {
@@ -565,6 +576,7 @@ func TestW4LXCTaskReadback(t *testing.T) {
 }
 
 func TestW4LXCOccupiedAndForeignIdentity(t *testing.T) {
+	t.Parallel()
 	t.Run("occupied", func(t *testing.T) {
 		f := &lxcPlatform{t: t, occupied: true}
 		s := lxcServer(t, f, testConfig(t))
@@ -613,6 +625,7 @@ func TestW4LXCOccupiedAndForeignIdentity(t *testing.T) {
 }
 
 func TestW4LXCHostMismatchAndActiveRunDestroy(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	f := &lxcPlatform{t: t, taskStatus: "stopped", taskExit: "OK"}
 	s := lxcServer(t, f, cfg)
@@ -640,6 +653,7 @@ func TestW4LXCHostMismatchAndActiveRunDestroy(t *testing.T) {
 }
 
 func TestW4StoppedCloneCannotSettle(t *testing.T) {
+	t.Parallel()
 	f := newFakeProxmox()
 	f.guests[3000] = ProxmoxGuest{VMID: 3000, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-c1"}, Status: WorkerStatusStopped, CardID: "c1", Profile: ProfileStandard, IdempotencyKey: lxcRequest().IdempotencyKey}
 	s := NewServer(f, newFakeSSH(), testConfig(t), NullAudit())
@@ -649,6 +663,7 @@ func TestW4StoppedCloneCannotSettle(t *testing.T) {
 }
 
 func TestW4LXCPartialReadbackNeverReplays(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"clone", "config", "boot"} {
 		t.Run(step, func(t *testing.T) {
 			cfg := testConfig(t)

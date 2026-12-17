@@ -23,6 +23,7 @@ var hermesProfiles = []string{"shared", "planner", "scheduler", "runner", "vm101
 // Pin the simple launcher scalars without adding a Go YAML dependency. Python
 // separately parses the full closed YAML structure and all tool allowlists.
 func TestHermesTemplateLauncherEntries(t *testing.T) {
+	t.Parallel()
 	for _, profile := range hermesProfiles {
 		path := "../../deploy/hermes/mcp.example.yaml"
 		if profile != "shared" {
@@ -66,6 +67,7 @@ func hermesBindings(dir, ssh string) map[string]string {
 }
 
 func TestHermesOpsEnvReachesActualLoadConfig(t *testing.T) {
+	t.Parallel()
 	values := hermesBindings(t.TempDir(), "/usr/bin/ssh")
 	for k, v := range testfixture.TrustFiles(t, "worker.example.invalid") {
 		values[k] = v
@@ -150,6 +152,7 @@ func validateHermesOpsEnv(t *testing.T, values map[string]string) (map[string]st
 }
 
 func TestHermesOpsEnvTransportsAndSharedState(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -268,6 +271,7 @@ func TestHermesOpsEnvTransportsAndSharedState(t *testing.T) {
 }
 
 func TestHermesConfigRefusalBeforeLaunch(t *testing.T) {
+	t.Parallel()
 	for _, mutation := range []string{"missing", "unused", "state", "audit", "url", "secret"} {
 		t.Run(mutation, func(t *testing.T) {
 			env := hermesBindings(t.TempDir(), "/usr/bin/ssh")

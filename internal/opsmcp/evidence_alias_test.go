@@ -13,6 +13,7 @@ import (
 // Reproduce the reviewer's ambiguous-tags attack through the production HTTP
 // adapter, including durable restart and both original-key entry points.
 func TestW6AmbiguousTags(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"contradictory-unicode": `,"tags":"foreign","tagſ":"codex-worker;card-c1"`,
 		"contradictory-escaped": `,"tags":"foreign","tag\u017f":"codex-worker;card-c1"`,
@@ -94,6 +95,7 @@ func TestW6AmbiguousTags(t *testing.T) {
 }
 
 func TestW6UntaggedClone(t *testing.T) {
+	t.Parallel()
 	for _, tags := range []string{"", `,"tags":""`} {
 		t.Run(tags, func(t *testing.T) {
 			cfg := testConfig(t)
@@ -120,6 +122,7 @@ func TestW6UntaggedClone(t *testing.T) {
 }
 
 func TestW6EvidenceFieldAliases(t *testing.T) {
+	t.Parallel()
 	// Every consumed field in each platform response shape, including optional
 	// fields, must reject aliases even when its canonical value is also present.
 	for _, shape := range []struct {

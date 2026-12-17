@@ -9,6 +9,7 @@ import (
 )
 
 func TestLifecycle_ReadLifecycleTuple_Comprehensive(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_tuple.sqlite"))
 	defer s.Close()
@@ -170,6 +171,7 @@ func TestLifecycle_ReadLifecycleTuple_Comprehensive(t *testing.T) {
 }
 
 func TestLifecycle_ReadLifecycleTuple_NoBinding(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_nobind.sqlite"))
 	defer s.Close()
@@ -219,6 +221,7 @@ func TestLifecycle_ReadLifecycleTuple_NoBinding(t *testing.T) {
 }
 
 func TestLifecycle_ReadLifecycleTuple_Errors(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_errors.sqlite"))
 	defer s.Close()
@@ -250,6 +253,7 @@ func TestLifecycle_ReadLifecycleTuple_Errors(t *testing.T) {
 }
 
 func TestReview5_TupleRejectsBindingOwnedByAnotherEpoch(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "wrong-epoch.sqlite"))
 	defer s.Close()

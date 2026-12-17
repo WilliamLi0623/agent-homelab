@@ -34,9 +34,9 @@ COMMAND_TIMEOUT = 60
 POOL_TIMEOUT = 600
 
 
-def contract_pool_size(sharded=2):
-    # The launcher reserves two slots for hardening and one for the other
-    # pool-bearing modules. Standalone discovery keeps its four-worker pools.
+def contract_pool_size(sharded=4):
+    # The launcher reserves four slots for dedicated pool-bearing modules and
+    # one slot for single-worker modules. Standalone discovery keeps four workers.
     return sharded if os.environ.get('HOMELAB_CI_SHARD') == '1' else 4
 
 

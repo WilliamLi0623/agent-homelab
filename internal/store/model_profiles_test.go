@@ -6,6 +6,7 @@ import (
 )
 
 func TestUpsertModelProfilePersistsNonSecretDiscoveryState(t *testing.T) {
+	t.Parallel()
 	database := newTestStore(t)
 	profile := ModelProfile{ID: "muse-failover", Provider: "cch", ModelID: "muse-spark-1.3-contributor", Enabled: true}
 	if err := database.UpsertModelProfile(context.Background(), profile); err != nil {
@@ -32,6 +33,7 @@ func TestUpsertModelProfilePersistsNonSecretDiscoveryState(t *testing.T) {
 }
 
 func TestUpsertModelProfileUpdatesOnlyThatProfile(t *testing.T) {
+	t.Parallel()
 	database := newTestStore(t)
 	if err := database.UpsertModelProfile(context.Background(), ModelProfile{ID: "muse-failover", Provider: "cch", ModelID: "muse-spark-1.3-contributor", Enabled: false}); err != nil {
 		t.Fatalf("initial UpsertModelProfile() error = %v", err)

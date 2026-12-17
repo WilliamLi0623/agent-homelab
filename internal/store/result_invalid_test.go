@@ -14,6 +14,7 @@ import (
 // idempotent, requires a settled seal without recorded custody, and leaves the
 // task FAILED so that an explicit retry creates a new attempt.
 func TestQueueInvalidResultRecordsTerminalFailure(t *testing.T) {
+	t.Parallel()
 	db, s := protocolFixture(t)
 	ctx := context.Background()
 	if _, err := db.QueueInvalidResult(ctx, s.TaskID, s.AttemptID); err == nil {

@@ -25,6 +25,7 @@ func finalizePhaseFixture(t *testing.T, s *Store) (domain.Task, domain.Attempt) 
 // machine for a backward transition (RUNNING -> STARTING) and fails closed on
 // a legitimately progressed row.
 func TestFinalizeAttemptSuccessAdvancesFromEveryIntermediateState(t *testing.T) {
+	t.Parallel()
 	attemptStates := []domain.AttemptState{domain.AttemptCreated, domain.AttemptStarting, domain.AttemptRunning}
 	taskStates := []domain.TaskState{
 		domain.TaskPlanned, domain.TaskWaitingForCapacity, domain.TaskQueued, domain.TaskDispatched,
@@ -63,6 +64,7 @@ func TestFinalizeAttemptSuccessAdvancesFromEveryIntermediateState(t *testing.T) 
 
 // Phases already passed are not recorded again; only the remaining ones are.
 func TestFinalizeAttemptSuccessRecordsOnlyRemainingPhases(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	task, attempt := finalizePhaseFixture(t, s)

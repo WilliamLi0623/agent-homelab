@@ -9,6 +9,7 @@ import (
 )
 
 func TestStartContinuationIsIdempotentAndAtomic(t *testing.T) {
+	t.Parallel()
 	database := newTestStore(t)
 	task := domain.NewTask("task-continuation", "owner/repository", "main", "objective", "request-continuation")
 	if _, _, err := database.CreateTask(context.Background(), task); err != nil {
@@ -54,6 +55,7 @@ func TestStartContinuationIsIdempotentAndAtomic(t *testing.T) {
 }
 
 func TestStartContinuationRejectsIdempotencyConflict(t *testing.T) {
+	t.Parallel()
 	database := newTestStore(t)
 	task := domain.NewTask("task-continuation-conflict", "owner/repository", "main", "objective", "request-continuation-conflict")
 	if _, _, err := database.CreateTask(context.Background(), task); err != nil {
@@ -72,6 +74,7 @@ func TestStartContinuationRejectsIdempotencyConflict(t *testing.T) {
 }
 
 func TestContinuationStateRoundTrip(t *testing.T) {
+	t.Parallel()
 	database := newTestStore(t)
 	task := domain.NewTask("task-continuation-state", "owner/repository", "main", "objective", "request-continuation-state")
 	if _, _, err := database.CreateTask(context.Background(), task); err != nil {

@@ -9,6 +9,7 @@ import (
 )
 
 func TestStopRevocationRejectsSelfAttestedAuthorityBeforeAnyWrite(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, before := lifecycleEpochFixture(t, "stop-authority-zero")
 	authority, ok := any(s).(interface {

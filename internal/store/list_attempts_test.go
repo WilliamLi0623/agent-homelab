@@ -8,6 +8,7 @@ import (
 )
 
 func TestListAttemptsReturnsDurableAttemptsInOrder(t *testing.T) {
+	t.Parallel()
 	database := newTestStore(t)
 	task := domain.NewTask("task-list-attempts", "owner/repository", "main", "objective", "idempotency-list-attempts")
 	if _, _, err := database.CreateTask(context.Background(), task); err != nil {

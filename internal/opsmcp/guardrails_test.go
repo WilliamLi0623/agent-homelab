@@ -191,6 +191,7 @@ func testConfig(t *testing.T) Config {
 }
 
 func TestH2RefusesProtectedVMIDsBeforeAPICall(t *testing.T) {
+	t.Parallel()
 	fake := newFakeProxmox()
 	// Seed a protected guest that must never be touched even if present in fake.
 	fake.guests[101] = ProxmoxGuest{VMID: 101, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-c1"}, Status: WorkerStatusRunning}
@@ -215,6 +216,7 @@ func TestH2RefusesProtectedVMIDsBeforeAPICall(t *testing.T) {
 }
 
 func TestH2UntaggedInstanceCannotBeDeleted(t *testing.T) {
+	t.Parallel()
 	fake := newFakeProxmox()
 	fake.guests[3010] = ProxmoxGuest{VMID: 3010, Pool: PoolCodexWorkers, Tags: []string{"something-else"}, Status: WorkerStatusRunning, CardID: "c1"}
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
@@ -245,6 +247,7 @@ func TestH2UntaggedInstanceCannotBeDeleted(t *testing.T) {
 }
 
 func TestH3SameKeySameParamsReturnsSameResult(t *testing.T) {
+	t.Parallel()
 	fake := newFakeProxmox()
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
 	ctx := context.Background()
@@ -265,6 +268,7 @@ func TestH3SameKeySameParamsReturnsSameResult(t *testing.T) {
 }
 
 func TestH3SameKeyDifferentParamsConflicts(t *testing.T) {
+	t.Parallel()
 	fake := newFakeProxmox()
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
 	ctx := context.Background()
@@ -279,6 +283,7 @@ func TestH3SameKeyDifferentParamsConflicts(t *testing.T) {
 }
 
 func TestH3IdempotencyKeyMustMatchCardStep(t *testing.T) {
+	t.Parallel()
 	fake := newFakeProxmox()
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
 	_, err := srv.CreateWorker(context.Background(), CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "wrong:format"})
@@ -292,6 +297,7 @@ func TestH3IdempotencyKeyMustMatchCardStep(t *testing.T) {
 }
 
 func TestH4TimeoutGivesUncertainExit78NoRetry(t *testing.T) {
+	t.Parallel()
 	fake := newFakeProxmox()
 	fake.createErr = context.DeadlineExceeded
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
@@ -311,6 +317,7 @@ func TestH4TimeoutGivesUncertainExit78NoRetry(t *testing.T) {
 }
 
 func TestH7LimitsEnforcedFromConfig(t *testing.T) {
+	t.Parallel()
 	fake := newFakeProxmox()
 	cfg := testConfig(t)
 	cfg.Limits = Limits{MaxWorkers: 1, MaxLarge: 0, VM101MaxRuns: 1}

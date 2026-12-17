@@ -8,6 +8,7 @@ import (
 )
 
 func TestExecutionHandleIsIdempotentAndDurable(t *testing.T) {
+	t.Parallel()
 	database := newTestStore(t)
 	task := failedTask(t, database, "task-handle")
 	insertAttempt(t, database, "attempt-handle", task.ID, 1, domain.AttemptCreated)

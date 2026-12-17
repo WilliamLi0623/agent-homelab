@@ -35,6 +35,7 @@ func (p admissionProcessPlatform) CreateGuest(ctx context.Context, r CreateWorke
 }
 
 func TestAdmissionProcessClient(t *testing.T) {
+	t.Parallel()
 	path := os.Getenv("W7_SYNTHETIC_JOURNAL")
 	if path == "" {
 		return
@@ -56,6 +57,7 @@ func TestAdmissionProcessClient(t *testing.T) {
 }
 
 func TestAdmissionTwoProcessesShareOneEffect(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	effects := filepath.Join(t.TempDir(), "effects")
 	var children []*exec.Cmd
@@ -128,6 +130,7 @@ func (p admissionAuditProbe) Write(b []byte) (int, error) {
 }
 
 func TestAdmissionToolAuditRemainsUnderFlock(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	s := NewServer(newFakeProxmox(), nil, cfg, NewAuditLogger(admissionAuditProbe{t, cfg.StatePath + ".lock"}))
 	if _, err := s.CallTool(context.Background(), "list_workers", nil); err != nil {

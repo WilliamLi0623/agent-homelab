@@ -11,6 +11,7 @@ import (
 )
 
 func TestLifecycle_ProjectSessionState_FullMatrix(t *testing.T) {
+	t.Parallel()
 	bindingStates := []string{
 		"ALLOCATING", "CREATING", "STARTING", "RESUMING", "REPLACING",
 		"READY", "STOPPING", "STOPPED", "UNKNOWN", "FAILED", "DELETING", "DELETED",
@@ -182,6 +183,7 @@ func countEvents(t *testing.T, s *Store, sessionID, eventType string) int {
 }
 
 func TestLifecycle_ProjectSession_L1(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_l1.sqlite"))
 	defer s.Close()
@@ -307,6 +309,7 @@ func TestLifecycle_ProjectSession_L1(t *testing.T) {
 }
 
 func TestLifecycle_ProjectSession_L2c(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_l2c.sqlite"))
 	defer s.Close()
@@ -412,6 +415,7 @@ func TestLifecycle_ProjectSession_L2c(t *testing.T) {
 }
 
 func TestLifecycle_ProjectSession_L6e_InvariantViolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_l6e.sqlite"))
 	defer s.Close()
@@ -470,6 +474,7 @@ func TestLifecycle_ProjectSession_L6e_InvariantViolation(t *testing.T) {
 }
 
 func TestReview5_InvariantEventTracksDecisionTuple(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "review5-invariant-tuple.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -507,6 +512,7 @@ func TestReview5_InvariantEventTracksDecisionTuple(t *testing.T) {
 }
 
 func TestReview5_QuarantinePermitsOrdinaryProjection(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "review5-quarantine.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -533,6 +539,7 @@ func TestReview5_QuarantinePermitsOrdinaryProjection(t *testing.T) {
 }
 
 func TestReview5_QuarantinedPendingBindingProjectsUnknown(t *testing.T) {
+	t.Parallel()
 	for _, quarantinedRow := range []string{"session", "epoch", "binding", "replacement"} {
 		t.Run(quarantinedRow, func(t *testing.T) {
 			s := openMigrated17Store(t, filepath.Join(t.TempDir(), "review5-quarantine-pending.sqlite"))
@@ -601,6 +608,7 @@ func TestReview5_QuarantinedPendingBindingProjectsUnknown(t *testing.T) {
 }
 
 func TestLifecycle_ProjectSession_L6f_StaleDependency(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
 	formattedNow := formatSessionTime(now)
 
@@ -765,6 +773,7 @@ func TestLifecycle_ProjectSession_L6f_StaleDependency(t *testing.T) {
 }
 
 func TestLifecycle_ProjectSession_Quarantine(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_quar.sqlite"))
 	defer s.Close()
@@ -808,6 +817,7 @@ func TestLifecycle_ProjectSession_Quarantine(t *testing.T) {
 }
 
 func TestLifecycle_ProjectSession_Concurrency_L6b(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "test_conc.sqlite")
 	s1 := openMigrated17Store(t, dbPath)
 	defer s1.Close()
@@ -907,6 +917,7 @@ func TestLifecycle_ProjectSession_Concurrency_L6b(t *testing.T) {
 }
 
 func TestLifecycle_ProjectSession_ConcurrentInvariantObservations_L6b(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "test_concurrent_invariant.sqlite")
 	s1 := openMigrated17Store(t, dbPath)
 	defer s1.Close()
@@ -956,6 +967,7 @@ func TestLifecycle_ProjectSession_ConcurrentInvariantObservations_L6b(t *testing
 }
 
 func TestLifecycle_ProjectSession_NeverChangesOtherRevisions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_norevs.sqlite"))
 	defer s.Close()

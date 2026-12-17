@@ -31,6 +31,7 @@ func p3Client(t *testing.T, body string) (*ForcedSSH, StartRunRequest) {
 }
 
 func TestP3PrivateRecordCannotSettle(t *testing.T) {
+	t.Parallel()
 	s, r := p3Client(t, "exit 0\n")
 	b, _ := json.Marshal(map[string]any{"ID": runIdentity(r), "Worktree": r.Repo, "Harness": r.Harness, "State": "finished", "exit_code": 0})
 	if _, err := decodePlatformRun(b, r); err == nil {
@@ -45,6 +46,7 @@ func TestP3PrivateRecordCannotSettle(t *testing.T) {
 }
 
 func TestP3NativeTailCannotInventAttempt(t *testing.T) {
+	t.Parallel()
 	s, r := p3Client(t, "exit 0\n")
 	b := `{"sequence":1,"time":"2026-10-15T00:00:00Z","kind":"started","run_id":"` + runIdentity(r) + `","state":"starting","bytes":0,"lines":0,"truncated":false,"outcome_uncertain":false}` + "\n"
 	if err := os.WriteFile(s.config.SSHBinary, []byte("#!/bin/sh\nprintf '%s' "+remoteQuote(b)), 0700); err != nil {
@@ -85,6 +87,7 @@ printf '%s\n' "$@"
 }
 
 func TestP3TransportBoundsInheritedPipe(t *testing.T) {
+	t.Parallel()
 	s, r := p3Client(t, "sleep 3 &\nexit 0\n")
 	start := time.Now()
 	_, err := s.command(context.Background(), r, "status")
@@ -94,6 +97,7 @@ func TestP3TransportBoundsInheritedPipe(t *testing.T) {
 }
 
 func TestP3PinCorruptionDoesNotContactPeer(t *testing.T) {
+	t.Parallel()
 	s, r := p3Client(t, "exit 0\n")
 	marker := filepath.Join(t.TempDir(), "contacted")
 	if err := os.WriteFile(s.config.SSHBinary, []byte("#!/bin/sh\ntouch "+remoteQuote(marker)+"\n"), 0700); err != nil {
