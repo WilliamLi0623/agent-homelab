@@ -12,6 +12,7 @@ import (
 // The Controller may reach a Session's App Server only on a READY generation,
 // and only through the generation's strict pinned-SSH material.
 func TestAppServerConfigResolverRequiresReadyAndPinsMaterial(t *testing.T) {
+	t.Parallel()
 	registry, binding := materialRegistryFixture(t)
 	if _, err := registry.Prepare(context.Background(), binding); err != nil {
 		t.Fatal(err)

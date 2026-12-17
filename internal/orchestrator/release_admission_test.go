@@ -88,6 +88,7 @@ func (f admissionFixture) adapter(ops capacity.WorkerReleaseOperations) *Capacit
 // An executor CANCEL that is admitted after Release's entry check must not be
 // able to leave an unresolved DELETE for DRAIN to repeat.
 func TestReleaseAdmissionExcludesAnExecutorCancelAfterTheEntryCheck(t *testing.T) {
+	t.Parallel()
 	f := newAdmissionFixture(t, func(int, string) (int, string) { return 500, `{}` }, func(int) bool { return false })
 	ctx := context.Background()
 	jobID := f.runtime.JobName(f.task, f.attempt)
@@ -104,6 +105,7 @@ func TestReleaseAdmissionExcludesAnExecutorCancelAfterTheEntryCheck(t *testing.T
 }
 
 func TestExecutorOperationsAreRefusedForTheLifetimeOfARelease(t *testing.T) {
+	t.Parallel()
 	f := newAdmissionFixture(t, func(int, string) (int, string) { return 500, `{}` }, func(int) bool { return false })
 	ctx := context.Background()
 	jobID := f.runtime.JobName(f.task, f.attempt)
@@ -128,6 +130,7 @@ func TestExecutorOperationsAreRefusedForTheLifetimeOfARelease(t *testing.T) {
 }
 
 func TestReleaseAdmissionIsReleasedOnlyByTheCompletedRelease(t *testing.T) {
+	t.Parallel()
 	f := newAdmissionFixture(t,
 		func(_ int, name string) (int, string) {
 			if name == "pod" {
@@ -151,6 +154,7 @@ func TestReleaseAdmissionIsReleasedOnlyByTheCompletedRelease(t *testing.T) {
 }
 
 func TestUnprovenTaskStatusCannotReleaseTheVMID(t *testing.T) {
+	t.Parallel()
 	cases := map[string]struct {
 		receipt string
 		status  string
@@ -195,6 +199,7 @@ func (stubProxmoxLifecycle) Destroy(context.Context, int) error { return nil }
 // A DRAIN cleanup deletes a Job: it must be bound to the attempt's complete
 // frozen route like every other mutation of it.
 func TestDrainCleanupIsBoundToTheFrozenRoute(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(t.TempDir() + "/route.sqlite")
 	if err != nil {
 		t.Fatal(err)
@@ -264,6 +269,7 @@ func (o *podDrainOps) Drain(ctx context.Context, n capacity.Node) error {
 // One durable DRAIN intent submits each Pod DELETE once, however long the Pod
 // takes to terminate.
 func TestNativeReleaseDeletesAPodOncePerDrainIntent(t *testing.T) {
+	t.Parallel()
 	f := newAdmissionFixture(t, func(int, string) (int, string) { return 500, `{}` }, func(int) bool { return false })
 	var deletes, lists atomic.Int32
 	runtime := k3s.NewKubernetesRuntime(k3s.KubernetesConfig{BaseURL: "https://example.invalid", Namespace: "codex", WorkerImage: "worker", ServiceAccount: "worker", Token: "synthetic", DrainTimeout: 500_000_000, DrainPollInterval: 1_000_000, HTTPClient: &http.Client{Transport: syntheticTransport(func(r *http.Request) (*http.Response, error) {
@@ -289,6 +295,7 @@ func TestNativeReleaseDeletesAPodOncePerDrainIntent(t *testing.T) {
 }
 
 func TestCompletedReleaseKeepsTheExecutionClosed(t *testing.T) {
+	t.Parallel()
 	f := newAdmissionFixture(t, func(int, string) (int, string) { return 500, `{}` }, func(int) bool { return false })
 	ctx := context.Background()
 	if err := f.adapter(&adapterReleaseOps{}).Release(ctx, f.claim); err != nil {
@@ -304,6 +311,7 @@ func TestCompletedReleaseKeepsTheExecutionClosed(t *testing.T) {
 }
 
 func TestCompletedReleaseWithoutAJobKeepsCreationClosed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := store.Open(t.TempDir() + "/nojob.sqlite")
 	if err != nil {

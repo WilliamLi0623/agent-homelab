@@ -9,6 +9,7 @@ import (
 )
 
 func TestProductionCancellationNeverFallsBackToDirectStore(t *testing.T) {
+	t.Parallel()
 	base := newTestServer(t)
 	id := createTestTask(t, base)
 	server := NewServerWithRoutingStateAndRoutes(base.store, nil, nil, nil, nil, "", modelrouter.RouteConfig{}, true)

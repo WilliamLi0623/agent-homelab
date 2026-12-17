@@ -15,6 +15,7 @@ import (
 )
 
 func TestReadBootstrapCodexManifestSelectsPinnedVersionAndRejectsUnknownOrMismatchedVersion(t *testing.T) {
+	t.Parallel()
 	manifest := bootstrapCodexManifest{Version: bootstrapCodex0160Version, Target: bootstrapCodex0160Bundle.target}
 	for _, file := range bootstrapCodex0160Bundle.files {
 		manifest.Files = append(manifest.Files, verifiedCodexArtifact{Path: file.path, SHA256: file.sha256, Size: 1, Mode: uint32(file.mode.Perm())})
@@ -55,6 +56,7 @@ func TestReadBootstrapCodexManifestSelectsPinnedVersionAndRejectsUnknownOrMismat
 }
 
 func TestReadBootstrapCodexManifestSelectsBothCompiledReleasesAndBindsEvidenceToVersion(t *testing.T) {
+	t.Parallel()
 	digest := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	versions := []struct {
 		bundle codexArtifactBundle
@@ -99,6 +101,7 @@ func TestReadBootstrapCodexManifestSelectsBothCompiledReleasesAndBindsEvidenceTo
 }
 
 func TestBootstrapCodexInstallPromotesOnlyVerifiedBundle(t *testing.T) {
+	t.Parallel()
 	requireLinuxRoot(t)
 	root := t.TempDir()
 	installRoot := filepath.Join(root, "opt", "codex")
@@ -139,6 +142,7 @@ func TestBootstrapCodexInstallPromotesOnlyVerifiedBundle(t *testing.T) {
 }
 
 func TestBootstrapCodex0160InstallAndObserveOfficialBundleWhenProvided(t *testing.T) {
+	t.Parallel()
 	requireLinuxRoot(t)
 	root := os.Getenv("P28_CODEX0160_ARTIFACT_ROOT")
 	if root == "" {
@@ -178,6 +182,7 @@ func TestBootstrapCodex0160InstallAndObserveOfficialBundleWhenProvided(t *testin
 }
 
 func TestBootstrapCodexInstallRejectsExistingTargetsWithoutReplacing(t *testing.T) {
+	t.Parallel()
 	requireLinuxRoot(t)
 	root := t.TempDir()
 	installRoot := filepath.Join(root, "opt", "codex")
@@ -205,6 +210,7 @@ func TestBootstrapCodexInstallRejectsExistingTargetsWithoutReplacing(t *testing.
 }
 
 func TestBootstrapCodexInstallLeavesPartialStateAndNeverRepairsIt(t *testing.T) {
+	t.Parallel()
 	requireLinuxRoot(t)
 	root := t.TempDir()
 	installRoot := filepath.Join(root, "opt", "codex")
@@ -236,6 +242,7 @@ func TestBootstrapCodexInstallLeavesPartialStateAndNeverRepairsIt(t *testing.T) 
 }
 
 func TestBootstrapCodexInstallRejectsArchiveContentTampering(t *testing.T) {
+	t.Parallel()
 	requireLinuxRoot(t)
 	root := t.TempDir()
 	installRoot := filepath.Join(root, "opt", "codex")
@@ -259,6 +266,7 @@ func TestBootstrapCodexInstallRejectsArchiveContentTampering(t *testing.T) {
 }
 
 func TestBootstrapCodexInstallRejectsFrameDigestMismatchWithoutPromotion(t *testing.T) {
+	t.Parallel()
 	requireLinuxRoot(t)
 	root := t.TempDir()
 	installRoot := filepath.Join(root, "opt", "codex")

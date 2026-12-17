@@ -12,6 +12,7 @@ import (
 )
 
 func TestAOnlyFrozenRouteFingerprintFitsProductionLabel(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	request := f.createFixture(t)
 	bad := ""

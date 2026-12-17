@@ -12,6 +12,7 @@ import (
 // link, before the guest had a DHCP lease. The read-only address probe must be
 // repeated until the lease appears, within a bounded settle window.
 func TestProbeBootstrapGuestAddressRetriesUntilLeaseAppears(t *testing.T) {
+	t.Parallel()
 	restore := bootstrapGuestAddressSettleForTest(time.Second, time.Millisecond)
 	defer restore()
 	calls := 0
@@ -29,6 +30,7 @@ func TestProbeBootstrapGuestAddressRetriesUntilLeaseAppears(t *testing.T) {
 }
 
 func TestProbeBootstrapGuestAddressStopsAtSettleBound(t *testing.T) {
+	t.Parallel()
 	restore := bootstrapGuestAddressSettleForTest(30*time.Millisecond, time.Millisecond)
 	defer restore()
 	calls := 0
@@ -42,6 +44,7 @@ func TestProbeBootstrapGuestAddressStopsAtSettleBound(t *testing.T) {
 }
 
 func TestProbeBootstrapGuestAddressHonorsCancellation(t *testing.T) {
+	t.Parallel()
 	restore := bootstrapGuestAddressSettleForTest(time.Minute, 10*time.Millisecond)
 	defer restore()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -63,6 +66,7 @@ func errBootstrapGuestAddressPendingForTest() error {
 // Only a guest that answered without a lease is waited for; any other probe
 // failure (ownership, configuration, console) is returned at once.
 func TestProbeBootstrapGuestAddressDoesNotRetryDefiniteFailures(t *testing.T) {
+	t.Parallel()
 	restore := bootstrapGuestAddressSettleForTest(time.Minute, time.Millisecond)
 	defer restore()
 	calls := 0
@@ -76,6 +80,7 @@ func TestProbeBootstrapGuestAddressDoesNotRetryDefiniteFailures(t *testing.T) {
 }
 
 func TestBootstrapGuestAddressParserReportsMissingLeaseAsPending(t *testing.T) {
+	t.Parallel()
 	markers := [3]string{"__CODEX_GUESTADDR_00_BEGIN__", "__CODEX_GUESTADDR_00_IP__", "__CODEX_GUESTADDR_00_END__"}
 	parser := bootstrapGuestAddressOutputParser{markers: markers}
 	_, complete, err := parser.consume([]byte(markers[0] + "\r\r\n" + markers[1] + "\r\r\n" + markers[2] + "\r\r\n"))

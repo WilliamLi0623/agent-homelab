@@ -10,6 +10,7 @@ import (
 )
 
 func TestBootstrapArchivePipelineRejectsPendingGNUHeader(t *testing.T) {
+	t.Parallel()
 	base := bootstrapSanitationArchive(t, nil)
 	var metadata bytes.Buffer
 	w := tar.NewWriter(&metadata)
@@ -44,6 +45,7 @@ func TestBootstrapArchivePipelineRejectsPendingGNUHeader(t *testing.T) {
 // Transport success alone must never grant the future sanitation stage a
 // complete-backup claim: archive policy verification is a distinct gate.
 func TestBootstrapArchivePipelineRequiresTransportAndArchivePolicy(t *testing.T) {
+	t.Parallel()
 	valid := bootstrapSanitationArchive(t, nil)
 	cases := []struct {
 		name                       string

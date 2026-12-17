@@ -33,6 +33,7 @@ func (p *resourceCensusFS) ReadFile(path string) ([]byte, error) {
 }
 
 func TestResourceTaskCensusRequiresStableEvidence(t *testing.T) {
+	t.Parallel()
 	stat := func(pid, group, threads int, state string, start int) []byte {
 		fields := strings.Split("Z 1 42 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2 0 123", " ")
 		fields[0], fields[2], fields[17], fields[19] = state, strconv.Itoa(group), strconv.Itoa(threads), strconv.Itoa(start)
@@ -101,6 +102,7 @@ func TestResourceTaskCensusRequiresStableEvidence(t *testing.T) {
 }
 
 func TestZombieLeaderIsNotAStoppedProcessGroup(t *testing.T) {
+	t.Parallel()
 	cc, err := exec.LookPath("cc")
 	if err != nil {
 		t.Fatal("zombie-leader regression requires a C compiler")
@@ -212,6 +214,7 @@ func fakeBinary(t *testing.T, body string) string {
 }
 
 func TestCheckoutWithoutAttributesDoesNotRequireAttrSourceOption(t *testing.T) {
+	t.Parallel()
 	_, policy, _, _ := setupSource(t)
 	realGit := "'" + strings.ReplaceAll(policy.GitBinary, "'", "'\\''") + "'"
 	policy.GitBinary = fakeBinary(t, "for argument in \"$@\"; do\n  case \"$argument\" in --attr-source=*) exit 91;; esac\ndone\nexec "+realGit+" \"$@\"")
@@ -273,6 +276,7 @@ exit 1`)
 }
 
 func TestCommandOutputIsBounded(t *testing.T) {
+	t.Parallel()
 	_, policy, _, _ := setupSource(t)
 	policy.GitBinary = fakeBinary(t, `/usr/bin/head -c 131072 /dev/zero`)
 	resolver, err := New(policy)
@@ -291,6 +295,7 @@ func TestCommandOutputIsBounded(t *testing.T) {
 }
 
 func TestTimeoutKillsDescendantProcessGroupAndRemovesScratch(t *testing.T) {
+	t.Parallel()
 	_, policy, _, _ := setupSource(t)
 	pidFile := filepath.Join(t.TempDir(), "child.pid")
 	// Fixture paths are quoted; no repository or task text is executed as a shell command.
@@ -337,6 +342,7 @@ func TestTimeoutKillsDescendantProcessGroupAndRemovesScratch(t *testing.T) {
 }
 
 func TestRefMovementBetweenAdvertisementAndFetchKeepsAdvertisedPin(t *testing.T) {
+	t.Parallel()
 	_, policy, repo, sha := setupSource(t)
 	tree := gitFixture(t, repo, "mktree")
 	next := gitFixture(t, repo, "commit-tree", tree, "-p", sha, "-m", "move during resolution")

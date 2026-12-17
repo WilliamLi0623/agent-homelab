@@ -17,6 +17,7 @@ import (
 )
 
 func TestCheckoutAttributesRespectMaterializedBudget(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, attributes, payload, materialized string
 		limit                                   int64
@@ -97,6 +98,7 @@ func TestCheckoutAttributesRespectMaterializedBudget(t *testing.T) {
 }
 
 func TestCheckoutBudgetCountsPathConversionsAndRawSymlinks(t *testing.T) {
+	t.Parallel()
 	_, base, repo, _ := setupSource(t)
 	const attributes = "*.txt text eol=crlf\nlink ident text eol=crlf\n"
 	const nested = "*.txt text eol=lf\n"
@@ -156,6 +158,7 @@ func TestCheckoutBudgetCountsPathConversionsAndRawSymlinks(t *testing.T) {
 }
 
 func TestCheckoutIgnoresInstalledTemplateAttributes(t *testing.T) {
+	t.Parallel()
 	_, policy, repo, _ := setupSource(t)
 	payload := strings.Repeat("x\n", 3000)
 	path := filepath.Join(t.TempDir(), "blob")
@@ -230,6 +233,7 @@ func resourcePayload(t *testing.T, compressible bool) SourcePolicy {
 }
 
 func TestResourceRejectsPackAndExpandedObjectOverflow(t *testing.T) {
+	t.Parallel()
 	for _, compressible := range []bool{false, true} {
 		policy := resourcePayload(t, compressible)
 		if compressible {
@@ -248,6 +252,7 @@ func TestResourceRejectsPackAndExpandedObjectOverflow(t *testing.T) {
 }
 
 func TestResourcePermitsBoundedRealRepository(t *testing.T) {
+	t.Parallel()
 	policy := resourcePayload(t, false)
 	policy.Limits = ResourceLimits{MaxPackBytes: 2 << 20, MaxExpandedBytes: 4 << 20, MaxCheckoutBytes: 2 << 20}
 	resolver, err := New(policy)
@@ -281,6 +286,7 @@ func assertNoSourceReservations(t *testing.T, root string) {
 }
 
 func TestResourceCheckoutCountsRepeatedBlobsAndEveryEntry(t *testing.T) {
+	t.Parallel()
 	for _, entryLimit := range []bool{false, true} {
 		policy := resourcePayload(t, true)
 		repo := policy.Repositories["example/repository"].Location
@@ -317,6 +323,7 @@ func TestResourceCheckoutCountsRepeatedBlobsAndEveryEntry(t *testing.T) {
 	}
 }
 func TestResourceObjectCountLimit(t *testing.T) {
+	t.Parallel()
 	policy := resourcePayload(t, true)
 	policy.Limits.MaxObjects = 1
 	resolver, err := New(policy)
@@ -330,6 +337,7 @@ func TestResourceObjectCountLimit(t *testing.T) {
 }
 
 func TestResourceSharedQuotaAndPolicyBinding(t *testing.T) {
+	t.Parallel()
 	_, policy, _, _ := setupSource(t)
 	policy.ScratchRoot = privateScratchRoot(t)
 	limits, err := normalizeResources(ResourceLimits{})
@@ -366,6 +374,7 @@ func TestResourceSharedQuotaAndPolicyBinding(t *testing.T) {
 }
 
 func TestResourceQuotaSubprocess(t *testing.T) {
+	t.Parallel()
 	mode := os.Getenv("REPOSITORY_RESOURCE_HELPER")
 	if mode == "" {
 		return
@@ -410,6 +419,7 @@ func quotaProcess(t *testing.T, policy SourcePolicy, mode string) {
 	}
 }
 func TestResourceQuotaPersistsAcrossProcessesAndCrash(t *testing.T) {
+	t.Parallel()
 	_, policy, _, _ := setupSource(t)
 	policy.ScratchRoot = privateScratchRoot(t)
 	limits, _ := normalizeResources(ResourceLimits{})
@@ -442,6 +452,7 @@ func TestResourceQuotaPersistsAcrossProcessesAndCrash(t *testing.T) {
 }
 
 func TestResourceHardFileAddressSpaceAndCPULimits(t *testing.T) {
+	t.Parallel()
 	_, base, _, _ := setupSource(t)
 	makeResolver := func(body string, limits ResourceLimits) *Resolver {
 		policy := base
@@ -487,6 +498,7 @@ func TestResourceHardFileAddressSpaceAndCPULimits(t *testing.T) {
 }
 
 func TestResourceScratchDoesNotDiscoverAncestorGitConfig(t *testing.T) {
+	t.Parallel()
 	_, policy, source, sha := setupSource(t)
 	_, _, foreign, _ := setupSource(t)
 	tree := gitFixture(t, foreign, "mktree")
@@ -510,6 +522,7 @@ func TestResourceScratchDoesNotDiscoverAncestorGitConfig(t *testing.T) {
 }
 
 func TestResourceUncertainCleanupRemainsCharged(t *testing.T) {
+	t.Parallel()
 	_, policy, _, _ := setupSource(t)
 	policy.ScratchRoot = privateScratchRoot(t)
 	limits, _ := normalizeResources(ResourceLimits{})
@@ -536,6 +549,7 @@ func TestResourceUncertainCleanupRemainsCharged(t *testing.T) {
 	}
 }
 func TestResourceReservationRemainsAnchoredAcrossRootRename(t *testing.T) {
+	t.Parallel()
 	resolver, policy, _, _ := setupSource(t)
 	scratch, err := resolver.scratch(context.Background())
 	if err != nil {
@@ -569,6 +583,7 @@ func TestResourceReservationRemainsAnchoredAcrossRootRename(t *testing.T) {
 	}
 }
 func TestResourceConcurrentReservationHasOneWinner(t *testing.T) {
+	t.Parallel()
 	_, policy, _, _ := setupSource(t)
 	policy.ScratchRoot = privateScratchRoot(t)
 	limits, _ := normalizeResources(ResourceLimits{})
@@ -616,6 +631,7 @@ func TestResourceConcurrentReservationHasOneWinner(t *testing.T) {
 }
 
 func TestValidateDurablePinDoesNotInvokeGitOrResolveCurrentRef(t *testing.T) {
+	t.Parallel()
 	_, policy, _, sha := setupSource(t)
 	marker := filepath.Join(t.TempDir(), "unexpected-git")
 	quoted := "'" + strings.ReplaceAll(marker, "'", "'\\''") + "'"

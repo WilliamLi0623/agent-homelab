@@ -15,6 +15,7 @@ import (
 )
 
 func TestWorkerRoleMarkerMapsOnlyKnownLegacyProfiles(t *testing.T) {
+	t.Parallel()
 	for _, value := range []string{"", "worker", "openai-primary", "muse-spark-1.3-contributor", "glm-5.3-flash"} {
 		got, err := workerRoleMarker(value, "")
 		if err != nil || got != "worker" {
@@ -30,6 +31,7 @@ func TestWorkerRoleMarkerMapsOnlyKnownLegacyProfiles(t *testing.T) {
 }
 
 func TestRoutedAttemptsFreezeRoleAndQuotaModeBeforeDispatch(t *testing.T) {
+	t.Parallel()
 	database, err := store.Open(filepath.Join(t.TempDir(), "routing.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -89,6 +91,7 @@ func testAPIroutes() modelrouter.RouteConfig {
 }
 
 func TestStartAttemptAcceptsModelProfileWorkerAndPersistsRole(t *testing.T) {
+	t.Parallel()
 	server := newTestServer(t)
 	taskID := createTestTask(t, server)
 	recorder := httptest.NewRecorder()

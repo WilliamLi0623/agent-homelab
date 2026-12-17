@@ -15,6 +15,7 @@ import (
 // executor must not act on the platform for that attempt: the orphaned
 // release is complete (no step is re-run), and the released claim is gone.
 func TestLegacySettlementIsNeverReDrivenByTheReleaseLoop(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{store.LegacySettleRelease, store.LegacySettleCapacity} {
 		t.Run(kind, func(t *testing.T) {
 			db, path, task, attempt := p18Fixture(t)

@@ -115,6 +115,7 @@ func TestW2NativeCustodyIdentityDomain(t *testing.T) {
 }
 
 func TestW2NativeCustodyRefusesInvalidIdentity(t *testing.T) {
+	t.Parallel()
 	for _, field := range []string{"card97", "run65", "attempt-zero", "attempt-overflow", "worker-low", "worker-high"} {
 		t.Run(field, func(t *testing.T) {
 			s, c := startFixture(t, "exit 0\n")

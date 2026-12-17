@@ -10,6 +10,7 @@ import (
 )
 
 func TestTargetAvailabilityUsesGlobalCheckDespiteHiddenInventory(t *testing.T) {
+	t.Parallel()
 	nextIDCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -38,6 +39,7 @@ func TestTargetAvailabilityUsesGlobalCheckDespiteHiddenInventory(t *testing.T) {
 }
 
 func TestGlobalAvailabilityRejectsUncertainResponses(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name      string
 		status    int
@@ -88,6 +90,7 @@ func TestGlobalAvailabilityRejectsUncertainResponses(t *testing.T) {
 }
 
 func TestObserveDoesNotTreatHiddenOccupiedGuestAsMissing(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api2/json/nodes/node/lxc/4000/status/current":
@@ -114,6 +117,7 @@ func TestObserveDoesNotTreatHiddenOccupiedGuestAsMissing(t *testing.T) {
 }
 
 func TestMalformedCloneAcknowledgmentRemainsUnknownWithoutReplay(t *testing.T) {
+	t.Parallel()
 	cloneCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {

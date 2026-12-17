@@ -531,12 +531,12 @@ jobs:
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: |
           umask 022
-          # Measured package groups. Shards 1-2 split internal/store with complementary
-          # top-level test patterns; the last shard runs every package not listed here,
-          # so a new package is always tested; a listed package must still exist.
+          # Measured package groups. Shards 1-2 split internal/store and cmd/homelab-run-agent
+          # with complementary top-level test patterns; the last shard runs every package not
+          # listed here, so a new package is always tested; a listed package must still exist.
           groups=(
-            'internal/store'
-            'internal/store'
+            'internal/store cmd/homelab-run-agent'
+            'internal/store cmd/homelab-run-agent'
             'internal/orchestrator internal/sessionruntime'
           )
           pattern='.'

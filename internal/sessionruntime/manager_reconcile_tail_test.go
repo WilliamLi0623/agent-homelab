@@ -10,6 +10,7 @@ import (
 )
 
 func TestReconcileDestroyClearFailureKeepsRetryableTail(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "delete-tail.sqlite")
 	runtime := &fakeRuntime{available: true}

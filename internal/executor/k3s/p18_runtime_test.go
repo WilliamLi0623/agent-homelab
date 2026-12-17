@@ -24,6 +24,7 @@ func p18RuntimeConfig(server *httptest.Server, client *http.Client) KubernetesCo
 // attempt's Job finds the existing Job by its deterministic name instead of
 // POSTing a second one.
 func TestP18CreateJobLostResponseIsUnknownAndRetryDoesNotPostAgain(t *testing.T) {
+	t.Parallel()
 	var posts atomic.Int32
 	var created atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -63,6 +64,7 @@ func TestP18CreateJobLostResponseIsUnknownAndRetryDoesNotPostAgain(t *testing.T)
 // CANCELLED (a cancelled Job is deleted and later observes as not found, which
 // is UNKNOWN; see TestKubernetesRuntimeObserveNotFoundIsUnknown).
 func TestP18JobStateMapsKubernetesCounters(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		active, succeeded, failed int
 		want                      JobState
@@ -98,6 +100,7 @@ func (f *failFirstCreateSettlement) ResolveExecutionOperation(ctx context.Contex
 // P18 cell (c): lost persistence after submit retains CREATE across reopen.
 // A dispatch cannot replay it; only an attributable observation can settle it.
 func TestP18CrashBetweenJobCreateAndHandleRecordAdoptsExistingJob(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	request := f.createFixture(t)
 	var posts atomic.Int32

@@ -71,6 +71,7 @@ func entryPoints() []entryPoint {
 // entry point on a RELEASED handle. None may submit anything, read the cluster
 // or move the handle, across a database reopen.
 func TestReleasedHandleIsTerminalForEveryExecutorEntryPoint(t *testing.T) {
+	t.Parallel()
 	for _, point := range entryPoints() {
 		t.Run(point.name, func(t *testing.T) {
 			f := newProtocolFixture(t)
@@ -99,6 +100,7 @@ func TestReleasedHandleIsTerminalForEveryExecutorEntryPoint(t *testing.T) {
 }
 
 func TestCreateJobIsRefusedForAnAttemptWhoseReleaseCompleted(t *testing.T) {
+	t.Parallel()
 	cases := map[string]func(t *testing.T, f *protocolFixture, request JobRequest){
 		"released_handle": func(t *testing.T, f *protocolFixture, request JobRequest) {
 			if _, err := f.db.BeginExecutionRelease(context.Background(), request.TaskID, request.AttemptID); err != nil {
@@ -135,6 +137,7 @@ func TestCreateJobIsRefusedForAnAttemptWhoseReleaseCompleted(t *testing.T) {
 }
 
 func TestEveryStringEventIsValidated(t *testing.T) {
+	t.Parallel()
 	cases := map[string]struct {
 		events string
 		valid  bool
@@ -209,6 +212,7 @@ func TestEveryStringEventIsValidated(t *testing.T) {
 // A DELETE is submitted once per intent: while a listed object is still being
 // terminated the loop only reads.
 func TestDrainDeletesEachPodUIDOnceAndOnlyPolls(t *testing.T) {
+	t.Parallel()
 	var deletes, lists atomic.Int32
 	rt := ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
 		switch r.Method {
@@ -237,6 +241,7 @@ func TestDrainDeletesEachPodUIDOnceAndOnlyPolls(t *testing.T) {
 }
 
 func TestCleanupDeletesEachPodUIDOnceAndOnlyPolls(t *testing.T) {
+	t.Parallel()
 	job := jobName("task", "attempt")
 	var podDeletes, listings atomic.Int32
 	jobDeleted := false

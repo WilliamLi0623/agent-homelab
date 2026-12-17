@@ -48,6 +48,7 @@ const auditSessionToken = "synthetic-session-credential-7f3a"
 // the credential would be sent again, possibly in clear text, and the second
 // body would become availability evidence.
 func TestSessionPlatformGETNeverFollowsRedirects(t *testing.T) {
+	t.Parallel()
 	for _, location := range []string{
 		"http://pve.example.invalid/api2/json/cluster/nextid?vmid=4000",
 		"https://pve.example.invalid/api2/json/cluster/other?vmid=4000",
@@ -86,6 +87,7 @@ func TestSessionPlatformGETNeverFollowsRedirects(t *testing.T) {
 
 // A direct 200 reply still proves availability (positive control).
 func TestSessionPlatformGETWithoutRedirectStillWorks(t *testing.T) {
+	t.Parallel()
 	transport := &recordingTransport{reply: func(request *http.Request) *http.Response {
 		if request.Header.Get("Authorization") != auditSessionToken {
 			return scriptedResponse(request, http.StatusUnauthorized, nil, "")
@@ -106,6 +108,7 @@ const auditPrivateReply = "PRIVATE-UPSTREAM-DIAGNOSTIC-7f3a"
 // Upstream reply bodies are kept for internal classification only: no
 // printable error, for a read or for a mutation, carries them.
 func TestSessionPlatformErrorsDoNotCarryReplyBodies(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		method string
@@ -153,6 +156,7 @@ func TestSessionPlatformErrorsDoNotCarryReplyBodies(t *testing.T) {
 
 // The body still classifies the global VMID collision (positive control).
 func TestSessionPlatformCollisionClassificationStillReadsTheBody(t *testing.T) {
+	t.Parallel()
 	transport := &recordingTransport{reply: func(request *http.Request) *http.Response {
 		return scriptedResponse(request, http.StatusBadRequest, nil, `{"errors":{"vmid":"VM 4000 already exists"}}`)
 	}}

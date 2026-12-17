@@ -90,6 +90,7 @@ func overlapFixture(t *testing.T, completed string, ops *overlapOps) (*store.Sto
 // the external operation. The second caller must not be admitted to the same
 // step.
 func TestOverlappingReleaseSubmitsEachMutatingStepOnce(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		step      string
 		completed string
@@ -173,6 +174,7 @@ func TestOverlappingReleaseSubmitsEachMutatingStepOnce(t *testing.T) {
 // while the first is still inside its STOP. The second caller must not turn
 // the owner's healthy in-flight step into UNKNOWN.
 func TestReleaseDoesNotMarkALiveInFlightStepUnknown(t *testing.T) {
+	t.Parallel()
 	ops := &overlapOps{holdOn: "stop", entered: make(chan struct{}, 1), release: make(chan struct{})}
 	db, manager, config, claim := overlapFixture(t, store.ReleaseStepVerifyIdentity, ops)
 	owner := NewCapacityAdapterWithConfig(db, manager, config)

@@ -18,6 +18,7 @@ func (g reviewerCancelAfterGateRead) MayRelease(ctx context.Context, task, attem
 	return err
 }
 func TestReviewerReleaseMustRecheckCancellationAtAcquire(t *testing.T) {
+	t.Parallel()
 	f := newMaintenanceFixture(t)
 	ctx := context.Background()
 	zero := 0

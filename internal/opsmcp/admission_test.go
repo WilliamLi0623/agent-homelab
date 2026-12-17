@@ -411,10 +411,12 @@ func TestAdmissionWitnessCapacityPreservesReadablePair(t *testing.T) {
 	t.Parallel()
 	for _, excess := range []int{0, 1} {
 		t.Run(fmt.Sprintf("prospective-excess-%d", excess), func(t *testing.T) {
+			t.Parallel()
 			cfg := testConfig(t)
-			// Build valid consecutive records on the original inode. Whitespace
-			// on the first line puts the next append exactly at the 16 MiB
-			// reader boundary, or one byte over it, independent of inode digits.
+			// Build valid consecutive records on the original inode. Leading
+			// whitespace keeps each record under bufio.Scanner's 64 KiB token
+			// limit while reaching the exact 16 MiB reader boundary (or one
+			// byte over it), independent of inode digits.
 			initial := recoveryRead(t, cfg.StatePath+".lock")
 			var w journalWitness
 			if err := json.Unmarshal(bytes.TrimSpace(initial), &w); err != nil {
@@ -422,6 +424,7 @@ func TestAdmissionWitnessCapacityPreservesReadablePair(t *testing.T) {
 			}
 			var buf bytes.Buffer
 			buf.Write(initial)
+			pad := bytes.Repeat([]byte(" "), 32<<10)
 			var nextLine []byte
 			for {
 				w.Sequence++
@@ -430,10 +433,11 @@ func TestAdmissionWitnessCapacityPreservesReadablePair(t *testing.T) {
 					t.Fatal(err)
 				}
 				nextLine = append(line, '\n')
-				if buf.Len()+2*len(nextLine) > 16<<20 {
+				paddedLine := append(append([]byte(nil), pad...), nextLine...)
+				if buf.Len()+len(paddedLine)+len(nextLine) > 16<<20 {
 					break
 				}
-				buf.Write(nextLine)
+				buf.Write(paddedLine)
 			}
 			padding := (16 << 20) - buf.Len() - len(nextLine) + excess
 			data := append(bytes.Repeat([]byte(" "), padding), buf.Bytes()...)

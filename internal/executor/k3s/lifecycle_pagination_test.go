@@ -12,6 +12,7 @@ import (
 )
 
 func TestLifecycleRejectsPartialPodListBeforeAndAfterDelete(t *testing.T) {
+	t.Parallel()
 	for _, method := range []string{"drain", "original-cleanup"} {
 		for _, afterDelete := range []bool{false, true} {
 			for _, empty := range []bool{false, true} {

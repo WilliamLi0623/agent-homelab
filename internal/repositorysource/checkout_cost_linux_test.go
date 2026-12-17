@@ -219,6 +219,7 @@ func TestBatchedCheckoutBudgetEqualsPerFileOnAdversarialFixtures(t *testing.T) {
 // One attribute file and many unattributed files, shaped like the S9 tree
 // (1191 entries, attributes on a few paths). Records the measurement.
 func TestCheckoutBudgetCostOnLargeTree(t *testing.T) {
+	t.Parallel()
 	_, policy, repo, _ := setupSource(t)
 	if !gitSupportsAttrSource(t, policy.GitBinary) {
 		t.Skip("host Git is older than " + MinimumGitVersion + "; attribute-pinned checkout cannot run here")
@@ -250,6 +251,7 @@ func TestCheckoutBudgetCostOnLargeTree(t *testing.T) {
 // An unparseable or failed check-attr proves nothing: every blob is then
 // measured per file, exactly as the reference does.
 func TestCheckoutBudgetPrefilterFailureFallsBackToPerFile(t *testing.T) {
+	t.Parallel()
 	_, policy, repo, _ := setupSource(t)
 	if !gitSupportsAttrSource(t, policy.GitBinary) {
 		t.Skip("host Git is older than " + MinimumGitVersion + "; attribute-pinned checkout cannot run here")

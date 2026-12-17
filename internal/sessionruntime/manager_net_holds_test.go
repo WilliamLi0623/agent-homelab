@@ -44,6 +44,7 @@ func insertHistoricalNetHold(t *testing.T, path string, vmid int) {
 }
 
 func TestCreateSkipsHistoricalNetHoldBeforeRemoteProbe(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "holds.sqlite")
 	runtime := &fakeRuntime{available: true}
 	_, manager := setupManagerAt(t, path, runtime)
@@ -60,6 +61,7 @@ func TestCreateSkipsHistoricalNetHoldBeforeRemoteProbe(t *testing.T) {
 }
 
 func TestCreateHoldArrivingDuringRemoteProbeIsReservedConflict(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "holds.sqlite")
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManagerAt(t, path, runtime)
@@ -92,6 +94,7 @@ func (r *holdArrivalRuntime) TargetAvailable(ctx context.Context, vmid int) (boo
 }
 
 func TestReplacementSkipsHistoricalNetHoldBeforeRemoteProbe(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "holds.sqlite")
 	runtime := &fakeRuntime{available: true}
 	_, manager := setupManagerAt(t, path, runtime)
@@ -110,6 +113,7 @@ func TestReplacementSkipsHistoricalNetHoldBeforeRemoteProbe(t *testing.T) {
 }
 
 func TestReplacementHoldArrivingDuringRemoteProbeIsReservedConflict(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "holds.sqlite")
 	runtime := &fakeRuntime{available: true}
 	_, manager := setupManagerAt(t, path, runtime)

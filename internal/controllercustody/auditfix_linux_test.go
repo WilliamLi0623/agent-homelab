@@ -80,6 +80,7 @@ func assertRetainedBytes(t *testing.T, s *Store, binding workerprotocol.Binding,
 // a transfer that fails part way leaves no verified bytes; the next Collect
 // pass must resume custody of the same sealed result in the same key.
 func TestInterruptedTransferIsResumedForTheSameResult(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	wrong := append([]byte(nil), data...)
@@ -141,6 +142,7 @@ func TestInterruptedTransferIsResumedForTheSameResult(t *testing.T) {
 // completes custody, transfers again only when no complete bytes are on disk,
 // and never takes a second key.
 func TestEveryRetainCutIsCollectableAfterRestart(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	probe := fixtureStore(t, binary)
@@ -195,6 +197,7 @@ func TestEveryRetainCutIsCollectableAfterRestart(t *testing.T) {
 // Every persistence cut of a resumed Retain (after an interrupted transfer)
 // is itself recoverable by the next Collect pass.
 func TestEveryResumedRetainCutIsCollectableAfterRestart(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	interrupted := func(t *testing.T) *Store {
@@ -252,6 +255,7 @@ func TestEveryResumedRetainCutIsCollectableAfterRestart(t *testing.T) {
 // never renamed into place (torn, any content) and a complete bundle that was
 // never renamed into place.
 func TestUnpublishedCrashRemnantsAreResumed(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	for _, name := range []string{"torn-intent", "complete-pending-bundle", "empty-key"} {
@@ -300,6 +304,7 @@ func TestUnpublishedCrashRemnantsAreResumed(t *testing.T) {
 // Verified custody stays immutable: a later Retain of the same result reads
 // back the existing custody without consuming the source, whatever it holds.
 func TestVerifiedCustodyIsNeverReplaced(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	s := fixtureStore(t, binary)
@@ -355,6 +360,7 @@ func TestVerifiedCustodyIsNeverReplaced(t *testing.T) {
 // not capped by QuotaBytes/reservation over the store's lifetime. Nothing is
 // deleted to make room.
 func TestSettledCustodyReleasesItsLiveReservation(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	limits, _ := limitsFor(nil)
@@ -375,6 +381,7 @@ func TestSettledCustodyReleasesItsLiveReservation(t *testing.T) {
 // Live (unsettled) custody still holds a full reservation each; settling one
 // frees exactly its live reservation and charges its actual bytes instead.
 func TestLiveCustodyStillHoldsWorstCaseReservations(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	limits, _ := limitsFor(nil)
@@ -405,6 +412,7 @@ func TestLiveCustodyStillHoldsWorstCaseReservations(t *testing.T) {
 // The retained total bounds settled bytes; once it is used up new results
 // are refused and every retained result stays readable (no automatic deletion).
 func TestRetainedTotalRefusesNewResultsWithoutDeleting(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	limits, _ := limitsFor([]Limits{{RetainedQuotaBytes: 1}})
@@ -432,6 +440,7 @@ func TestRetainedTotalRefusesNewResultsWithoutDeleting(t *testing.T) {
 // deterministic slow import keeps at most one preserved archive per key; later
 // interrupted staging trees are discarded, not charged as new keys.
 func TestSlowImportRetriesReuseOneArchiveSlot(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	wrapper := syntheticBinary(t, "for arg in \"$@\"; do if [ \"$arg\" = unbundle ]; then sleep 3; fi; done\nexec '"+binary+"' \"$@\"")
@@ -465,6 +474,7 @@ func TestSlowImportRetriesReuseOneArchiveSlot(t *testing.T) {
 // The discard of a second interrupted staging tree survives a crash at its
 // directory sync and at any point of the tree removal.
 func TestInterruptedImportDiscardCut(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	wrapper, _ := importCutGit(t, binary, "update-ref")
@@ -522,6 +532,7 @@ func TestInterruptedImportDiscardCut(t *testing.T) {
 // verification end in a stable, typed terminal refusal. No re-transfer, no
 // new key, and the same answer from every entry point and after a restart.
 func TestDigestMatchingInvalidBundleIsTerminal(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	invalid := append(append([]byte(nil), data...), []byte("extra")...)
 	_, bad := alteredBundle(t, invalid, a)
@@ -568,6 +579,7 @@ func TestDigestMatchingInvalidBundleIsTerminal(t *testing.T) {
 
 // A deadline during classification is never a terminal verdict.
 func TestDeadlineIsNotATerminalVerdict(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	s := fixtureStore(t, binary)

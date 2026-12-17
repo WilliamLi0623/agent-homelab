@@ -44,6 +44,7 @@ func markerFixture(t *testing.T, marker string) (*Server, *store.Store, string, 
 }
 
 func TestMalformedOccurrenceMarkerIsNotObservable(t *testing.T) {
+	t.Parallel()
 	for name, marker := range malformedMarkers {
 		t.Run(name, func(t *testing.T) {
 			server, _, path, taskID, attemptID := markerFixture(t, marker)
@@ -61,6 +62,7 @@ func TestMalformedOccurrenceMarkerIsNotObservable(t *testing.T) {
 // The confirmation is built from the persisted row exactly as an operator
 // would copy it; the HTTP settlement must not commit it.
 func TestMalformedOccurrenceMarkerCannotBeSettledOverHTTP(t *testing.T) {
+	t.Parallel()
 	for name, marker := range malformedMarkers {
 		t.Run(name, func(t *testing.T) {
 			server, database, path, taskID, attemptID := markerFixture(t, marker)
@@ -89,6 +91,7 @@ func TestMalformedOccurrenceMarkerCannotBeSettledOverHTTP(t *testing.T) {
 // The store enforces the contract itself, so a caller that bypasses the HTTP
 // pre-read (the orchestrator adapter) cannot commit an unreadable receipt.
 func TestMalformedOccurrenceMarkerCannotBeSettledInStore(t *testing.T) {
+	t.Parallel()
 	audit := store.ReconcileAudit{Operator: "task-recovery-operator", Confirmation: testRecoveryConfirm, EvidenceRef: testRecoveryEvidence}
 	for name, marker := range malformedMarkers {
 		t.Run("row_"+name, func(t *testing.T) {
@@ -127,6 +130,7 @@ func TestMalformedOccurrenceMarkerCannotBeSettledInStore(t *testing.T) {
 
 // Valid markers keep exact equality, stale fencing and single-use nonces.
 func TestValidOccurrenceMarkerObservationSettlementReadbackControl(t *testing.T) {
+	t.Parallel()
 	server, database, path := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createTaskAndAttempt(t, server)
 	createReleaseFixtureFor(t, database, taskID, attemptID)

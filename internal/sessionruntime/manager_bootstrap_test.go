@@ -42,6 +42,7 @@ func (d *managerBootstrapDriver) Observe(_ context.Context, _ store.SessionRunti
 }
 
 func TestManagerBootstrapCreateAndResume(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
 	driver := &managerBootstrapDriver{observeReady: true}
@@ -67,6 +68,7 @@ func TestManagerBootstrapCreateAndResume(t *testing.T) {
 }
 
 func TestManagerBootstrapUnknownCannotReplayOrBecomeReady(t *testing.T) {
+	t.Parallel()
 	for _, canceled := range []bool{false, true} {
 		t.Run(map[bool]string{false: "driver failure", true: "cancellation"}[canceled], func(t *testing.T) {
 			runtime := &fakeRuntime{available: true}
@@ -101,6 +103,7 @@ func TestManagerBootstrapUnknownCannotReplayOrBecomeReady(t *testing.T) {
 }
 
 func TestManagerBootstrapRejectsBindingReadyWhenStageReadbackFails(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
 	driver := &managerBootstrapDriver{}
@@ -116,6 +119,7 @@ func TestManagerBootstrapRejectsBindingReadyWhenStageReadbackFails(t *testing.T)
 }
 
 func TestManagerBootstrapResumeMissingCheckpointsFailsClosed(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
 	ctx := context.Background()
@@ -141,6 +145,7 @@ func TestManagerBootstrapResumeMissingCheckpointsFailsClosed(t *testing.T) {
 }
 
 func TestManagerRejectsBootstrapFromDifferentStore(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
 	other, _ := setupManager(t, &fakeRuntime{available: true})
@@ -160,6 +165,7 @@ func TestManagerRejectsBootstrapFromDifferentStore(t *testing.T) {
 // running guest as STARTING; a retry then continues with stages that were
 // never claimed, observing (never re-applying) the resolved ones.
 func TestManagerBootstrapInterruptedMidwayContinuesAfterReconcile(t *testing.T) {
+	t.Parallel()
 	for _, verified := range []bool{true, false} {
 		t.Run(map[bool]string{true: "stage proven", false: "stage unproven"}[verified], func(t *testing.T) {
 			runtime := &fakeRuntime{available: true}
@@ -201,6 +207,7 @@ func TestManagerBootstrapInterruptedMidwayContinuesAfterReconcile(t *testing.T) 
 }
 
 func TestBootstrapErrorClassNeverIncludesErrorText(t *testing.T) {
+	t.Parallel()
 	err := fmt.Errorf("%w: install: %w", errBootstrapGuestIdentityStage, fmt.Errorf("%w: token=secret-value", ErrConsoleHandshake))
 	class := bootstrapErrorClass(err)
 	if class != "console_handshake,guest_identity_stage" || strings.Contains(class, "secret") {
@@ -215,6 +222,7 @@ func TestBootstrapErrorClassNeverIncludesErrorText(t *testing.T) {
 // stopped so it can be replaced; stopping converges to a definite state and
 // replays nothing. A guest already stopped is recorded without a stop call.
 func TestStopAcceptsAGenerationWhoseBootstrapIsStuck(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name           string
 		alreadyStopped bool
@@ -263,6 +271,7 @@ func TestStopAcceptsAGenerationWhoseBootstrapIsStuck(t *testing.T) {
 // STOPPED while the guest runs. The Stop is injected synchronously at the
 // instant Start is issued, before it takes effect.
 func TestStopCannotFinalizeBeforeAnInflightStart(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
 	ctx := context.Background()
@@ -298,6 +307,7 @@ func TestStopCannotFinalizeBeforeAnInflightStart(t *testing.T) {
 // while the guest looks stopped; Stop must not record STOPPED until no
 // Proxmox task is active for the guest.
 func TestStopOfStuckGenerationWaitsForActiveProxmoxTask(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
 	driver := &managerBootstrapDriver{applyErr: errors.New("console closed"), applyErrStage: store.SessionBootstrapGuestIdentity}

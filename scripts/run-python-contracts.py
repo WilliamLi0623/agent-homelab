@@ -42,6 +42,10 @@ CI_SHARDS = (
 # Dedicated pool-bearing modules reserve four executing workers; single-worker
 # modules reserve one. Protocol fixture subprocesses are not additional suites.
 CI_SLOTS = (1, 1, 4, 4, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+# Measured sub-module splits (1-based shard index -> total disjoint parts).
+# Large single-module suites split deterministically across parallel processes
+# on the same 4-vCPU runner under the single parent subreaper.
+CI_SHARD_PARTS = {3: 2, 4: 3, 7: 2}
 PROVISIONING_SHARDS = (
     ('test_dual_site_cli',),
     ('test_worker_image',),
@@ -50,6 +54,7 @@ PROVISIONING_SHARDS = (
     ('test_s0l_firewall_window',),
     ('test_reproducible', 'test_k3s_addons', 'test_hermes_artifacts'),
 )
+PROVISIONING_SHARD_PARTS = {1: 3}
 SUITE_MODULES = {
     'profiles': ('test_ops_config', 'test_templates'),
     'contracts': ('test_recovery_manifest', 'test_verify_tree'),
@@ -63,20 +68,24 @@ MAX_CLEANUP_PASSES = 256
 # groups: each long fixture pool leads its own group; every task is listed
 # exactly once; with --group, validate_groups refuses a missing or duplicate name.
 CI_GROUPS = (
-    ('Test ci contracts (shard 4)', 'Test ci contracts (shard 10)',
-     'Test ci contracts (shard 12)', 'Test ci contracts (shard 13)', 'Test ci contracts (shard 18)',
-     'Test provisioning contracts (shard 2)'),
-    ('Test ci contracts (shard 7)', 'Test ci contracts (shard 9)',
-     'Test ci contracts (shard 14)', 'Test ci contracts (shard 15)', 'Test ci contracts (shard 17)',
+    ('Test ci contracts (shard 4, part 1/3)', 'Test ci contracts (shard 4, part 2/3)',
+     'Test ci contracts (shard 4, part 3/3)', 'Test ci contracts (shard 12)',
+     'Test ci contracts (shard 13)', 'Test ci contracts (shard 18)'),
+    ('Test ci contracts (shard 7, part 1/2)', 'Test ci contracts (shard 7, part 2/2)',
+     'Test ci contracts (shard 9)', 'Test ci contracts (shard 14)',
+     'Test ci contracts (shard 15)', 'Test ci contracts (shard 17)',
      'Test provisioning contracts (shard 5)'),
-    ('Test ci contracts (shard 3)', 'Test ci contracts (shard 11)', 'Test ci contracts (shard 16)',
-     'Test provisioning contracts (shard 3)'),
-    ('Test provisioning contracts (shard 1)', 'Test ci contracts (shard 2)',
+    ('Test ci contracts (shard 3, part 1/2)', 'Test ci contracts (shard 3, part 2/2)',
+     'Test ci contracts (shard 10)', 'Test ci contracts (shard 11)',
+     'Test ci contracts (shard 16)', 'Test provisioning contracts (shard 3)'),
+    ('Test provisioning contracts (shard 1, part 1/3)', 'Test provisioning contracts (shard 1, part 2/3)',
+     'Test provisioning contracts (shard 1, part 3/3)', 'Test ci contracts (shard 2)',
      'Test ci contracts (shard 19)', 'Offline synthetic site a'),
     ('Test provisioning contracts (shard 6)', 'Test ci contracts (shard 1)', 'Test ci contracts (shard 6)',
      'Test profiles contracts', 'Offline synthetic site b'),
     ('Test ci contracts (shard 5)', 'Test ci contracts (shard 20)', 'Test ci contracts (shard 8)',
-     'Test ci contracts (shard 21)', 'Test provisioning contracts (shard 4)', 'Test recovery contracts'),
+     'Test ci contracts (shard 21)', 'Test provisioning contracts (shard 2)',
+     'Test provisioning contracts (shard 4)', 'Test recovery contracts'),
 )
 
 
@@ -99,6 +108,10 @@ def validate_partition(root):
             raise ValueError(f'{suite} inventory must cover every test module exactly once')
     if len(CI_SHARDS) != len(CI_SLOTS) or any(n not in (1, 2, 4) for n in CI_SLOTS):
         raise ValueError('CI shard slot inventory is invalid')
+    if any(not 1 <= idx <= len(CI_SHARDS) or total < 2 for idx, total in CI_SHARD_PARTS.items()):
+        raise ValueError('CI shard part inventory is invalid')
+    if any(not 1 <= idx <= len(PROVISIONING_SHARDS) or total < 2 for idx, total in PROVISIONING_SHARD_PARTS.items()):
+        raise ValueError('provisioning shard part inventory is invalid')
 
 
 def validate_groups(tasks):
@@ -111,14 +124,29 @@ def validate_groups(tasks):
 
 def contract_tasks():
     python = sys.executable
-    tasks = [(f'Test ci contracts (shard {i + 1})',
-              [python, '-B', str(Path(__file__).resolve()), '--ci-shard', str(i + 1)], slots)
-             for i, slots in enumerate(CI_SLOTS)]
-    tasks += [(f'Test provisioning contracts (shard {i + 1})',
-               [python, '-B', str(Path(__file__).resolve()), '--provisioning-shard', str(i + 1)], 1)
-              for i in range(len(PROVISIONING_SHARDS))]
+    script = str(Path(__file__).resolve())
+    tasks = []
+    for i, slots in enumerate(CI_SLOTS):
+        parts = CI_SHARD_PARTS.get(i + 1, 1)
+        if parts == 1:
+            tasks.append((f'Test ci contracts (shard {i + 1})',
+                          [python, '-B', script, '--ci-shard', str(i + 1)], slots))
+        else:
+            part_slots = 2 if slots == 4 else 1
+            for p in range(1, parts + 1):
+                tasks.append((f'Test ci contracts (shard {i + 1}, part {p}/{parts})',
+                              [python, '-B', script, '--ci-shard', str(i + 1), '--part', f'{p}/{parts}'], part_slots))
+    for i in range(len(PROVISIONING_SHARDS)):
+        parts = PROVISIONING_SHARD_PARTS.get(i + 1, 1)
+        if parts == 1:
+            tasks.append((f'Test provisioning contracts (shard {i + 1})',
+                          [python, '-B', script, '--provisioning-shard', str(i + 1)], 1))
+        else:
+            for p in range(1, parts + 1):
+                tasks.append((f'Test provisioning contracts (shard {i + 1}, part {p}/{parts})',
+                              [python, '-B', script, '--provisioning-shard', str(i + 1), '--part', f'{p}/{parts}'], 1))
     tasks += [(f'Test {label} contracts',
-               [python, '-B', str(Path(__file__).resolve()), '--suite', directory], 1)
+               [python, '-B', script, '--suite', directory], 1)
               for label, directory in (('profiles', 'profiles'), ('recovery', 'contracts'))]
     tasks += [(f'Offline synthetic site {site}',
                [python, '-B', 'tools/provisioning/preflight.py', '--offline', '--manifest',
@@ -356,8 +384,20 @@ def report_result(name, status, start, origin, log_path):
             'start_seconds': start - origin, 'log': str(log_path)}
 
 
-def run_ci_shard(index):
-    return run_suite('ci', CI_SHARDS[index])
+def parse_part(value):
+    if value is None:
+        return None
+    pieces = value.split('/')
+    if len(pieces) != 2 or not all(p.isdigit() for p in pieces):
+        raise ValueError(f'invalid shard part: {value}')
+    index, total = int(pieces[0]), int(pieces[1])
+    if total < 2 or not 1 <= index <= total:
+        raise ValueError(f'invalid shard part bounds: {value}')
+    return index, total
+
+
+def run_ci_shard(index, part=None):
+    return run_suite('ci', CI_SHARDS[index], part=part)
 
 
 def test_key(test):
@@ -383,7 +423,7 @@ class InventoryResult(unittest.TextTestResult):
         super().startTest(test)
 
 
-def run_suite(directory, modules):
+def run_suite(directory, modules, part=None):
     path = ROOT / 'tests' / directory
     sys.path.insert(0, str(path))
     suite = unittest.TestSuite()
@@ -399,6 +439,15 @@ def run_suite(directory, modules):
             or any(count != 1 for count in selected.values())):
         print('FAIL: selected test inventory contains missing, foreign or duplicate tests', file=sys.stderr)
         return 1
+    if part is not None:
+        index, total = part
+        ordered = sorted(test_cases(suite), key=test_key)
+        chosen = [test for i, test in enumerate(ordered) if i % total == index - 1]
+        if not chosen:
+            print(f'FAIL: empty shard part {index}/{total}', file=sys.stderr)
+            return 1
+        suite = unittest.TestSuite(chosen)
+        selected = Counter(test_key(test) for test in chosen)
     result = unittest.TextTestRunner(verbosity=2, resultclass=InventoryResult).run(suite)
     if result.executed != selected:
         print('FAIL: executed test inventory differs from selected tests', file=sys.stderr)
@@ -414,12 +463,16 @@ def main():
     selection.add_argument('--provisioning-shard', type=int, choices=range(1, len(PROVISIONING_SHARDS) + 1))
     selection.add_argument('--suite', choices=tuple(SUITE_MODULES))
     selection.add_argument('--group', type=int, choices=range(1, len(CI_GROUPS) + 1))
+    parser.add_argument('--part')
     args = parser.parse_args()
     validate_partition(ROOT)
+    part = parse_part(args.part)
+    if part is not None and args.ci_shard is None and args.provisioning_shard is None:
+        raise ValueError('--part requires --ci-shard or --provisioning-shard')
     if args.ci_shard is not None:
-        return run_ci_shard(args.ci_shard - 1)
+        return run_ci_shard(args.ci_shard - 1, part=part)
     if args.provisioning_shard is not None:
-        return run_suite('provisioning', PROVISIONING_SHARDS[args.provisioning_shard - 1])
+        return run_suite('provisioning', PROVISIONING_SHARDS[args.provisioning_shard - 1], part=part)
     if args.suite is not None:
         return run_suite(args.suite, SUITE_MODULES[args.suite])
     tasks = contract_tasks()

@@ -68,6 +68,7 @@ func legacyBody(row store.LegacyUnknownRow, dryRun bool) map[string]any {
 }
 
 func TestLegacySettlementRoutesRequireTaskRecoveryOperator(t *testing.T) {
+	t.Parallel()
 	body := map[string]any{"kind": store.LegacySettleExecution}
 	routes := []struct{ method, url string }{{http.MethodGet, legacyListURL}, {http.MethodPost, legacySettlementURL}, {http.MethodGet, legacySettlementURL + "/" + legacyNonce}}
 	unconfigured, _, _ := newTaskRecoveryServer(t, "")
@@ -101,6 +102,7 @@ func TestLegacySettlementRoutesRequireTaskRecoveryOperator(t *testing.T) {
 }
 
 func TestLegacySettlementAPIDryRunSubmitAndReadBack(t *testing.T) {
+	t.Parallel()
 	server, _, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	_, attemptID := createTaskAndAttempt(t, server)
 	id := seedLegacyHandle(t, dbPath, attemptID)
@@ -153,6 +155,7 @@ func TestLegacySettlementAPIDryRunSubmitAndReadBack(t *testing.T) {
 }
 
 func TestLegacySettlementAPIRefusals(t *testing.T) {
+	t.Parallel()
 	server, _, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	_, attemptID := createTaskAndAttempt(t, server)
 	id := seedLegacyHandle(t, dbPath, attemptID)

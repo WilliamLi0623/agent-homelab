@@ -133,6 +133,7 @@ func stopFixture(t *testing.T, idle ...bool) (*WorkerCoordinator, *store.Store, 
 }
 
 func TestCancellationLostStopReplyRestartsWithReadOnlyProof(t *testing.T) {
+	t.Parallel()
 	c, db, m, p := stopFixture(t)
 	p.lost = true
 	ctx := context.Background()
@@ -153,6 +154,7 @@ func TestCancellationLostStopReplyRestartsWithReadOnlyProof(t *testing.T) {
 	}
 }
 func TestCancellationRequiresCompleteOriginalObjectAbsence(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, list        string
 		replacement, want bool
@@ -201,6 +203,7 @@ func TestCancellationRequiresCompleteOriginalObjectAbsence(t *testing.T) {
 }
 
 func TestOriginalReleaseCleanupNeverDeletesReplacementJobUID(t *testing.T) {
+	t.Parallel()
 	for _, replacement := range []bool{false, true} {
 		t.Run(map[bool]string{false: "original", true: "replacement"}[replacement], func(t *testing.T) {
 			task, attempt := "release-task", "release-attempt"
@@ -276,6 +279,7 @@ func (h *cancellationAtAcquireHandles) GetExecutionHandleByExternalID(ctx contex
 	return row, err
 }
 func TestControlledCancelRechecksMaintenanceAfterAllowedGate(t *testing.T) {
+	t.Parallel()
 	c, db, _, p := stopFixture(t, true)
 	ctx := context.Background()
 	if err := c.MayRelease(ctx, p.input.Spec.TaskID, p.input.Spec.AttemptID); err != nil {
@@ -338,6 +342,7 @@ func assertCancellationCalls(t *testing.T, got, want []string) {
 	}
 }
 func TestCancellationReviewRequiresTypedCompletePodList(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, body string
 		allowed    bool
@@ -377,6 +382,7 @@ func TestCancellationReviewRequiresTypedCompletePodList(t *testing.T) {
 	}
 }
 func TestCancellationReviewStopRequiresTypedPod(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"control", "foreign", "missing", "wrong-version"} {
 		t.Run(kind, func(t *testing.T) {
 			c, db, m, p := stopFixture(t)
@@ -399,6 +405,7 @@ func TestCancellationReviewStopRequiresTypedPod(t *testing.T) {
 	}
 }
 func TestCancellationReviewPreflightFailureDoesNotConsumeStop(t *testing.T) {
+	t.Parallel()
 	c, db, m, p := stopFixture(t)
 	var calls []string
 	unavailable := true

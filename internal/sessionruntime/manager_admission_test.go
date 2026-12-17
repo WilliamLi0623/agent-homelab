@@ -18,6 +18,7 @@ import (
 type admissionResolver struct{}
 
 func TestDeleteRejectsUnresolvedNetworkBeforeDestroy(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManagerAtWithEpochState(t, filepath.Join(t.TempDir(), "network-held.sqlite"), runtime, "STARTING")
@@ -91,6 +92,7 @@ func (s uncertainReapedLogin) CancelDeviceCodeLogin(context.Context, string) (bo
 }
 
 func TestReapedUncertainLoginClearsOnlyAfterFreshSettledStop(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManagerAtWithEpochState(t, filepath.Join(t.TempDir(), "fenced-stop.sqlite"), runtime, "STARTING")
@@ -134,6 +136,7 @@ func TestReapedUncertainLoginClearsOnlyAfterFreshSettledStop(t *testing.T) {
 }
 
 func TestSharedAdmissionBlocksAllServicesThroughDetachedLoginCleanup(t *testing.T) {
+	t.Parallel()
 	for _, closeFails := range []bool{false, true} {
 		t.Run(map[bool]string{false: "clean", true: "failed_close"}[closeFails], func(t *testing.T) {
 			ctx := context.Background()
@@ -217,6 +220,7 @@ func TestSharedAdmissionBlocksAllServicesThroughDetachedLoginCleanup(t *testing.
 }
 
 func TestLoginFenceBlocksReplacementBeforeAnySuccessorMutation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManagerAtWithEpochState(t, filepath.Join(t.TempDir(), "login-held.sqlite"), runtime, "STARTING")

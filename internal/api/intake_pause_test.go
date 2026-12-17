@@ -150,6 +150,7 @@ func (f *intakeFixture) snapshot(t *testing.T) intakeSnapshot {
 }
 
 func TestIntakeOpenAcceptsEveryWorkCreatingRoute(t *testing.T) {
+	t.Parallel()
 	f := newIntakeFixture(t)
 	before := f.snapshot(t)
 	for _, request := range f.workCreatingRequests() {
@@ -171,6 +172,7 @@ func TestIntakeOpenAcceptsEveryWorkCreatingRoute(t *testing.T) {
 }
 
 func TestIntakePausedRefusesEveryWorkCreatingRouteWithoutState(t *testing.T) {
+	t.Parallel()
 	f := newIntakeFixture(t)
 	f.server.PauseIntake()
 	before := f.snapshot(t)
@@ -208,6 +210,7 @@ func TestIntakePausedRefusesEveryWorkCreatingRouteWithoutState(t *testing.T) {
 }
 
 func TestIntakePausedKeepsReadCancellationCompletionAndRecoveryRoutes(t *testing.T) {
+	t.Parallel()
 	f := newIntakeFixture(t)
 	f.server.PauseIntake()
 	for _, path := range []string{"/v1/tasks", "/v1/tasks/" + f.running, "/v1/tasks/" + f.running + "/attempts", "/v1/tasks/" + f.running + "/messages", "/v1/tasks/" + f.running + "/events"} {
@@ -246,6 +249,7 @@ func TestIntakePausedKeepsReadCancellationCompletionAndRecoveryRoutes(t *testing
 }
 
 func TestIntakePausedKeepsLegacySettlementRoutes(t *testing.T) {
+	t.Parallel()
 	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createTaskAndAttempt(t, server)
 	markAttemptUnknown(t, dbPath, taskID, attemptID)
@@ -279,6 +283,7 @@ func TestIntakePausedKeepsLegacySettlementRoutes(t *testing.T) {
 }
 
 func TestIntakePauseChecksAuthenticationFirst(t *testing.T) {
+	t.Parallel()
 	f := newIntakeFixture(t)
 	token := strings.Repeat("b", 43)
 	if err := f.server.EnableRequestAuth(requestAuthFixture(t, token, "read"), nil); err != nil {
@@ -301,6 +306,7 @@ func TestIntakePauseChecksAuthenticationFirst(t *testing.T) {
 // work) or deliberately left open (it observes, settles, cancels or
 // releases).
 func TestIntakeRouteClassificationIsExact(t *testing.T) {
+	t.Parallel()
 	gated := []string{
 		"POST /v1/tasks",
 		"POST /v1/tasks/{id}/messages",
@@ -376,6 +382,7 @@ func TestIntakeRouteClassificationIsExact(t *testing.T) {
 }
 
 func TestIntakeRouteRequiresAuthenticatedClass(t *testing.T) {
+	t.Parallel()
 	for _, class := range []authClass{authPublic, authRoutingState, authTaskRecovery} {
 		func() {
 			defer func() {
@@ -409,6 +416,7 @@ func (c *countingSessionAccount) StartLogin(ctx context.Context, sessionID, epoc
 }
 
 func TestIntakePausedRefusesSessionProvisioningWithoutEffect(t *testing.T) {
+	t.Parallel()
 	runtime := &operatorFakeRuntime{}
 	server, database := newSessionOperatorServer(t, runtime)
 	thread := &countingSessionThread{}
@@ -465,6 +473,7 @@ func TestIntakePausedRefusesSessionProvisioningWithoutEffect(t *testing.T) {
 }
 
 func TestIntakePausedKeepsSessionTeardownAndObservation(t *testing.T) {
+	t.Parallel()
 	runtime := &operatorFakeRuntime{}
 	server, _ := newSessionOperatorServer(t, runtime)
 	thread := &countingSessionThread{}

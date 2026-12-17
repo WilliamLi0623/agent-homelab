@@ -7,6 +7,7 @@ import (
 )
 
 func TestFreshReviewStoredCompletionMustFinalizeBeforeRelease(t *testing.T) {
+	t.Parallel()
 	db, _, executor, task, attempt, _ := storedCompletionFixture(t, func(int) int { return 500 }, func(n int) bool { return n > 0 })
 	a := NewCapacityAdapterWithConfig(db, capacity.NewManager(&adapterRuntime{}, capacity.VMIDRange{Min: 3000, Max: 3899}), CapacityAdapterConfig{Priority: 1, TemplateVMID: 3900, ReleaseOperations: &adapterReleaseOps{}})
 	_, _, err := NewLegacyResultConsumer(db, executor, a).ObserveAndCompleteStored(context.Background(), task, attempt)
@@ -24,6 +25,7 @@ func TestFreshReviewStoredCompletionMustFinalizeBeforeRelease(t *testing.T) {
 	}
 }
 func TestFreshReviewCompletionBeforeFirstReleaseRemainsInObservationQueue(t *testing.T) {
+	t.Parallel()
 	db, _, executor, task, attempt, _ := storedCompletionFixture(t, func(int) int { return 500 }, func(n int) bool { return n > 0 })
 	ctx := context.Background()
 	pending, err := db.ListPendingAttemptExecutionSpecs(ctx)

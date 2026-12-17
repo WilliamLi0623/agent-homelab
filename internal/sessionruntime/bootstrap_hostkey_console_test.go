@@ -190,6 +190,7 @@ func TestProbeBootstrapHostKeyNormalizesStandardPublicKeyComment(t *testing.T) {
 }
 
 func TestBootstrapHostKeyNormalizerRejectsOptionsAndControlCharacters(t *testing.T) {
+	t.Parallel()
 	key := publicMaterialFixture(t)
 	for _, line := range []string{"from=192.0.2.1 " + key, key + "\tcomment", key + " comment\x7f"} {
 		if normalized, ok := normalizeBootstrapHostPublicKey(line); ok {
@@ -327,6 +328,7 @@ func TestProbeBootstrapHostKeyClassifiesDisconnectLimitCancellationAndRedacts(t 
 }
 
 func TestBootstrapHostKeyPublicKeyFixtureMatchesStrictParser(t *testing.T) {
+	t.Parallel()
 	key := publicMaterialFixture(t)
 	parts := strings.Split(key, " ")
 	blob, err := base64.StdEncoding.DecodeString(parts[1])

@@ -15,6 +15,7 @@ import (
 )
 
 func TestLifecycleRequiresCompletePodLists(t *testing.T) {
+	t.Parallel()
 	for _, method := range []string{"drain", "cleanup", "original-cleanup"} {
 		for _, body := range []string{"", "null", `{}`, `{"items":[]}`, `{"kind":"PodList","apiVersion":"v1","items":null}`, `{"kind":"PodList","apiVersion":"v1","items":[],"ITEMS":[]}`, `{"kind":"PodList","apiVersion":"v1","items":[]} {}`, `{"kind":"PodList","apiVersion":"v1","items":[null]}`, `{"kind":"PodList","apiVersion":"v1","metadata":{"continue":"remaining-owned-pods"},"items":[]}`, `{"kind":"PodList","apiVersion":"v1","metadata":{"continue":" "},"items":[]}`, `{"kind":"PodList","apiVersion":"v1","metadata":{"continue":12},"items":[]}`, `{"kind":"PodList","apiVersion":"v1","items":[]}`} {
 			t.Run(method+"/"+body, func(t *testing.T) {
@@ -82,6 +83,7 @@ func podListEvidenceCases() []struct {
 }
 
 func TestPodListEvidenceBeforeAndAfterDeletion(t *testing.T) {
+	t.Parallel()
 	for _, method := range []string{"drain", "cleanup", "original-cleanup"} {
 		for _, afterDelete := range []bool{false, true} {
 			for _, tc := range podListEvidenceCases() {
@@ -166,6 +168,7 @@ func TestPodListEvidenceBeforeAndAfterDeletion(t *testing.T) {
 }
 
 func TestCancellationPodListEvidenceCannotSettleAbsence(t *testing.T) {
+	t.Parallel()
 	for _, tc := range podListEvidenceCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			c, db, m, p := stopFixture(t)
@@ -192,6 +195,7 @@ func TestCancellationPodListEvidenceCannotSettleAbsence(t *testing.T) {
 }
 
 func TestWorkerSelectionRequiresCompletePodList(t *testing.T) {
+	t.Parallel()
 	for _, method := range []string{"message", "result", "initial-target"} {
 		for _, empty := range []bool{false, true} {
 			for _, tc := range podListEvidenceCases() {

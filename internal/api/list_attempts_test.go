@@ -9,6 +9,7 @@ import (
 )
 
 func TestListAttemptsReturnsAttemptMetadata(t *testing.T) {
+	t.Parallel()
 	server := newTestServer(t)
 	taskID := createTestTask(t, server)
 	started := httptest.NewRecorder()

@@ -10,6 +10,7 @@ import (
 )
 
 func TestFreshNativeProductionRedirectRetainsOneCancelIntent(t *testing.T) {
+	t.Parallel()
 	for _, code := range []int{301, 302, 307, 308} {
 		for _, final := range []int{200, 403} {
 			t.Run(http.StatusText(code)+"/"+http.StatusText(final), func(t *testing.T) {

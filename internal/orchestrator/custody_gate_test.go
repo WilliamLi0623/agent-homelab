@@ -7,6 +7,7 @@ import (
 )
 
 func TestR4CompletionRefusesSHAWithoutCustody(t *testing.T) {
+	t.Parallel()
 	database, task, attempt := resultConsumerFixture(t)
 	releaser := &releaseCapacity{}
 	consumer := NewResultConsumer(database, &resultCollector{result: k3s.Result{CommitSHA: resultTestCommitSHA}}, releaser)

@@ -18,6 +18,7 @@ import (
 )
 
 func TestBootstrapGuestIdentityCommandRejectsInvalidInputs(t *testing.T) {
+	t.Parallel()
 	binding := store.SessionRuntimeBinding{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-a", VMID: 4002}
 	key := publicMaterialFixture(t)
 	for _, tc := range []struct {
@@ -40,6 +41,7 @@ func TestBootstrapGuestIdentityCommandRejectsInvalidInputs(t *testing.T) {
 }
 
 func TestBootstrapGuestIdentityCommandCarriesOnlyFixedPayloadAndHexMarkers(t *testing.T) {
+	t.Parallel()
 	binding := store.SessionRuntimeBinding{ID: `bind'$(touch /tmp/nope)"`, SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-a", VMID: 4002}
 	key := publicMaterialFixture(t)
 	markers, command, err := makeBootstrapGuestIdentityCommand(binding, key)
@@ -82,6 +84,7 @@ func TestBootstrapGuestIdentityCommandCarriesOnlyFixedPayloadAndHexMarkers(t *te
 }
 
 func TestBootstrapGuestIdentityCommandInstallsSafelyInLinuxFixture(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("safe command execution fixture requires Linux shell semantics")
 	}
@@ -166,6 +169,7 @@ func TestBootstrapGuestIdentityCommandInstallsSafelyInLinuxFixture(t *testing.T)
 }
 
 func TestBootstrapGuestIdentityCommandRefusesExistingArtifactsAndDoesNotCompleteOnFailure(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("safe command execution fixture requires Linux shell semantics")
 	}
@@ -217,6 +221,7 @@ func TestBootstrapGuestIdentityCommandRefusesExistingArtifactsAndDoesNotComplete
 }
 
 func TestBootstrapGuestIdentityCommandRejectsHardLinkedAuthorizedKeysBeforeMutation(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("safe command execution fixture requires Linux shell semantics")
 	}
@@ -260,6 +265,7 @@ func TestBootstrapGuestIdentityCommandRejectsHardLinkedAuthorizedKeysBeforeMutat
 }
 
 func TestBootstrapGuestIdentityCommandPreflightsArtifactsBeforeCreatingDirectories(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("safe command execution fixture requires Linux shell semantics")
 	}
@@ -296,6 +302,7 @@ func TestBootstrapGuestIdentityCommandPreflightsArtifactsBeforeCreatingDirectori
 }
 
 func TestBootstrapGuestIdentityCommandFailsClosedWhenAuthorizedKeysCannotBeRead(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("safe command execution fixture requires Linux shell semantics")
 	}
