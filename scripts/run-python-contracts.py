@@ -42,8 +42,15 @@ CI_SHARDS = (
 # Hardening reserves two executing workers; the other fixture pools use one
 # worker in shard mode. Protocol fixture subprocesses are not additional suites.
 CI_SLOTS = (1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+PROVISIONING_SHARDS = (
+    ('test_dual_site_cli',),
+    ('test_worker_image',),
+    ('test_preflight',),
+    ('test_ansible_deploy',),
+    ('test_s0l_firewall_window',),
+    ('test_reproducible', 'test_k3s_addons', 'test_hermes_artifacts'),
+)
 SUITE_MODULES = {
-    'provisioning': ('test_ansible_deploy', 'test_dual_site_cli', 'test_hermes_artifacts', 'test_k3s_addons', 'test_preflight', 'test_reproducible', 'test_s0l_firewall_window', 'test_worker_image'),
     'profiles': ('test_ops_config', 'test_templates'),
     'contracts': ('test_recovery_manifest', 'test_verify_tree'),
 }
@@ -52,28 +59,35 @@ TASK_TIMEOUT_SECONDS = 35 * 60
 TERMINATE_GRACE_SECONDS = .5
 CLEANUP_TIMEOUT_SECONDS = 10
 MAX_CLEANUP_PASSES = 256
-# Hosted CI runs the tasks in four parallel jobs (`--group N`). Measured
+# Hosted CI runs the tasks in six parallel jobs (`--group N`). Measured
 # groups: each long fixture pool leads its own group; every task is listed
 # exactly once; with --group, validate_groups refuses a missing or duplicate name.
 CI_GROUPS = (
-    ('Test ci contracts (shard 4)', 'Test ci contracts (shard 11)', 'Test ci contracts (shard 12)',
-     'Test ci contracts (shard 13)', 'Test ci contracts (shard 14)', 'Test ci contracts (shard 15)',
-     'Test ci contracts (shard 16)'),
-    ('Test ci contracts (shard 3)', 'Test ci contracts (shard 17)', 'Test ci contracts (shard 18)',
-     'Test ci contracts (shard 19)', 'Test ci contracts (shard 20)', 'Test ci contracts (shard 21)'),
-    ('Test ci contracts (shard 1)', 'Test ci contracts (shard 2)', 'Test ci contracts (shard 5)',
-     'Test ci contracts (shard 6)', 'Test ci contracts (shard 7)'),
-    ('Test ci contracts (shard 8)', 'Test ci contracts (shard 9)', 'Test ci contracts (shard 10)',
-     'Test provisioning contracts',
-     'Test profiles contracts', 'Test recovery contracts', 'Offline synthetic site a',
-     'Offline synthetic site b'),
+    ('Test ci contracts (shard 4)',
+     'Test ci contracts (shard 12)', 'Test ci contracts (shard 13)', 'Test ci contracts (shard 18)'),
+    ('Test ci contracts (shard 7)', 'Test provisioning contracts (shard 5)',
+     'Test ci contracts (shard 14)', 'Test ci contracts (shard 15)', 'Test ci contracts (shard 17)'),
+    ('Test ci contracts (shard 3)', 'Test provisioning contracts (shard 4)',
+     'Test ci contracts (shard 9)', 'Test ci contracts (shard 11)', 'Test ci contracts (shard 16)'),
+    ('Test ci contracts (shard 2)', 'Test ci contracts (shard 20)',
+     'Test provisioning contracts (shard 1)', 'Test ci contracts (shard 19)', 'Offline synthetic site a'),
+    ('Test ci contracts (shard 1)', 'Test ci contracts (shard 6)',
+     'Test provisioning contracts (shard 2)', 'Test provisioning contracts (shard 6)',
+     'Test profiles contracts', 'Offline synthetic site b'),
+    ('Test ci contracts (shard 5)', 'Test provisioning contracts (shard 3)',
+     'Test ci contracts (shard 10)', 'Test ci contracts (shard 8)', 'Test ci contracts (shard 21)',
+     'Test recovery contracts'),
 )
 
 
 def validate_partition(root):
     if not CI_SHARDS or any(not group for group in CI_SHARDS):
         raise ValueError('CI partition must contain nonempty shards')
-    inventories = {'ci': tuple(name for group in CI_SHARDS for name in group), **SUITE_MODULES}
+    if not PROVISIONING_SHARDS or any(not group for group in PROVISIONING_SHARDS):
+        raise ValueError('provisioning partition must contain nonempty shards')
+    inventories = {'ci': tuple(name for group in CI_SHARDS for name in group),
+                   'provisioning': tuple(name for group in PROVISIONING_SHARDS for name in group),
+                   **SUITE_MODULES}
     if set(inventories) != {'ci', 'profiles', 'provisioning', 'contracts'}:
         raise ValueError('contract suite inventory is incomplete')
     for suite, names in inventories.items():
@@ -100,10 +114,12 @@ def contract_tasks():
     tasks = [(f'Test ci contracts (shard {i + 1})',
               [python, '-B', str(Path(__file__).resolve()), '--ci-shard', str(i + 1)], slots)
              for i, slots in enumerate(CI_SLOTS)]
+    tasks += [(f'Test provisioning contracts (shard {i + 1})',
+               [python, '-B', str(Path(__file__).resolve()), '--provisioning-shard', str(i + 1)], 1)
+              for i in range(len(PROVISIONING_SHARDS))]
     tasks += [(f'Test {label} contracts',
                [python, '-B', str(Path(__file__).resolve()), '--suite', directory], 1)
-              for label, directory in (('provisioning', 'provisioning'),
-                                       ('profiles', 'profiles'), ('recovery', 'contracts'))]
+              for label, directory in (('profiles', 'profiles'), ('recovery', 'contracts'))]
     tasks += [(f'Offline synthetic site {site}',
                [python, '-B', 'tools/provisioning/preflight.py', '--offline', '--manifest',
                 f'tests/provisioning/fixtures/site-{site}.json', '--artifact-dir',
@@ -395,12 +411,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument('--ci-shard', type=int, choices=range(1, len(CI_SHARDS) + 1))
+    selection.add_argument('--provisioning-shard', type=int, choices=range(1, len(PROVISIONING_SHARDS) + 1))
     selection.add_argument('--suite', choices=tuple(SUITE_MODULES))
     selection.add_argument('--group', type=int, choices=range(1, len(CI_GROUPS) + 1))
     args = parser.parse_args()
     validate_partition(ROOT)
     if args.ci_shard is not None:
         return run_ci_shard(args.ci_shard - 1)
+    if args.provisioning_shard is not None:
+        return run_suite('provisioning', PROVISIONING_SHARDS[args.provisioning_shard - 1])
     if args.suite is not None:
         return run_suite(args.suite, SUITE_MODULES[args.suite])
     tasks = contract_tasks()

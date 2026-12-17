@@ -14,7 +14,7 @@ from mutation_sweep import yaml
 PACKAGES = ('./internal/opsmcp', './cmd/homelab-ops-mcp',
             './internal/responsesbridge', './cmd/responses-bridge',
             './internal/evalscore', './cmd/homelab-eval-score')
-RACE = 'go test -race ' + ' '.join(PACKAGES) + ' -count=1 -timeout=30m'
+RACE = POLICY.RACE_SCRIPT
 ORDINARY = 'go test ' + ' '.join(PACKAGES) + ' -count=1 -timeout=10m'
 
 
@@ -289,14 +289,18 @@ class ActiveGates(unittest.TestCase):
 
     def test_race_names_its_executed_scope(self):
         self.assertEqual(step_by_id(self.workflow, 'race')['name'], 'Run bounded ops, bridge and scorer race suite')
-        self.assertEqual(step_by_id(self.workflow, 'race')['run'], RACE)
+        self.assertEqual(step_by_id(self.workflow, 'race')['run'].strip(), RACE)
+        for package in PACKAGES:
+            self.assertIn(package, RACE)
 
     def test_exact_active_package_inventory_exists(self):
         for package in PACKAGES:
             directory = ROOT / package
             self.assertTrue(directory.is_dir())
             self.assertTrue(list(directory.glob('*_test.go')))
-        self.assertEqual(step_by_id(self.workflow, 'race')['run'], RACE)
+        self.assertEqual(step_by_id(self.workflow, 'race')['run'].strip(), RACE)
+        for package in PACKAGES:
+            self.assertIn(package, RACE)
 
     def test_both_umasks_and_full_compatibility_gates(self):
         steps = [s for job in self.workflow['jobs'].values() for s in job['steps']]
@@ -320,11 +324,14 @@ class ActiveGates(unittest.TestCase):
                          '"$RUNNER_TEMP/wp9-python/bin/python" scripts/run-python-contracts.py --group "$GROUP"')
         run = runner()
         tasks = {name: command[1:] for name, command, _ in run.contract_tasks()}
-        self.assertEqual(len(tasks), len(run.CI_SHARDS) + 5)
-        for label, directory in (('profiles', 'profiles'), ('provisioning', 'provisioning'),
-                                 ('recovery', 'contracts')):
+        self.assertEqual(len(tasks), len(run.CI_SHARDS) + len(run.PROVISIONING_SHARDS) + 4)
+        for label, directory in (('profiles', 'profiles'), ('recovery', 'contracts')):
             self.assertEqual(tasks['Test ' + label + ' contracts'],
                              ['-B', str(ROOT / 'scripts/run-python-contracts.py'), '--suite', directory])
+        for index in range(len(run.PROVISIONING_SHARDS)):
+            command = tasks[f'Test provisioning contracts (shard {index + 1})']
+            self.assertEqual(command, ['-B', str(ROOT / 'scripts/run-python-contracts.py'),
+                                       '--provisioning-shard', str(index + 1)])
         self.assertIn('tests/profiles/validate_templates.py',
                       '\n'.join(s.get('run', '') for job in jobs.values() for s in job['steps']))
         for site in ('a', 'b'):
