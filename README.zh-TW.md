@@ -126,4 +126,4 @@ npm --prefix ui run dev
 
 ## 授權條款
 
-[MIT](LICENSE)
+[Apache-2.0](LICENSE)
