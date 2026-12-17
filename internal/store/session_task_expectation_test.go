@@ -23,6 +23,7 @@ func cloneTaskExpectation(tuple BindingTuple) TaskExpectation {
 }
 
 func TestTaskExpectationOpenRollsBackInvalidOrMissingContract(t *testing.T) {
+	t.Parallel()
 	for _, field := range []string{"missing", "owner", "generation", "source", "target", "worker", "id", "secret", "irrelevant_move_fields"} {
 		t.Run(field, func(t *testing.T) {
 			s := taskContractStore(t)
@@ -67,6 +68,7 @@ func TestTaskExpectationOpenRollsBackInvalidOrMissingContract(t *testing.T) {
 }
 
 func TestTaskExpectationExactRecordAndAtomicHandoff(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := taskContractStore(t)
 	tuple := createTestBinding(t, s, "binding-record", 4001, "gen-1")
@@ -148,6 +150,7 @@ func TestTaskExpectationExactRecordAndAtomicHandoff(t *testing.T) {
 }
 
 func TestTaskExpectationUpgradeDoesNotGuessLegacyOperation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "legacy.sqlite"))
 	defer s.Close()
@@ -183,6 +186,7 @@ func TestTaskExpectationUpgradeDoesNotGuessLegacyOperation(t *testing.T) {
 }
 
 func TestTaskExpectationSQLCannotInventWorkerIdentity(t *testing.T) {
+	t.Parallel()
 	for _, taskID := range []string{"3900", "4001"} {
 		t.Run(taskID, func(t *testing.T) {
 			s := taskContractStore(t)

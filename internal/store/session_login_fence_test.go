@@ -38,6 +38,7 @@ func settleLoginFenceStop(t *testing.T, s *Store, op BindingTuple) BindingTuple 
 }
 
 func TestFencedStopRequiresSenderReapedBeforeFirstWrite(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"before", "direct", "after", "never", "copied"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
@@ -81,6 +82,7 @@ func TestFencedStopRequiresSenderReapedBeforeFirstWrite(t *testing.T) {
 }
 
 func TestFencedStopClearanceAndStopTailRollBackTogether(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, tuple := lifecycleEpochFixture(t, "login-clearance-rollback")
 	owned, err := s.BeginOwnedSessionLogin(ctx, tuple.Session.ID, tuple.Epoch.ID)
@@ -112,6 +114,7 @@ func TestFencedStopClearanceAndStopTailRollBackTogether(t *testing.T) {
 }
 
 func TestFencedStopOwnershipIsNotRecoveredAfterRestart(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, tuple := lifecycleEpochFixture(t, "login-stop-restart")
 	owned, err := s.BeginOwnedSessionLogin(ctx, tuple.Session.ID, tuple.Epoch.ID)
@@ -143,6 +146,7 @@ func TestFencedStopOwnershipIsNotRecoveredAfterRestart(t *testing.T) {
 }
 
 func TestReplacementRejectsPinnedEpochAtomically(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newStoppedReplacementStore(t, filepath.Join(t.TempDir(), "pinned.sqlite"))
 	defer s.Close()
@@ -162,6 +166,7 @@ func TestReplacementRejectsPinnedEpochAtomically(t *testing.T) {
 }
 
 func TestSessionLoginFenceSurvivesRestartWithoutCapability(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, tuple := lifecycleEpochFixture(t, "login-restart")
 	api, ok := any(s).(loginFenceAPI)
@@ -200,6 +205,7 @@ type loginFenceAPI interface {
 }
 
 func TestSessionLoginOldClearanceCannotConsumeNewFence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, tuple := lifecycleEpochFixture(t, "login-clearance-replay")
 	oldClear, err := s.BeginSessionLogin(ctx, tuple.Session.ID, tuple.Epoch.ID)
@@ -230,6 +236,7 @@ func TestSessionLoginOldClearanceCannotConsumeNewFence(t *testing.T) {
 }
 
 func TestSessionLoginCopiedOwnerCannotClearFence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, tuple := lifecycleEpochFixture(t, "login-owner-copy")
 	owned, err := s.BeginOwnedSessionLogin(ctx, tuple.Session.ID, tuple.Epoch.ID)
@@ -251,6 +258,7 @@ func TestSessionLoginCopiedOwnerCannotClearFence(t *testing.T) {
 }
 
 func TestSessionLoginClearanceRollbackRetainsOwner(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, tuple := lifecycleEpochFixture(t, "login-owner-rollback")
 	owned, err := s.BeginOwnedSessionLogin(ctx, tuple.Session.ID, tuple.Epoch.ID)
@@ -280,6 +288,7 @@ func TestSessionLoginClearanceRollbackRetainsOwner(t *testing.T) {
 }
 
 func TestSessionLoginFenceRequiresExactOwnedClearance(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, before := lifecycleEpochFixture(t, "login-fence")
 	api, ok := any(s).(loginFenceAPI)
@@ -312,6 +321,7 @@ func TestSessionLoginFenceRequiresExactOwnedClearance(t *testing.T) {
 }
 
 func TestSessionLoginRefusesPinnedEpochBeforeAnyWrite(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, before := lifecycleEpochFixture(t, "login-pinned")
 	api, ok := any(s).(loginFenceAPI)
@@ -332,6 +342,7 @@ func TestSessionLoginRefusesPinnedEpochBeforeAnyWrite(t *testing.T) {
 }
 
 func TestSessionLoginClearanceRollsBackOnQuarantine(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, tuple := lifecycleEpochFixture(t, "login-quarantine")
 	clear, err := s.BeginSessionLogin(ctx, tuple.Session.ID, tuple.Epoch.ID)

@@ -45,6 +45,7 @@ func auditReopen(t *testing.T, db *Store) *Store {
 // Finding 1 (P1): every effect-acquisition path refuses an attempt whose
 // latest state is UNKNOWN, after a restart, while active controls succeed.
 func TestAuditFixUnknownAttemptFencesFreshExecution(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	key := strings.Repeat("e", 64)
 	pin := func(t *testing.T, db *Store, s workerprotocol.Spec) {
@@ -145,6 +146,7 @@ func TestAuditFixUnknownAttemptFencesFreshExecution(t *testing.T) {
 // Finding 1: settlement of evidence for an operation that was already issued
 // stays available while the attempt is UNKNOWN (evidence-only recovery).
 func TestAuditFixUnknownAttemptKeepsEvidenceSettlement(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, s := protocolFixture(t)
 	one := startProtocol(t, db, s)
@@ -163,6 +165,7 @@ func TestAuditFixUnknownAttemptKeepsEvidenceSettlement(t *testing.T) {
 // Finding 1: an existing capacity claim is read back unchanged for an UNKNOWN
 // attempt (it acquires nothing), while every clone/start stays fenced.
 func TestAuditFixUnknownAttemptReadsBackExistingClaimOnly(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, s := protocolFixture(t)
 	if _, _, err := db.PinExecutionInput(ctx, s, "initial", "key-1", strings.Repeat("e", 64)); err != nil {
@@ -247,6 +250,7 @@ func auditStartTailUnknown(t *testing.T) (*Store, BindingTuple) {
 // Finding 2 (P1): no new issuance may discard a settled start tail. Only the
 // manager's separately validated stop over that start tail is admitted.
 func TestAuditFixOpenCannotDiscardSettledTail(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, kind := range []string{"start", "config", "clone", "destroy"} {
 		t.Run(kind, func(t *testing.T) {
@@ -284,6 +288,7 @@ func TestAuditFixOpenCannotDiscardSettledTail(t *testing.T) {
 // Finding 3 (P1): quarantine of the binding, its Session or its epoch fences
 // bootstrap admission and advancement.
 func TestAuditFixBootstrapQuarantineAdmission(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	evidence := SessionBootstrapEvidence{SHA256: strings.Repeat("a", 64)}
 	for _, target := range []string{"control", "binding", "session", "epoch"} {
@@ -338,6 +343,7 @@ func TestAuditFixBootstrapQuarantineAdmission(t *testing.T) {
 
 // Finding 3: replacement cutover refuses a quarantined owning Session or epoch.
 func TestAuditFixCutoverRefusesQuarantinedSessionOrEpoch(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, target := range []string{"session", "epoch"} {
 		t.Run(target, func(t *testing.T) {
@@ -369,6 +375,7 @@ func TestAuditFixCutoverRefusesQuarantinedSessionOrEpoch(t *testing.T) {
 
 // Finding 3: the retained legacy epoch-thread methods respect quarantine.
 func TestAuditFixLegacyThreadQuarantineAdmission(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	pin := SessionThreadPin{ModelProvider: "provider", Model: "model", Effort: "high"}
 	for _, target := range []string{"control", "session", "epoch"} {
@@ -419,6 +426,7 @@ func TestAuditFixLegacyThreadQuarantineAdmission(t *testing.T) {
 // Finding 4 (P1): replacement SQL cannot drop durable Session fences, with
 // recursive triggers off (the default of an independent writer) and on.
 func TestAuditFixReplacementSQLCannotDropSessionFences(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	type fixture struct {
 		setup     func(*testing.T, *Store)
@@ -553,6 +561,7 @@ func TestAuditFixReplacementSQLCannotDropSessionFences(t *testing.T) {
 
 // Finding 5 (P2): a successful destroy tail records SQL NULL and projects DELETED.
 func TestAuditFixDeleteTailProjectsDeleted(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	now := time.Now().UTC()
@@ -593,6 +602,7 @@ func TestAuditFixDeleteTailProjectsDeleted(t *testing.T) {
 // Finding 6 (P2): read-then-write writers wait for an independent writer
 // instead of failing with SQLITE_BUSY.
 func TestAuditFixReadThenWriteWaitsForIndependentWriter(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, s := protocolFixture(t)
 	if _, err := db.db.Exec(`UPDATE task_attempts SET state='UNKNOWN' WHERE id=?`, s.AttemptID); err != nil {
@@ -663,6 +673,7 @@ func TestAuditFixReadThenWriteWaitsForIndependentWriter(t *testing.T) {
 
 // Finding 6: migration of an older schema waits for an independent writer.
 func TestAuditFixMigrationWaitsForWriter(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "v16.sqlite")
 	old := openV16Store(t, path)
@@ -701,6 +712,7 @@ func TestAuditFixMigrationWaitsForWriter(t *testing.T) {
 
 // Finding 7 (P2): event cursors follow durable append order, not timestamp text.
 func TestAuditFixEventCursorDoesNotLoseLaterAppend(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cases := map[string][2]string{
 		"ordered_control": {"2999-01-02T03:04:05.1Z", "2999-01-02T03:04:06Z"},
@@ -760,6 +772,7 @@ func TestAuditFixEventCursorDoesNotLoseLaterAppend(t *testing.T) {
 // Finding 8 (P2): the legacy completion writer rejects a contradictory Git
 // binding and reuses exactly one matching binding.
 func TestAuditFixLegacyCompletionRejectsConflictingRef(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, s := protocolFixture(t)
 	commit := strings.Repeat("a", 40)
@@ -787,6 +800,7 @@ func TestAuditFixLegacyCompletionRejectsConflictingRef(t *testing.T) {
 
 // Finding 9 (P2): validation replay compares instants, not representations.
 func TestAuditFixValidationReplayUsesInstantEquality(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for name, created := range map[string]time.Time{
 		"utc_control": time.Now().UTC().Truncate(time.Microsecond),
@@ -813,6 +827,7 @@ func TestAuditFixValidationReplayUsesInstantEquality(t *testing.T) {
 
 // Finding 10 (P2): reconciliation refuses an audit its own reader would reject.
 func TestAuditFixReconciliationCannotWriteUnreadableReceipt(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for name, audit := range map[string]ReconcileAudit{
 		"empty":          {},

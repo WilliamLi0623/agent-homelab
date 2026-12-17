@@ -94,6 +94,7 @@ func settleCloneForConfig(t *testing.T, s *Store, tuple BindingTuple, now time.T
 
 // 1. open clone on an ALLOCATING to CREATING binding: revision +1, issuance fields set, issued revision = new revision.
 func TestIssuance_OpenClone(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_open_clone.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -150,6 +151,7 @@ func TestIssuance_OpenClone(t *testing.T) {
 // 2. a stale Expect (revision, state, generation, VMID) or an already open issuance gives ErrIssuanceConflict and writes nothing
 // (compare the row before and after).
 func TestIssuance_ConflictStaleExpectAndOpenIssuance(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_conflict.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -280,6 +282,7 @@ func TestIssuance_ConflictStaleExpectAndOpenIssuance(t *testing.T) {
 
 // 3. RecordBindingTaskUPID sets the UPID once; a second record, or a wrong op id, conflicts.
 func TestIssuance_RecordBindingTaskUPID(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_record_upid.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -348,6 +351,7 @@ func TestIssuance_RecordBindingTaskUPID(t *testing.T) {
 // settling UPDATE (OLD.revision, as required by trigger srb_issuance_settled); the binding has no issuance fields afterwards;
 // the same UPID cannot settle a second issuance (second open + settle with that UPID fails with the ledger's message, binding unchanged).
 func TestIssuance_SettleS1AndUniqueUPID(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_settle_s1.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -475,6 +479,7 @@ func TestIssuance_SettleS1AndUniqueUPID(t *testing.T) {
 // 5. S0 settlement with succeeded and with rejected; invalid combinations (S1 without UPID, S0 with failed, S0 with a UPID)
 // give ErrIssuanceInvalid before any SQL runs.
 func TestIssuance_SettleS0AndInvalidCombinations(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_settle_s0.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -605,6 +610,7 @@ func TestIssuance_SettleS0AndInvalidCombinations(t *testing.T) {
 // UPDATE to fail (for example an invalid kind in Next that the database refuses) and show the first issuance is still open and
 // the ledger has no row (atomicity).
 func TestIssuance_HandoffAndAtomicity(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_handoff.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -747,6 +753,7 @@ func TestIssuance_HandoffAndAtomicity(t *testing.T) {
 // 6b. HandoffBindingIssuance validates next input upfront: invalid kind and empty pending operation
 // return ErrIssuanceInvalid before any transaction starts, leaving the binding row and ledger unchanged.
 func TestIssuance_HandoffRejectsInvalidNextInputBeforeAnyWrite(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_handoff_invalid.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -847,6 +854,7 @@ func TestIssuance_HandoffRejectsInvalidNextInputBeforeAnyWrite(t *testing.T) {
 // only when the settled kind is config; moving to STARTING after settling clone is refused by the database
 // (create completes only through a settled config).
 func TestIssuance_CreateCompletionRule(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_create_complete.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -937,6 +945,7 @@ func TestIssuance_CreateCompletionRule(t *testing.T) {
 
 // 8. a quarantined binding (foreign_write = 1, set through a pre-17 style write) returns ErrIssuanceQuarantined on open.
 func TestIssuance_QuarantinedBinding(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_quarantine.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -992,6 +1001,7 @@ func TestIssuance_QuarantinedBinding(t *testing.T) {
 
 // 9. concurrency: two goroutines try to open an issuance with the same Expect; exactly one succeeds.
 func TestIssuance_Concurrency(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_concurrency.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -1256,6 +1266,7 @@ func TestIssuance_WriteLockTakenUpFront(t *testing.T) {
 // 12. 16 concurrent writers on distinct bindings all succeed;
 // 16 concurrent writers on one shared binding with same Expect: exactly one succeeds, 15 get ErrIssuanceConflict.
 func TestIssuance_ManyConcurrentWritersNoBusyErrors(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_many_concurrent_writers.sqlite"))
 	defer s.Close()
 	s.db.SetMaxOpenConns(20)
@@ -1384,6 +1395,7 @@ func TestIssuance_ManyConcurrentWritersNoBusyErrors(t *testing.T) {
 //     then open config must succeed (the permitted continuation).
 //  3. failed (not rejected) clone remains retryable: settle clone S1/failed -> open clone again must succeed.
 func TestReview4BindingCloneReplay(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_clone_replay.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -1522,6 +1534,7 @@ func TestReview4BindingCloneReplay(t *testing.T) {
 //  2. rejected config: settle config as S0/rejected while requesting NewState CREATING (or any non-FAILED state) must
 //     fail with no write and no ledger row; settling with NewState FAILED succeeds.
 func TestReview4BindingConfigRejected(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_cfg_rejected.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -1598,6 +1611,7 @@ func TestReview4BindingConfigRejected(t *testing.T) {
 // TestReview4ConfigRetryAfterRejection verifies:
 // After settling config as rejected (S0), open config and open clone for the same binding+generation must fail.
 func TestReview4ConfigRetryAfterRejection(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_cfg_retry_rej.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -1669,6 +1683,7 @@ func TestReview4ConfigRetryAfterRejection(t *testing.T) {
 // TestReview4HandoffConfigRejected verifies:
 // 4. Handoff path: handoff whose settle is config/S0-rejected must resolve to FAILED and must not open the next issuance.
 func TestReview4HandoffConfigRejected(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_handoff_cfg_rej.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -1787,6 +1802,7 @@ func TestReview4HandoffConfigRejected(t *testing.T) {
 }
 
 func TestReview5_ConfigRequiresSucceededClone(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "review5-config-no-clone.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -1802,6 +1818,7 @@ func TestReview5_ConfigRequiresSucceededClone(t *testing.T) {
 }
 
 func TestReview5_ReplacementConfigLedgerBlocksReplay(t *testing.T) {
+	t.Parallel()
 	for _, outcome := range []string{"succeeded", "failed", "rejected"} {
 		t.Run(outcome, func(t *testing.T) {
 			s := openMigrated17Store(t, filepath.Join(t.TempDir(), "replacement-config.sqlite"))
@@ -1832,6 +1849,7 @@ func TestReview5_ReplacementConfigLedgerBlocksReplay(t *testing.T) {
 }
 
 func TestReview5_HandoffEnforcesChainAndRollsBack(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, outcome, next string }{
 		{"succeeded_clone_cannot_replay_clone", "succeeded", "clone"},
 		{"failed_clone_cannot_open_config", "failed", "config"},
@@ -1870,6 +1888,7 @@ func TestReview5_HandoffEnforcesChainAndRollsBack(t *testing.T) {
 }
 
 func TestReview5_ConfigFailedLedgerCannotBeReissued(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "review5-config-failed.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -1907,6 +1926,7 @@ func TestReview5_ConfigFailedLedgerCannotBeReissued(t *testing.T) {
 }
 
 func TestReview5_SucceededConfigCanHandoffToStart(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "review5-config-to-start.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -1930,6 +1950,7 @@ func TestReview5_SucceededConfigCanHandoffToStart(t *testing.T) {
 }
 
 func TestReview5_CompletedCreateAllowsStopAndDestroy(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"stop", "destroy"} {
 		t.Run(kind, func(t *testing.T) {
 			s := openMigrated17Store(t, filepath.Join(t.TempDir(), "review5-completed-create-"+kind+".sqlite"))
@@ -1969,6 +1990,7 @@ func TestReview5_CompletedCreateAllowsStopAndDestroy(t *testing.T) {
 }
 
 func TestReview5_RejectedConfigAllowsFailedCleanup(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "review5-rejected-config-cleanup.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -1993,6 +2015,7 @@ func TestReview5_RejectedConfigAllowsFailedCleanup(t *testing.T) {
 }
 
 func TestReview5_ReplacementCloneProofRequiresCompleteLinkedRow(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, state  string
 		foreignWrite bool

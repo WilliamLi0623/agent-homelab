@@ -573,7 +573,7 @@ jobs:
             done
           fi
           [ "${#selected[@]}" -gt 0 ] || exit 1
-          go test -p 4 -run "$pattern" -count=1 -timeout=25m "${selected[@]}"
+          go test -vet=off -p 4 -run "$pattern" -count=1 -timeout=25m "${selected[@]}"
     strategy:
       fail-fast: false
       matrix:
@@ -678,12 +678,12 @@ jobs:
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: |
           case "$SHARD" in
-            1) packages=(./internal/opsmcp); pattern='^.*[A-Ra-r0-4_]$' ;;
-            2) packages=(./internal/opsmcp); pattern='^.*[^A-Ra-r0-4_]$' ;;
+            1) packages=(./internal/opsmcp); pattern='^.*([A-Pa-p0-4_]|[A-Ma-m]s)$' ;;
+            2) packages=(./internal/opsmcp); pattern='^.*([^A-Pa-p0-4_s]|[^A-Ma-m]s)$' ;;
             3) packages=(./cmd/homelab-ops-mcp ./internal/responsesbridge ./cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score); pattern='.' ;;
             *) exit 1 ;;
           esac
-          go test -race -run "$pattern" "${packages[@]}" -count=1 -timeout=30m
+          go test -vet=off -race -run "$pattern" "${packages[@]}" -count=1 -timeout=30m
     strategy:
       fail-fast: false
       matrix:

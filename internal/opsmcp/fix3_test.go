@@ -9,6 +9,7 @@ import (
 )
 
 func TestFix3KnownSecretAuditFields(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	cfg.Secrets = []string{"inert-card-secret"}
 	var audit bytes.Buffer

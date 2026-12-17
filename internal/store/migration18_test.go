@@ -9,6 +9,7 @@ import (
 )
 
 func TestMigration18TaskExpectationsRegistered(t *testing.T) {
+	t.Parallel()
 	s, err := Open(filepath.Join(t.TempDir(), "task-contract.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -43,6 +44,7 @@ func openContractClone(t *testing.T, s *Store, bindingID string, vmid int) Bindi
 // existing op_id cannot rewrite the immutable expectation: the write is
 // refused and the original bytes survive.
 func TestTaskExpectationSQLRejectsReplace(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := taskContractStore(t)
 	defer s.Close()
@@ -108,6 +110,7 @@ func insertRawKindExpectation(t *testing.T, s *Store, tuple BindingTuple, opID, 
 // is refused and the unresolved-operation marker survives, so a guessed
 // expectation for a legacy operation stays rejected.
 func TestTaskExpectationSQLRejectsLegacyMarkerReplace(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "legacy-marker.sqlite"))
 	tuple := createTestBinding(t, s, "legacy-marker", 4001, "gen-1")
@@ -141,6 +144,7 @@ func TestTaskExpectationSQLRejectsLegacyMarkerReplace(t *testing.T) {
 // binds the clone destination to the issuance VMID: an expectation naming a
 // different target cannot be smuggled past the Go validator.
 func TestTaskExpectationSQLRejectsWrongCloneDestination(t *testing.T) {
+	t.Parallel()
 	s := taskContractStore(t)
 	defer s.Close()
 	const opID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -196,6 +200,7 @@ func insertRawMoveExpectation(t *testing.T, s *Store, cur ReplacementTuple, opID
 // the move identity contract: wrong endpoints, keys, volume, composite task
 // ID, or missing digests are refused while the exact move passes.
 func TestTaskExpectationSQLRejectsWrongMoveIdentity(t *testing.T) {
+	t.Parallel()
 	cases := map[string]func(*TaskExpectation){
 		"wrong_source_endpoint": func(e *TaskExpectation) { e.SourceVMID = 4003 },
 		"wrong_target_endpoint": func(e *TaskExpectation) { e.TargetVMID = 4006 },
@@ -235,6 +240,7 @@ func TestTaskExpectationSQLRejectsWrongMoveIdentity(t *testing.T) {
 // refused, the original expectation survives byte-identical, and no second
 // operation row appears.
 func TestTaskExpectationSQLRejectsRowidReplace(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := taskContractStore(t)
 	defer s.Close()
@@ -299,6 +305,7 @@ func insertRawSettlementFor(t *testing.T, s *Store, tuple BindingTuple, opID, ki
 // ledger rows never appear, and the open issuance cannot be cleared without
 // a settled row. The exact UPID still settles.
 func TestTaskExpectationSQLRejectsIncompleteUPID(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	bad := []struct{ name, upid, opID string }{
 		{"truncated", "UPID:node:not-a-complete-upid:vzstop:4001:root@pam!unit:", strings.Repeat("f", 32)},
@@ -382,6 +389,7 @@ func TestTaskExpectationSQLRejectsIncompleteUPID(t *testing.T) {
 // no second ledger row appears, and the displaced UPID still cannot settle
 // another issuance.
 func TestTaskExpectationSQLRejectsLedgerRowidReplace(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := taskContractStore(t)
 	defer s.Close()
@@ -450,6 +458,7 @@ func TestTaskExpectationSQLRejectsLedgerRowidReplace(t *testing.T) {
 // settlement nor issuance clearance can proceed. Go rejects the same
 // shape because moves never run against bindings.
 func TestTaskExpectationSQLRejectsBindingMove(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := taskContractStore(t)
 	defer s.Close()
@@ -503,6 +512,7 @@ func insertRawS0(t *testing.T, s *Store, tuple BindingTuple, opID, kind, outcome
 // Store API, raw SQL, and handoff, while S0 rejected stays available for
 // every kind.
 func TestTaskExpectationS0SuccessRequiresSynchronousKind(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	t.Run("api_clone_s0_success_refused", func(t *testing.T) {
 		s := taskContractStore(t)
@@ -553,6 +563,7 @@ func TestTaskExpectationS0SuccessRequiresSynchronousKind(t *testing.T) {
 // ideographic spaces alone are refused in raw SQL, while OK and genuine
 // failure messages still settle.
 func TestTaskExpectationSQLRejectsUnicodeBlankExit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := taskContractStore(t)
 	defer s.Close()
@@ -586,6 +597,7 @@ func TestTaskExpectationSQLRejectsUnicodeBlankExit(t *testing.T) {
 // uses the same nonblank-exit predicate as Go: whitespace-only exit status
 // is refused both in raw SQL and through the Store API, while "OK" settles.
 func TestTaskExpectationSQLRejectsWhitespaceExit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := taskContractStore(t)
 	defer s.Close()

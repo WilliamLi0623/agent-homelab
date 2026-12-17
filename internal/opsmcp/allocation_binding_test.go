@@ -14,6 +14,7 @@ func x2Host(host string) WorkerHost {
 }
 
 func TestX2AllocationBoundSlots(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		bindings map[int]WorkerHost
@@ -46,6 +47,7 @@ func TestX2AllocationBoundSlots(t *testing.T) {
 }
 
 func TestX2UnseenOccupantRefusesBeforeIntent(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	cfg.WorkerHosts = map[int]WorkerHost{3000: x2Host("worker-1")}
 	f := &lxcPlatform{t: t, occupied: true}
@@ -57,6 +59,7 @@ func TestX2UnseenOccupantRefusesBeforeIntent(t *testing.T) {
 }
 
 func TestX2UsedHostRefusesCreateBeforeIntent(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	cfg.WorkerHosts = map[int]WorkerHost{3000: x2Host("worker-1")}
 	p := newFakeProxmox()
@@ -96,6 +99,7 @@ func TestX2UsedHostRefusesCreateBeforeIntent(t *testing.T) {
 }
 
 func TestX2StartRequiresBoundCompletedCreate(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"missing", "other-card", "other-attempt", "unfinished", "foreign-worker", "foreign-host", "changed-binding", "missing-receipt", "bad-receipt", "released", "restart"} {
 		t.Run(name, func(t *testing.T) {
 			cfg := testConfig(t)
@@ -161,6 +165,7 @@ func TestX2StartRequiresBoundCompletedCreate(t *testing.T) {
 }
 
 func TestX2HTTPBindingMustMatchAllocation(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	cfg.WorkerHosts = map[int]WorkerHost{3000: x2Host("worker-2")}
 	cfg.SSHHosts = append(cfg.SSHHosts, "worker-2")
@@ -174,6 +179,7 @@ func TestX2HTTPBindingMustMatchAllocation(t *testing.T) {
 }
 
 func TestX2InvalidStartDoesNotRecordOtherSettlement(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	platform := &lxcPlatform{t: t, taskStatus: "stopped", taskExit: "OK"}
 	s := lxcServer(t, platform, cfg)
@@ -199,6 +205,7 @@ func TestX2InvalidStartDoesNotRecordOtherSettlement(t *testing.T) {
 }
 
 func TestX2ProductionStartFencePrecedesBinding(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	s := NewServer(nil, &ForcedSSH{}, cfg, NullAudit())
 	before := recoveryRead(t, cfg.StatePath)

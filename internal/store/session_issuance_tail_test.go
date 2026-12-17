@@ -29,6 +29,7 @@ func settledStartTail(t *testing.T, s *Store) BindingTuple {
 }
 
 func TestFinishBindingTailExactLineageAndStaleCAS(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "tail.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -57,6 +58,7 @@ func TestFinishBindingTailExactLineageAndStaleCAS(t *testing.T) {
 }
 
 func TestFinishDeleteTailRollsBackForQuarantinedSession(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "delete-tail.sqlite"))
 	defer s.Close()
 	ctx := context.Background()

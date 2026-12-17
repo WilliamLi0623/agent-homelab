@@ -89,6 +89,7 @@ func insertLifecycleReplacement(t *testing.T, s *Store, tuple LifecycleTuple, fo
 }
 
 func TestLifecycleEpoch_RecordThreadIntentRejectsUnsafeTuple(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		mutate func(*testing.T, *Store, LifecycleTuple)
@@ -205,6 +206,7 @@ func TestLifecycleEpoch_RecordThreadIntentRejectsUnsafeTuple(t *testing.T) {
 }
 
 func TestLifecycleTuplePreservesNullPresenceForEpochAndIssuanceFields(t *testing.T) {
+	t.Parallel()
 	s, before := lifecycleEpochFixture(t, "s-null-presence")
 	if !before.Epoch.ProviderThreadIDNull || !before.Epoch.ThreadStartIntentAtNull || !before.Epoch.ThreadStartStrayIDNull ||
 		!before.Epoch.ThreadStartGenerationNull || !before.Epoch.ThreadStartBindingRevNull ||
@@ -259,6 +261,7 @@ func TestLifecycleTuplePreservesNullPresenceForEpochAndIssuanceFields(t *testing
 }
 
 func TestLifecycleEpoch_StaleBindingAndReplacementSnapshotsConflict(t *testing.T) {
+	t.Parallel()
 	for i, change := range []struct {
 		name string
 		fn   func(*testing.T, *Store, LifecycleTuple)
@@ -289,6 +292,7 @@ func TestLifecycleEpoch_StaleBindingAndReplacementSnapshotsConflict(t *testing.T
 }
 
 func TestLifecycleEpoch_RecordThreadIntentDurable(t *testing.T) {
+	t.Parallel()
 	s, before := lifecycleEpochFixture(t, "s-e1")
 	now := time.Date(2026, 10, 6, 12, 34, 56, 0, time.UTC)
 	got, err := s.RecordLifecycleEpochThreadIntent(context.Background(), SessionEpochThreadIntentInput{
@@ -319,6 +323,7 @@ func TestLifecycleEpoch_RecordThreadIntentDurable(t *testing.T) {
 }
 
 func TestLifecycleEpoch_ActivateExactResponseProjectsAtomically(t *testing.T) {
+	t.Parallel()
 	s, before := lifecycleEpochFixture(t, "s-e2")
 	intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
 	got, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
@@ -345,6 +350,7 @@ func TestLifecycleEpoch_ActivateExactResponseProjectsAtomically(t *testing.T) {
 }
 
 func TestLifecycleEpoch_ExactResponseFailsClosedOnQuarantineOrReplacement(t *testing.T) {
+	t.Parallel()
 	for i, change := range []struct {
 		name string
 		fn   func(*testing.T, *Store, LifecycleTuple)
@@ -390,6 +396,7 @@ func TestLifecycleEpoch_ExactResponseFailsClosedOnQuarantineOrReplacement(t *tes
 }
 
 func TestLifecycleEpoch_ActivationRejectsNullIntentBindingRevision(t *testing.T) {
+	t.Parallel()
 	s, before := lifecycleEpochFixture(t, "s-e2-null-intent-revision")
 	intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
 	if _, err := s.db.Exec(`UPDATE session_epochs SET thread_start_binding_revision=NULL, revision=revision+1 WHERE id=?`, before.Epoch.ID); err != nil {
@@ -415,6 +422,7 @@ func TestLifecycleEpoch_ActivationRejectsNullIntentBindingRevision(t *testing.T)
 }
 
 func TestLifecycleEpoch_LoginFenceTriggerBlocksIntentBeforeStartup(t *testing.T) {
+	t.Parallel()
 	s, before := lifecycleEpochFixture(t, "s-fenced-intent-impossible")
 	if _, err := s.db.Exec(`UPDATE session_epochs SET login_fence_generation=?, login_fence_vmid=?, login_fence_binding_revision=? WHERE id=?`, before.Binding.Generation, before.Binding.VMID, before.Binding.Revision, before.Epoch.ID); err != nil {
 		t.Fatal(err)
@@ -433,6 +441,7 @@ func TestLifecycleEpoch_LoginFenceTriggerBlocksIntentBeforeStartup(t *testing.T)
 }
 
 func TestLifecycleEpoch_PinOrCWDMismatchBecomesPermanentStray(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		cwd  string
@@ -481,6 +490,7 @@ func TestLifecycleEpoch_PinOrCWDMismatchBecomesPermanentStray(t *testing.T) {
 }
 
 func TestLifecycleEpoch_SuccessWithoutThreadIDIsRejected(t *testing.T) {
+	t.Parallel()
 	s, before := lifecycleEpochFixture(t, "s-e2-no-thread")
 	intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
 	got, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
@@ -496,6 +506,7 @@ func TestLifecycleEpoch_SuccessWithoutThreadIDIsRejected(t *testing.T) {
 }
 
 func TestLifecycleEpoch_AmbiguousProjectsUnknownAndRetainsQuarantine(t *testing.T) {
+	t.Parallel()
 	s, before := lifecycleEpochFixture(t, "s-e3")
 	intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
 	if _, err := s.db.Exec(`UPDATE sessions SET foreign_write=1 WHERE id=?`, before.Session.ID); err != nil {
@@ -524,6 +535,7 @@ func TestLifecycleEpoch_AmbiguousProjectsUnknownAndRetainsQuarantine(t *testing.
 }
 
 func TestLifecycleEpoch_SuccessMismatchUnderQuarantineRecordsStray(t *testing.T) {
+	t.Parallel()
 	s, before := lifecycleEpochFixture(t, "s-e3s-quarantine")
 	intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
 	if _, err := s.db.Exec(`UPDATE session_epochs SET foreign_write=1, revision=revision+1 WHERE id=?`, before.Epoch.ID); err != nil {
@@ -543,6 +555,7 @@ func TestLifecycleEpoch_SuccessMismatchUnderQuarantineRecordsStray(t *testing.T)
 }
 
 func TestLifecycleEpoch_StaleTupleAndProjectionFailureRollback(t *testing.T) {
+	t.Parallel()
 	t.Run("stale_session_revision", func(t *testing.T) {
 		s, before := lifecycleEpochFixture(t, "s-epoch-stale")
 		intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
@@ -583,6 +596,7 @@ func TestLifecycleEpoch_StaleTupleAndProjectionFailureRollback(t *testing.T) {
 }
 
 func TestLifecycleEpoch_E2AndE3ConcurrentSnapshotsHaveOneWinner(t *testing.T) {
+	t.Parallel()
 	for i := 0; i < 4; i++ {
 		t.Run(fmt.Sprintf("round_%d", i), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "epoch-race.sqlite")
@@ -671,6 +685,7 @@ func lifecycleEpochUnknownWithIntentFixture(t *testing.T, sessionID string) (*St
 }
 
 func TestLifecycleEpoch_ObservationReconciliationE4Success(t *testing.T) {
+	t.Parallel()
 	s, tuple := lifecycleEpochUnknownWithIntentFixture(t, "s-obs-e4-ok")
 	in := SessionEpochThreadObservationInput{
 		Complete:    true,
@@ -715,6 +730,7 @@ func TestLifecycleEpoch_ObservationReconciliationE4Success(t *testing.T) {
 }
 
 func TestLifecycleEpoch_ObservationReconciliationE4PinOrCWDMismatchBecomesStray(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		cand ObservedSessionThread
@@ -770,6 +786,7 @@ func TestLifecycleEpoch_ObservationReconciliationE4PinOrCWDMismatchBecomesStray(
 }
 
 func TestLifecycleEpoch_ObservationPreExistingStrayNeverWritesState(t *testing.T) {
+	t.Parallel()
 	s, before := lifecycleEpochFixture(t, "s-obs-pre-stray")
 	intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
 	// Record stray via E3s (from STARTING with intent)
@@ -807,6 +824,7 @@ func TestLifecycleEpoch_ObservationPreExistingStrayNeverWritesState(t *testing.T
 }
 
 func TestLifecycleEpoch_ObservationZeroThreadsUnfencedEvent(t *testing.T) {
+	t.Parallel()
 	s, tuple := lifecycleEpochUnknownWithIntentFixture(t, "s-obs-unfenced")
 	in := SessionEpochThreadObservationInput{
 		Complete:    true,
@@ -843,6 +861,7 @@ func TestLifecycleEpoch_ObservationZeroThreadsUnfencedEvent(t *testing.T) {
 }
 
 func TestLifecycleEpoch_ObservationAmbiguousMultipleThreads(t *testing.T) {
+	t.Parallel()
 	s, tuple := lifecycleEpochUnknownWithIntentFixture(t, "s-obs-ambig")
 	in := SessionEpochThreadObservationInput{
 		Complete:    true,
@@ -882,6 +901,7 @@ func TestLifecycleEpoch_ObservationAmbiguousMultipleThreads(t *testing.T) {
 }
 
 func TestLifecycleEpoch_ObservationReconciliationRejectsUnsafeOrStaleTuple(t *testing.T) {
+	t.Parallel()
 	t.Run("stale_session_revision", func(t *testing.T) {
 		s, tuple := lifecycleEpochUnknownWithIntentFixture(t, "s-obs-stale-sess")
 		_, err := s.db.Exec(`UPDATE sessions SET revision = revision + 1 WHERE id = ?`, tuple.Session.ID)
@@ -946,6 +966,7 @@ func TestLifecycleEpoch_ObservationReconciliationRejectsUnsafeOrStaleTuple(t *te
 }
 
 func TestLifecycleEpoch_ObservationConcurrentSnapshotsHaveOneWinner(t *testing.T) {
+	t.Parallel()
 	for i := 0; i < 4; i++ {
 		t.Run(fmt.Sprintf("round_%d", i), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "epoch-obs-race.sqlite")
@@ -1037,6 +1058,7 @@ func TestLifecycleEpoch_ObservationConcurrentSnapshotsHaveOneWinner(t *testing.T
 }
 
 func TestLifecycleEpoch_DefiniteJSONRPCErrorClearsIntent(t *testing.T) {
+	t.Parallel()
 	s, before := lifecycleEpochFixture(t, "s-e5r-ok")
 	intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
 
@@ -1123,6 +1145,7 @@ func TestLifecycleEpoch_DefiniteJSONRPCErrorClearsIntent(t *testing.T) {
 }
 
 func TestLifecycleEpoch_DefiniteErrorRejectsUnsafeOrInvalid(t *testing.T) {
+	t.Parallel()
 	t.Run("rejects_thread_data", func(t *testing.T) {
 		s, before := lifecycleEpochFixture(t, "s-e5r-thread-data")
 		intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
@@ -1267,6 +1290,7 @@ func TestLifecycleEpoch_DefiniteErrorRejectsUnsafeOrInvalid(t *testing.T) {
 }
 
 func TestLifecycleEpoch_DefiniteErrorConcurrencyRace(t *testing.T) {
+	t.Parallel()
 	for i := 0; i < 4; i++ {
 		t.Run(fmt.Sprintf("round_%d", i), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "epoch-e5r-race.sqlite")
@@ -1349,6 +1373,7 @@ func TestLifecycleEpoch_DefiniteErrorConcurrencyRace(t *testing.T) {
 // E5 positive transition/guard coverage must return with the T6 evidence source.
 // The previous fixture minted a proof from public tuple values, which was the bug.
 func TestLifecycleEpoch_StopRevisionAloneLeavesIntentUnknown(t *testing.T) {
+	t.Parallel()
 	s, before := lifecycleEpochUnknownWithIntentFixture(t, "s-e5-no-proof")
 	if _, err := s.db.Exec(`UPDATE session_runtime_bindings SET stopped_revision=?, revision=revision+1 WHERE id=?`, before.Epoch.ThreadStartBindingRevision+1, before.Binding.ID); err != nil {
 		t.Fatal(err)
@@ -1366,6 +1391,7 @@ func TestLifecycleEpoch_StopRevisionAloneLeavesIntentUnknown(t *testing.T) {
 }
 
 func TestLifecycleEpoch_UnfencedObservationAndActivationRace(t *testing.T) {
+	t.Parallel()
 	for i := 0; i < 4; i++ {
 		t.Run(fmt.Sprintf("round_%d", i), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "epoch-e5-race.sqlite")
@@ -1467,6 +1493,7 @@ func TestLifecycleEpoch_UnfencedObservationAndActivationRace(t *testing.T) {
 }
 
 func TestLifecycleEpoch_TerminalBinding_E6(t *testing.T) {
+	t.Parallel()
 	t.Run("failed_binding_projects_error", func(t *testing.T) {
 		s, before := lifecycleEpochFixture(t, "s-e6-failed")
 		_, err := s.db.Exec(`UPDATE session_runtime_bindings SET state='FAILED', revision=revision+1 WHERE id=?`, before.Binding.ID)
@@ -1692,6 +1719,7 @@ func TestLifecycleEpoch_TerminalBinding_E6(t *testing.T) {
 }
 
 func TestLifecycleEpoch_TerminalBinding_RejectsUnsafeOrInvalid(t *testing.T) {
+	t.Parallel()
 	// 1. Non-terminal binding states
 	for _, bState := range []string{"READY", "STOPPED", "CREATING", "STARTING", "UNKNOWN", "ALLOCATING"} {
 		t.Run("non_terminal_binding_"+bState, func(t *testing.T) {
@@ -1841,6 +1869,7 @@ func TestLifecycleEpoch_TerminalBinding_RejectsUnsafeOrInvalid(t *testing.T) {
 }
 
 func TestLifecycleEpoch_TerminalBinding_ConcurrencyRace(t *testing.T) {
+	t.Parallel()
 	for round := 0; round < 3; round++ {
 		t.Run(fmt.Sprintf("round_%d", round), func(t *testing.T) {
 			dbPath := filepath.Join(t.TempDir(), "e6-race.sqlite")
@@ -1910,6 +1939,7 @@ func TestLifecycleEpoch_TerminalBinding_ConcurrencyRace(t *testing.T) {
 }
 
 func TestLifecycleEpoch_StartupConversion(t *testing.T) {
+	t.Parallel()
 	t.Run("convert_single_startup_intent", func(t *testing.T) {
 		s, before := lifecycleEpochFixture(t, "s-startup-single")
 		withIntent := recordLifecycleIntent(t, s, before, time.Now().UTC())

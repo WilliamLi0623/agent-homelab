@@ -10,6 +10,7 @@ import (
 )
 
 func TestOpenMigratesV3ControllerSchema(t *testing.T) {
+	t.Parallel()
 	store, err := Open(filepath.Join(t.TempDir(), "controller.sqlite"))
 	if err != nil {
 		t.Fatalf("Open() error = %v", err)
@@ -29,6 +30,7 @@ func TestOpenMigratesV3ControllerSchema(t *testing.T) {
 }
 
 func TestOpenRecordsEveryAppliedMigration(t *testing.T) {
+	t.Parallel()
 	store, err := Open(filepath.Join(t.TempDir(), "controller.sqlite"))
 	if err != nil {
 		t.Fatalf("Open() error = %v", err)
@@ -45,6 +47,7 @@ func TestOpenRecordsEveryAppliedMigration(t *testing.T) {
 }
 
 func TestCreateTaskReturnsExistingTaskForSameIdempotencyKey(t *testing.T) {
+	t.Parallel()
 	store, err := Open(filepath.Join(t.TempDir(), "controller.sqlite"))
 	if err != nil {
 		t.Fatalf("Open() error = %v", err)
@@ -65,6 +68,7 @@ func TestCreateTaskReturnsExistingTaskForSameIdempotencyKey(t *testing.T) {
 }
 
 func TestCreateTaskRejectsIdempotencyKeyForDifferentRequest(t *testing.T) {
+	t.Parallel()
 	store, err := Open(filepath.Join(t.TempDir(), "controller.sqlite"))
 	if err != nil {
 		t.Fatalf("Open() error = %v", err)

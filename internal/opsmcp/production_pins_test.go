@@ -12,6 +12,7 @@ import (
 )
 
 func TestX5EveryPinRequired(t *testing.T) {
+	t.Parallel()
 	env := trustEnv(t)
 	marker := filepath.Join(t.TempDir(), "launched")
 	env["HOMELAB_OPS_MCP_SSH_BINARY"] = filepath.Join(t.TempDir(), "ssh")

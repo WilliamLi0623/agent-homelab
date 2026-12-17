@@ -83,6 +83,7 @@ func prepareAdmissionSave(t *testing.T, cfg Config, action string) (*Server, Adm
 }
 
 func TestAdmissionIntentDirectoryDurability(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{AdmissionMaintenance, AdmissionRecovery, "capture"} {
 		for _, cut := range []string{"intent_synced", "witness_synced"} {
 			for _, offset := range []uint64{0, 1} {
@@ -152,6 +153,7 @@ func TestAdmissionIntentDirectoryDurability(t *testing.T) {
 }
 
 func TestAdmissionDirectorySyncErrorsFailClosed(t *testing.T) {
+	t.Parallel()
 	for _, failAt := range []int{1, 2} {
 		t.Run(fmt.Sprintf("sync-%d", failAt), func(t *testing.T) {
 			cfg := testConfig(t)

@@ -16,6 +16,7 @@ import (
 )
 
 func TestFix2DisconnectNeverReplays(t *testing.T) {
+	t.Parallel()
 	var posts atomic.Int32
 	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
@@ -70,6 +71,7 @@ type closedAudit struct{}
 
 func (closedAudit) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 func TestFix2AuditFailureRemainsUnknownUntilReconcile(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	p := newFakeProxmox()
 	args := json.RawMessage(`{"profile":"standard","card_id":"c1","idempotency_key":"c1:attempt:1:create"}`)
@@ -92,6 +94,7 @@ func TestFix2AuditFailureRemainsUnknownUntilReconcile(t *testing.T) {
 	}
 }
 func TestFix2UnsupportedStartRefusedBeforeSSH(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	cfg.SSHHosts = []string{"pve-node"}
 	marker := filepath.Join(t.TempDir(), "called")
@@ -124,6 +127,7 @@ func (s credentialSSH) TailRun(context.Context, string, int) ([]string, error) {
 	return append([]string(nil), s.lines...), nil
 }
 func TestFix2VM101AuditIdentity(t *testing.T) {
+	t.Parallel()
 	var b bytes.Buffer
 	s := NewServer(newFakeProxmox(), newFakeSSH(), testConfig(t), NewAuditLogger(&b))
 	calls := []struct{ name, args string }{
@@ -145,6 +149,7 @@ func TestFix2VM101AuditIdentity(t *testing.T) {
 }
 
 func TestFix2BodylessMutationsNeverReplay(t *testing.T) {
+	t.Parallel()
 	for _, method := range []string{http.MethodDelete, http.MethodPut, http.MethodPost} {
 		t.Run(method, func(t *testing.T) {
 			var attempts atomic.Int32
@@ -182,6 +187,7 @@ func TestFix2BodylessMutationsNeverReplay(t *testing.T) {
 }
 
 func TestFix2UncertainMutationAuditCarriesPinnedTarget(t *testing.T) {
+	t.Parallel()
 	t.Run("create", func(t *testing.T) {
 		cfg := testConfig(t)
 		p := newFakeProxmox()
@@ -230,6 +236,7 @@ func TestFix2UncertainMutationAuditCarriesPinnedTarget(t *testing.T) {
 }
 
 func TestFix2ReconciliationAuditFailureKeepsFence(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	p := newFakeProxmox()
 	// Start UNKNOWN: an audit failure while reading an already completed

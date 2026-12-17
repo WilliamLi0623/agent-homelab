@@ -48,6 +48,7 @@ func pendingAttemptIDs(t *testing.T, s *Store) []string {
 // before the first release-progress row, or before finalization, must not drop
 // the attempt from the observation queue.
 func TestDurableCompletionStaysPendingUntilFinalizationAndReleaseFinish(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, task, attempt := completionRecoveryFixture(t)
 
@@ -84,6 +85,7 @@ func TestDurableCompletionStaysPendingUntilFinalizationAndReleaseFinish(t *testi
 // A release that finished while finalization did not (state written by an
 // earlier recovery that skipped finalization) must still be selectable.
 func TestDurableCompletionWithFinishedReleaseButUnfinalizedStaysPending(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, task, attempt := completionRecoveryFixture(t)
 	if _, _, err := s.EnsureReleaseProgress(ctx, ReleaseProgressRequest{TaskID: task.ID, AttemptID: attempt.ID, VMID: 3010, Generation: "gen", KubeNode: "node"}); err != nil {
@@ -99,6 +101,7 @@ func TestDurableCompletionWithFinishedReleaseButUnfinalizedStaysPending(t *testi
 
 // A failed or cancelled attempt is never selected on account of a completion row.
 func TestDurableCompletionOfFailedAttemptIsNotPending(t *testing.T) {
+	t.Parallel()
 	s, _, attempt := completionRecoveryFixture(t)
 	if _, err := s.db.Exec("UPDATE task_attempts SET state = ? WHERE id = ?", domain.AttemptCancelled, attempt.ID); err != nil {
 		t.Fatal(err)
@@ -109,6 +112,7 @@ func TestDurableCompletionOfFailedAttemptIsNotPending(t *testing.T) {
 }
 
 func TestReviewCompletedReleaseWithRemainingClaimStaysPending(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, task, attempt := completionRecoveryFixture(t)
 	if _, _, err := s.ClaimCapacity(ctx, CapacityClaimRequest{TaskID: task.ID, AttemptID: attempt.ID, Generation: "gen", Priority: 1}); err != nil {

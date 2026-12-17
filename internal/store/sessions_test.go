@@ -10,6 +10,7 @@ import (
 )
 
 func TestSessionAndEpochSurviveStoreRestart(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "sessions.sqlite")
 	store, err := Open(path)
@@ -58,6 +59,7 @@ func TestSessionAndEpochSurviveStoreRestart(t *testing.T) {
 }
 
 func TestCreateSessionRejectsInvalidIdentityAndEpochUniqueness(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store, err := Open(filepath.Join(t.TempDir(), "sessions.sqlite"))
 	if err != nil {
@@ -83,6 +85,7 @@ func TestCreateSessionRejectsInvalidIdentityAndEpochUniqueness(t *testing.T) {
 }
 
 func TestConcurrentStoresCannotCreateTwoActiveEpochs(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "sessions.sqlite")
 	first, err := Open(path)
@@ -137,6 +140,7 @@ func TestConcurrentStoresCannotCreateTwoActiveEpochs(t *testing.T) {
 // An epoch's provider thread is bound once: an epoch never switches or
 // cross-resumes a provider-specific Codex thread.
 func TestSessionEpochProviderThreadIsBoundOnce(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := newTestStore(t)
 	now := time.Now().UTC().Truncate(time.Second)

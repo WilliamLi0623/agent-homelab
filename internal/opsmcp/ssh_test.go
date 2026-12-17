@@ -11,6 +11,7 @@ import (
 )
 
 func TestForcedSSHUsesPinnedP3RecordAndBoundedRead(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	cfg.SSHHosts = []string{"pve-node"}
 	cfg.VM101Host = "pve-node"

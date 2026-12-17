@@ -95,6 +95,7 @@ func vm101AdmissionArgs(t *testing.T, step, card string, attempt int, label stri
 }
 
 func TestVM101UnknownAdmissionAcrossRestart(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"snapshot", "rollback"} {
 		for _, lost := range []string{"mutation-reply", "status-reply"} {
 			t.Run(step+"/"+lost, func(t *testing.T) {

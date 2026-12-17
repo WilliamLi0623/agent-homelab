@@ -99,6 +99,7 @@ func recoveryJournal(t *testing.T, path string) journal {
 }
 
 func TestRecoveryContractLostReplies(t *testing.T) {
+	t.Parallel()
 	// This proves the journal protocol with a full-contract fake SSHExecutor.
 	// It does NOT say P3 supplies that contract: the native test below proves
 	// production start/cancel/collect/release must remain fenced.
@@ -214,6 +215,7 @@ func TestRecoveryContractLostReplies(t *testing.T) {
 }
 
 func TestRecoveryContractWorkerDisagreement(t *testing.T) {
+	t.Parallel()
 	for _, variant := range []string{"missing", "denied", "wrong-vmid", "wrong-card", "wrong-profile", "wrong-tags", "unknown-status", "wrong-key"} {
 		t.Run(variant, func(t *testing.T) {
 			ctx := context.Background()
@@ -269,6 +271,7 @@ func (p recoveryDenied) FindByCard(context.Context, string) (ProxmoxGuest, bool,
 }
 
 func TestRecoveryContractNativeRunnerStaysUnknown(t *testing.T) {
+	t.Parallel()
 	f := newP3Fixture(t)
 	ctx := context.Background()
 	f.client.config.WorkerHosts = map[int]WorkerHost{3000: x2Host(f.req.Host)}

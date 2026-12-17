@@ -13,6 +13,7 @@ import (
 )
 
 func TestSessionRuntimeBindingReservesVMIDAndSurvivesRestart(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "sessions.sqlite")
 	store, err := Open(path)
@@ -62,6 +63,7 @@ func TestSessionRuntimeBindingReservesVMIDAndSurvivesRestart(t *testing.T) {
 }
 
 func TestAllocateSessionRuntimeBindingAtomicallyReservesFirstFreeVMID(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store, err := Open(filepath.Join(t.TempDir(), "sessions.sqlite"))
 	if err != nil {
@@ -93,6 +95,7 @@ func TestAllocateSessionRuntimeBindingAtomicallyReservesFirstFreeVMID(t *testing
 }
 
 func TestReserveSessionRuntimeBindingAtExactVMIDAndReportReservationConflict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store, err := Open(filepath.Join(t.TempDir(), "sessions.sqlite"))
 	if err != nil {
@@ -123,6 +126,7 @@ func TestReserveSessionRuntimeBindingAtExactVMIDAndReportReservationConflict(t *
 }
 
 func TestConcurrentExactSessionRuntimeReservationsNeverShareVMID(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "sessions.sqlite")
 	storeA, err := Open(path)
@@ -178,6 +182,7 @@ func TestConcurrentExactSessionRuntimeReservationsNeverShareVMID(t *testing.T) {
 }
 
 func TestConcurrentSessionRuntimeAllocationsNeverShareVMID(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store, err := Open(filepath.Join(t.TempDir(), "sessions.sqlite"))
 	if err != nil {
@@ -232,6 +237,7 @@ func TestConcurrentSessionRuntimeAllocationsNeverShareVMID(t *testing.T) {
 }
 
 func TestSessionRuntimeBindingCannotReuseVMIDOrCrossLinkSessionEpoch(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store, err := Open(filepath.Join(t.TempDir(), "sessions.sqlite"))
 	if err != nil {
@@ -295,6 +301,7 @@ func TestSessionRuntimeBindingCannotReuseVMIDOrCrossLinkSessionEpoch(t *testing.
 }
 
 func TestCompleteSessionRuntimeReplacementMovesToReservedTargetVMID(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store, err := Open(filepath.Join(t.TempDir(), "sessions.sqlite"))
 	if err != nil {
@@ -352,6 +359,7 @@ func TestCompleteSessionRuntimeReplacementMovesToReservedTargetVMID(t *testing.T
 }
 
 func TestMigrationV8PreservesExistingSessionRuntimeBinding(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "sessions-v7.sqlite")
 	db, err := sql.Open("sqlite", path)
@@ -550,6 +558,7 @@ func replacementIntent(source, target string) SessionRuntimeReplacement {
 }
 
 func TestBeginSessionRuntimeReplacementRejectsMismatchedSourceBeforeAnyStateChange(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newStoppedReplacementStore(t, filepath.Join(t.TempDir(), "sessions.sqlite"))
 	t.Cleanup(func() { _ = s.Close() })
@@ -578,6 +587,7 @@ func TestBeginSessionRuntimeReplacementRejectsMismatchedSourceBeforeAnyStateChan
 }
 
 func TestSessionRuntimeReplacementIntentSurvivesRestartAndCannotBeDropped(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "sessions.sqlite")
 	s := newStoppedReplacementStore(t, path)
@@ -657,6 +667,7 @@ func TestSessionRuntimeReplacementIntentSurvivesRestartAndCannotBeDropped(t *tes
 }
 
 func TestSessionRuntimeReplacementNeverReusesArchivedGeneration(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newStoppedReplacementStore(t, filepath.Join(t.TempDir(), "sessions.sqlite"))
 	t.Cleanup(func() { _ = s.Close() })
@@ -721,6 +732,7 @@ func dumpTable(t *testing.T, db *sql.DB, table string, selectColumns ...string) 
 }
 
 func TestMigrationV14PreservesPriorSessionRuntimeRowsExactly(t *testing.T) {
+	t.Parallel()
 	for _, head := range []int{8, 9, 10, 11, 12, 13} {
 		t.Run(fmt.Sprintf("from-v%d", head), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "prior.sqlite")
@@ -800,6 +812,7 @@ func TestMigrationV14PreservesPriorSessionRuntimeRowsExactly(t *testing.T) {
 }
 
 func TestOnlyUnknownAllocationWithoutCloneCanReturnToAllocating(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newStoppedReplacementStore(t, filepath.Join(t.TempDir(), "sessions.sqlite"))
 	t.Cleanup(func() { _ = s.Close() })
@@ -844,6 +857,7 @@ func walkReplacementToDestroy(t *testing.T, s *Store, bindingID, target string, 
 }
 
 func TestReplacementTargetVMIDIsReservedAcrossBindingsAndIntents(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newStoppedReplacementStore(t, filepath.Join(t.TempDir(), "sessions.sqlite"))
 	t.Cleanup(func() { _ = s.Close() })
@@ -884,6 +898,7 @@ func TestReplacementTargetVMIDIsReservedAcrossBindingsAndIntents(t *testing.T) {
 }
 
 func TestReplacementPhasesOnlyAdvanceAndCompletionSwitchesVMIDAtomically(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newStoppedReplacementStore(t, filepath.Join(t.TempDir(), "sessions.sqlite"))
 	t.Cleanup(func() { _ = s.Close() })
@@ -936,6 +951,7 @@ func TestReplacementPhasesOnlyAdvanceAndCompletionSwitchesVMIDAtomically(t *test
 }
 
 func TestDiscardSessionWorkspaceVolumeRequiresExactRecordedVolume(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newStoppedReplacementStore(t, filepath.Join(t.TempDir(), "sessions.sqlite"))
 	t.Cleanup(func() { _ = s.Close() })
@@ -954,6 +970,7 @@ func TestDiscardSessionWorkspaceVolumeRequiresExactRecordedVolume(t *testing.T) 
 }
 
 func TestMigrationV15KeepsLegacyReplacementIntentAsReserved(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "v14.sqlite")
 	db, err := sql.Open("sqlite", path)

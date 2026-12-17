@@ -31,6 +31,7 @@ func (f *cancellationFake) ObserveCancellation(ctx context.Context, req StartRun
 }
 
 func TestW3CancelLostReplyRestartOneSubmission(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testConfig(t)
 	f := &cancellationFake{fakeSSH: newFakeSSH(), lost: true, unproven: true}
@@ -76,6 +77,7 @@ func TestW3CancelLostReplyRestartOneSubmission(t *testing.T) {
 }
 
 func TestW3DeploymentBudgetBeforeIntent(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, budget := range []runcontract.Budget{
 		{}, {RuntimeSeconds: -1, FileSizeBytes: 1 << 20},

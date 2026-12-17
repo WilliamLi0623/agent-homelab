@@ -30,6 +30,7 @@ func newThreadTestEpochs(t *testing.T) (*Store, context.Context, time.Time) {
 var testPin = SessionThreadPin{ModelProvider: "openai", Model: "model-a", Effort: "medium"}
 
 func TestSessionEpochThreadActivatesOnlyAfterIntent(t *testing.T) {
+	t.Parallel()
 	store, ctx, now := newThreadTestEpochs(t)
 	if err := store.ActivateSessionEpochThread(ctx, "session-1", "epoch-1", "thread-a"); !errors.Is(err, ErrSessionThreadState) {
 		t.Fatalf("activate without intent = %v", err)
@@ -70,6 +71,7 @@ func TestSessionEpochThreadActivatesOnlyAfterIntent(t *testing.T) {
 }
 
 func TestSessionEpochThreadUnknownIsReconciledNotReplaced(t *testing.T) {
+	t.Parallel()
 	store, ctx, now := newThreadTestEpochs(t)
 	if err := store.MarkSessionEpochThreadUnknown(ctx, "session-1", "epoch-1"); !errors.Is(err, ErrSessionThreadState) {
 		t.Fatalf("UNKNOWN without intent = %v", err)

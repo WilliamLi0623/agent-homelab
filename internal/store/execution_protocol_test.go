@@ -51,6 +51,7 @@ func successReceipt(turn ExecutionTurn) workerprotocol.TurnReceipt {
 	return workerprotocol.TurnReceipt{Version: 1, Binding: turn.Request.Binding, OperationID: turn.Request.OperationID, Revision: turn.Request.Revision, State: workerprotocol.Succeeded, ThreadID: "thread-1", CommitSHA: strings.Repeat("d", 40), ValidationExitCode: &zero}
 }
 func TestR4ProtocolPinAndOriginalTargetAreImmutable(t *testing.T) {
+	t.Parallel()
 	db, s := protocolFixture(t)
 	ctx := context.Background()
 	in, created, err := db.PinExecutionInput(ctx, s, "initial", "key-1", strings.Repeat("e", 64))
@@ -79,6 +80,7 @@ func TestR4ProtocolPinAndOriginalTargetAreImmutable(t *testing.T) {
 	}
 }
 func TestR4ProtocolRevisionDefeatsCompletedMessageABA(t *testing.T) {
+	t.Parallel()
 	db, s := protocolFixture(t)
 	ctx := context.Background()
 	one := startProtocol(t, db, s)
@@ -104,6 +106,7 @@ func TestR4ProtocolRevisionDefeatsCompletedMessageABA(t *testing.T) {
 	}
 }
 func TestR4ProtocolFailureCannotPromoteOldSuccess(t *testing.T) {
+	t.Parallel()
 	db, s := protocolFixture(t)
 	ctx := context.Background()
 	one := startProtocol(t, db, s)
@@ -126,6 +129,7 @@ func TestR4ProtocolFailureCannotPromoteOldSuccess(t *testing.T) {
 	}
 }
 func TestR4ProtocolCancellationInvalidatesSeal(t *testing.T) {
+	t.Parallel()
 	db, s := protocolFixture(t)
 	ctx := context.Background()
 	one := startProtocol(t, db, s)
@@ -146,6 +150,7 @@ func TestR4ProtocolCancellationInvalidatesSeal(t *testing.T) {
 	}
 }
 func TestR4ProtocolMigrationAndRawPinFence(t *testing.T) {
+	t.Parallel()
 	db, s := protocolFixture(t)
 	ctx := context.Background()
 	if _, _, err := db.PinExecutionInput(ctx, s, "initial", "key-1", strings.Repeat("e", 64)); err != nil {
@@ -167,6 +172,7 @@ func TestR4ProtocolMigrationAndRawPinFence(t *testing.T) {
 }
 
 func TestR4ProtocolRejectsUnsendablePromptBeforePin(t *testing.T) {
+	t.Parallel()
 	for _, prompt := range []string{strings.Repeat("x", workerprotocol.MaxControlBody-512), strings.Repeat("\"", workerprotocol.MaxControlBody/2), "before\x00after"} {
 		db, s := protocolFixture(t)
 		s.InitialPromptSHA256 = workerprotocol.Hash([]byte(prompt))
@@ -180,6 +186,7 @@ func TestR4ProtocolRejectsUnsendablePromptBeforePin(t *testing.T) {
 }
 
 func TestFirstPodPinCannotCrossCleanupAdmission(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"idle", ExecutionOperationCancel, ExecutionOperationRelease} {
 		t.Run(kind, func(t *testing.T) {
 			db, spec := protocolFixture(t)

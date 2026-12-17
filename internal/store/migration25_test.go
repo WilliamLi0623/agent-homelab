@@ -327,6 +327,7 @@ func maintenanceGuardCases(t *testing.T) []maintenanceGuardCase {
 // TestMigration25PreHardeningShapeIsBypassable is the negative control: on the
 // shape the live database holds, every refused case below is accepted.
 func TestMigration25PreHardeningShapeIsBypassable(t *testing.T) {
+	t.Parallel()
 	for _, tc := range maintenanceGuardCases(t) {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := buildLiveShapeDatabase(t, filepath.Join(t.TempDir(), "live-shape.sqlite"))
@@ -346,6 +347,7 @@ func TestMigration25PreHardeningShapeIsBypassable(t *testing.T) {
 }
 
 func TestMigration25InstallsHardenedGuardsOnPreHardeningDatabase(t *testing.T) {
+	t.Parallel()
 	for _, tc := range maintenanceGuardCases(t) {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "live-shape.sqlite")
@@ -388,6 +390,7 @@ func TestMigration25InstallsHardenedGuardsOnPreHardeningDatabase(t *testing.T) {
 }
 
 func TestMigration25SchemaMatchesFreshDatabase(t *testing.T) {
+	t.Parallel()
 	want := openFreshSnapshot(t)
 	for _, shape := range []string{"pre_hardening_23_with_rows", "pre_hardening_23_empty", "at_22", "head_reopen", "head_replay"} {
 		t.Run(shape, func(t *testing.T) {
@@ -463,6 +466,7 @@ func TestMigration25SchemaMatchesFreshDatabase(t *testing.T) {
 // live-shape database; the remaining paths run through the reused suites in
 // TestMigration25MaintenanceWritePathsAfterUpgrade.
 func TestMigration25LegacyWritePathsAfterUpgrade(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "live-shape.sqlite")
 	raw := buildLiveShapeDatabase(t, path)

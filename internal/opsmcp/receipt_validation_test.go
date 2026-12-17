@@ -68,6 +68,7 @@ func w6Client(t *testing.T, mode string, handler http.Handler) *http.Client {
 }
 
 func TestW6TaskEvidence(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"memory", "tls"} {
 		t.Run(mode, func(t *testing.T) {
 			cases := map[string]string{
@@ -134,6 +135,7 @@ func TestW6TaskEvidence(t *testing.T) {
 }
 
 func TestW6InventoryEvidence(t *testing.T) {
+	t.Parallel()
 	for _, body := range []string{`{}`, `{"data":null}`, `{"data":[{"vmid":3900}]}`, `{"data":[{"vmid":3900,"node":"pve-node"}]}`, `{"data":[{"vmid":3900,"node":"pve-node","type":null}]}`, `{"data":[],"data":[{"vmid":3900}]}`} {
 		t.Run(body, func(t *testing.T) {
 			p := NewProxmoxHTTP(ProxmoxHTTPConfig{BaseURL: "https://pve-node.example.invalid", Node: "pve-node", Client: &http.Client{Transport: w6Transport(func(r *http.Request) (*http.Response, error) { return w6Response(r, 200, body) })}})
@@ -148,6 +150,7 @@ func TestW6InventoryEvidence(t *testing.T) {
 }
 
 func TestW6DeniedReadIsNotAbsence(t *testing.T) {
+	t.Parallel()
 	for _, code := range []int{401, 403, 404, 500, 200} {
 		t.Run(http.StatusText(code), func(t *testing.T) {
 			p := NewProxmoxHTTP(ProxmoxHTTPConfig{BaseURL: "https://pve-node.example.invalid", Node: "pve-node", Client: &http.Client{Transport: w6Transport(func(r *http.Request) (*http.Response, error) {
@@ -169,6 +172,7 @@ func TestW6DeniedReadIsNotAbsence(t *testing.T) {
 }
 
 func TestW6CreateRestartRejectsForeignTask(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	f := &lxcPlatform{t: t, taskStatus: "stopped", taskExit: "OK"}
 	s := lxcServer(t, f, cfg)
@@ -197,6 +201,7 @@ func TestW6CreateRestartRejectsForeignTask(t *testing.T) {
 }
 
 func TestW6DestroyReadback(t *testing.T) {
+	t.Parallel()
 	for _, variant := range []string{"denied-inventory", "null-inventory", "partial-inventory", "occupied-id", "lost-reply", "lost-task-read", "changed-host", "changed-node"} {
 		t.Run(variant, func(t *testing.T) {
 			cfg := testConfig(t)
@@ -269,6 +274,7 @@ func TestW6DestroyReadback(t *testing.T) {
 }
 
 func TestW6LifecycleHTTP(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"memory", "tls"} {
 		t.Run(mode, func(t *testing.T) {
 			for _, step := range []string{"clone", "config", "boot"} {
@@ -322,6 +328,7 @@ func TestW6LifecycleHTTP(t *testing.T) {
 }
 
 func TestW6JournalCrashBetweenSteps(t *testing.T) {
+	t.Parallel()
 	for _, cut := range []string{"clone-receipt", "clone-observed", "config-receipt", "config-observed", "boot-receipt", "boot-observed"} {
 		t.Run(cut, func(t *testing.T) {
 			cfg := testConfig(t)
@@ -376,6 +383,7 @@ func TestW6JournalCrashBetweenSteps(t *testing.T) {
 }
 
 func TestW6AmbiguousGuestMetadata(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	f := &lxcPlatform{t: t, taskStatus: "stopped", taskExit: "OK", readFail: "clone"}
 	s := lxcServer(t, f, cfg)
@@ -391,6 +399,7 @@ func TestW6AmbiguousGuestMetadata(t *testing.T) {
 }
 
 func TestW6PartialPoolInventory(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	f := &lxcPlatform{t: t, taskStatus: "stopped", taskExit: "OK"}
 	s := lxcServer(t, f, cfg)

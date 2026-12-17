@@ -14,6 +14,7 @@ import (
 // resolved or missing. Nothing is guessed or rewritten: the legacy rows stay
 // exactly as they were. Synthetic data only.
 func TestUnfinishedLegacyReleaseFencesExecutorAdmissionAfterUpgrade(t *testing.T) {
+	t.Parallel()
 	type legacyCase struct {
 		name, step, state string
 		handle            bool
@@ -101,6 +102,7 @@ func TestUnfinishedLegacyReleaseFencesExecutorAdmissionAfterUpgrade(t *testing.T
 // names an external identity carried by more than one handle must change
 // none of them. Synthetic data only.
 func TestHandleWritesByAmbiguousExternalIDChangeNothing(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := Open(filepath.Join(t.TempDir(), "ambiguous.sqlite"))
 	if err != nil {
@@ -134,6 +136,7 @@ func TestHandleWritesByAmbiguousExternalIDChangeNothing(t *testing.T) {
 // other attempt: ambiguity is rejected before any write. A unique external ID
 // is still admitted (control). Synthetic data only.
 func TestFencedHandleCannotLendItsExternalIDToAnotherAttempt(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := Open(filepath.Join(t.TempDir(), "fenced.sqlite"))
 	if err != nil {

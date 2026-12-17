@@ -85,6 +85,7 @@ func openV16Store(t *testing.T, path string) *Store {
 }
 
 func TestMigration17_IsRegistered(t *testing.T) {
+	t.Parallel()
 	s, err := Open(filepath.Join(t.TempDir(), "registered.sqlite"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -101,6 +102,7 @@ func TestMigration17_IsRegistered(t *testing.T) {
 }
 
 func TestMigration17_SchemaObjectsAndGuard(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_4a.sqlite"))
 	defer s.Close()
 
@@ -140,6 +142,7 @@ func TestMigration17_SchemaObjectsAndGuard(t *testing.T) {
 }
 
 func TestMigration17_NetHoldBehavior(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_4b.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -344,6 +347,7 @@ func TestMigration17_NetHoldBehavior(t *testing.T) {
 }
 
 func TestMigration17_LoginFence(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_4c.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -517,6 +521,7 @@ func TestMigration17_LoginFence(t *testing.T) {
 }
 
 func TestMigration17_LegacyUpgrade(t *testing.T) {
+	t.Parallel()
 	t.Run("legacy_upgrade_holds_vmid", func(t *testing.T) {
 		dbPath := filepath.Join(t.TempDir(), "v16_hold.sqlite")
 		s := openV16Store(t, dbPath)
@@ -610,6 +615,7 @@ func TestMigration17_LegacyUpgrade(t *testing.T) {
 }
 
 func TestMigration17_IssuanceSpotChecks(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_4e.sqlite"))
 	defer s.Close()
 	ctx := context.Background()

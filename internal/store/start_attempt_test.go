@@ -8,6 +8,7 @@ import (
 )
 
 func TestStartAttemptCreatesInitialAttemptAndMovesTaskToPlanned(t *testing.T) {
+	t.Parallel()
 	database := newTestStore(t)
 	task := domain.NewTask("task-start", "owner/repo", "main", "make a change", "idem-start")
 	if _, _, err := database.CreateTask(context.Background(), task); err != nil {

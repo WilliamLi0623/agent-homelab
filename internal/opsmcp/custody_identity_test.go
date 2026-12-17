@@ -8,6 +8,7 @@ import (
 )
 
 func TestW2FakeCustodyIdentityDomain(t *testing.T) {
+	t.Parallel()
 	for _, length := range []int{64, 65, 96} {
 		for _, format := range []string{"sha1", "sha256"} {
 			t.Run(fmt.Sprintf("card%d/%s", length, format), func(t *testing.T) {
@@ -50,6 +51,7 @@ func TestW2FakeCustodyIdentityDomain(t *testing.T) {
 }
 
 func TestW2FakeCustodyRefusesCard97(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, f, p, _, src, storage, _, _, _ := custodyFixture(t)
 	card := strings.Repeat("c", 97)

@@ -10,6 +10,7 @@ import (
 // The detail is stored inside the canonical, trigger-immutable receipt_json
 // of the failed turn: no schema change, and it survives store reopen.
 func TestSetupFailureDetailIsDurableAndReadOnly(t *testing.T) {
+	t.Parallel()
 	db, s := protocolFixture(t)
 	ctx := context.Background()
 	turn := startProtocol(t, db, s)
@@ -55,6 +56,7 @@ func TestSetupFailureDetailIsDurableAndReadOnly(t *testing.T) {
 
 // A receipt written by an older worker (no detail) is listed with its code only.
 func TestOldWorkerFailureListsWithoutDetail(t *testing.T) {
+	t.Parallel()
 	db, s := protocolFixture(t)
 	ctx := context.Background()
 	turn := startProtocol(t, db, s)
@@ -68,6 +70,7 @@ func TestOldWorkerFailureListsWithoutDetail(t *testing.T) {
 }
 
 func TestSuccessfulTurnListsNoFailure(t *testing.T) {
+	t.Parallel()
 	db, s := protocolFixture(t)
 	ctx := context.Background()
 	if err := db.SettleExecutionTurn(ctx, successReceipt(startProtocol(t, db, s))); err != nil {

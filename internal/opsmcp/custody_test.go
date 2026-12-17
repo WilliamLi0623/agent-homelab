@@ -16,6 +16,7 @@ import (
 )
 
 func TestW2MetadataCannotRelease(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testConfig(t)
 	f := newFakeSSH()
@@ -33,6 +34,7 @@ func TestW2MetadataCannotRelease(t *testing.T) {
 }
 
 func TestW2DestroyWithoutRunCustodyRefuses(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testConfig(t)
 	p := newFakeProxmox()
@@ -180,6 +182,7 @@ func heldCustody(t *testing.T, s *Server, p *fakeProxmox, cfg Config, req StartR
 	}
 }
 func TestW2LostCustodyRepliesReconcileOnce(t *testing.T) {
+	t.Parallel()
 	for _, loss := range []string{"transfer-reply", "receipt-read", "journal-receipt"} {
 		t.Run(loss, func(t *testing.T) {
 			ctx := context.Background()
@@ -240,6 +243,7 @@ func (f *journalLossStorage) Put(ctx context.Context, r CustodyReceipt, src io.R
 	return err
 }
 func TestW2InterruptedTransferRetainsReservation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, f, p, cfg, src, storage, _, req, rec := custodyFixture(t)
 	src.interrupt = true
@@ -262,6 +266,7 @@ func TestW2InterruptedTransferRetainsReservation(t *testing.T) {
 	}
 }
 func TestW2InvalidBundleCannotRelease(t *testing.T) {
+	t.Parallel()
 	for _, variant := range []string{"corrupt", "truncated", "unimportable", "missing-base", "wrong-result", "wrong-binding", "missing-bytes"} {
 		t.Run(variant, func(t *testing.T) {
 			ctx := context.Background()
@@ -315,6 +320,7 @@ func TestW2InvalidBundleCannotRelease(t *testing.T) {
 	}
 }
 func TestW2RevalidatesBytesBeforeDestroy(t *testing.T) {
+	t.Parallel()
 	for _, variant := range []string{"corrupt", "truncate", "remove", "receipt"} {
 		t.Run(variant, func(t *testing.T) {
 			ctx := context.Background()
@@ -356,6 +362,7 @@ func TestW2RevalidatesBytesBeforeDestroy(t *testing.T) {
 }
 
 func TestW2DestroyKeepsOriginalUPID(t *testing.T) {
+	t.Parallel()
 	for _, variant := range []string{"delayed-task", "lost-reply", "foreign-receipt", "missing-custody"} {
 		t.Run(variant, func(t *testing.T) {
 			ctx := context.Background()
@@ -431,6 +438,7 @@ func TestW2DestroyKeepsOriginalUPID(t *testing.T) {
 }
 
 func TestW2ConcurrentCollectorsTransferOnce(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, f, p, cfg, src, storage, _, _, rec := custodyFixture(t)
 	errors := make(chan error, 2)
@@ -453,6 +461,7 @@ func TestW2ConcurrentCollectorsTransferOnce(t *testing.T) {
 	}
 }
 func TestW2BoundedStorageRejectsOversizeAndChangedKey(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, _, p, cfg, src, storage, _, req, rec := custodyFixture(t)
 	src.receipt.Size = resultcustody.MaxBundleSize + 1
@@ -472,6 +481,7 @@ func TestW2BoundedStorageRejectsOversizeAndChangedKey(t *testing.T) {
 // Exit inside the actual filesystem writer after a partial write, bypassing
 // Close/defer. The parent collector must keep UNKNOWN across its own restart.
 func TestW2CollectorProcessCrash(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, f, p, cfg, src, storage, root, req, rec := custodyFixture(t)
 	f.Storage = &crashCustody{Storage: storage, root: root}
@@ -512,6 +522,7 @@ func (f *crashCustody) Put(ctx context.Context, r CustodyReceipt, src io.Reader)
 	return cmd.Run()
 }
 func TestW2CollectorCrashHelper(t *testing.T) {
+	t.Parallel()
 	root := os.Getenv("W2_CRASH_ROOT")
 	if root == "" {
 		return

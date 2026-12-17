@@ -12,6 +12,7 @@ import (
 const testCommitSHA = "0123456789abcdef0123456789abcdef01234567"
 
 func TestRecordGitRefRequiresOwnedAttemptAndStrictCommitSHA(t *testing.T) {
+	t.Parallel()
 	s := openGitRefStore(t)
 	ctx := context.Background()
 	_, _, err := s.CreateTask(ctx, domain.NewTask("task-1", "owner/repo", "main", "change", "request-1"))
@@ -34,6 +35,7 @@ func TestRecordGitRefRequiresOwnedAttemptAndStrictCommitSHA(t *testing.T) {
 }
 
 func TestRecordGitRefIsIdempotentForBindingButRejectsConflicts(t *testing.T) {
+	t.Parallel()
 	s := openGitRefStore(t)
 	ctx := context.Background()
 	createGitRefFixture(t, s, "task-1", "request-1")
@@ -59,6 +61,7 @@ func TestRecordGitRefIsIdempotentForBindingButRejectsConflicts(t *testing.T) {
 }
 
 func TestRecordGitRefDoesNotOverwriteAnotherAttempt(t *testing.T) {
+	t.Parallel()
 	s := openGitRefStore(t)
 	ctx := context.Background()
 	createGitRefFixture(t, s, "task-1", "request-1")

@@ -67,6 +67,7 @@ func (f *profileSSH) CollectRun(ctx context.Context, id, key string) (CollectRes
 }
 
 func TestW4ProfileToolsDoNotWriteBackends(t *testing.T) {
+	t.Parallel()
 	arguments := map[string]string{
 		"list_workers":     `{}`,
 		"get_worker":       `{"vmid":3000}`,
@@ -118,6 +119,7 @@ func TestW4ProfileToolsDoNotWriteBackends(t *testing.T) {
 }
 
 func TestW4RunnerProfileContinuesOriginalCreate(t *testing.T) {
+	t.Parallel()
 	if !contains(profileIncludedTools(t, "runner"), "reconcile_worker") {
 		t.Fatal("runner must retain worker continuation authority")
 	}
@@ -138,6 +140,7 @@ func TestW4RunnerProfileContinuesOriginalCreate(t *testing.T) {
 }
 
 func TestW4ProfileSuccessfulReadsDoNotWriteBackends(t *testing.T) {
+	t.Parallel()
 	// Exercise successful reads and custody refusal for collect_run: a missing run
 	// alone would not detect accidental use of the SSH export method.
 	for _, profile := range []string{"planner", "scheduler"} {

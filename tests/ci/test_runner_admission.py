@@ -1128,8 +1128,10 @@ def admission_mutant(target):
 
 class AdmissionMutations(AdmissionTestCase):
     def test_admission_safety_mutants(self):
-        with multiprocessing.get_context('spawn').Pool(hardening.contract_pool_size(1)) as pool:
+        with multiprocessing.get_context('spawn').Pool(hardening.contract_pool_size()) as pool:
             results = pool.map_async(admission_mutant, ADMISSION_MUTANTS).get(timeout=hardening.POOL_TIMEOUT)
+            pool.close()
+            pool.join()
         self.assertEqual(len(results), len(ADMISSION_MUTANTS))
         for name, syntax, failures, errors in results:
             with self.subTest(mutant=name):
@@ -3204,10 +3206,12 @@ class AdmissionExceptionDiagnostics(AdmissionTestCase):
         overlap = next(item for item in ADMISSION_MUTANTS if item[0] == 'failure-lock-overlap')
         _, source, anchor, _, suite, method = overlap
         target = ('comment-only', source, anchor, anchor + '  # diagnostic control', suite, method)
-        with multiprocessing.get_context('spawn').Pool(hardening.contract_pool_size(1)) as pool:
+        with multiprocessing.get_context('spawn').Pool(hardening.contract_pool_size()) as pool:
             healthy = pool.apply_async(admission_mutant, (target,)).get(timeout=hardening.POOL_TIMEOUT)
             broken = pool.apply_async(admission_mutant_with_failure_unit_read_error, (target,)).get(
                 timeout=hardening.POOL_TIMEOUT)
+            pool.close()
+            pool.join()
 
         for probe, worker_result, expected, diagnostic in (
                 ('healthy', healthy, ('comment-only', '', 0, 0), 'surviving admission mutant'),

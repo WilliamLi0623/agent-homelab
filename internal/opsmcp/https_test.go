@@ -51,6 +51,7 @@ var acceptedProxmoxURLs = []string{
 }
 
 func TestN01LoadConfigRequiresHTTPS(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	env := map[string]string{
 		"HOMELAB_OPS_MCP_PVE_NODE":            "pve-node",
@@ -101,6 +102,7 @@ func n01Response(r *http.Request, status int, headers http.Header) *http.Respons
 }
 
 func TestN01ProxmoxTransportRequiresHTTPS(t *testing.T) {
+	t.Parallel()
 	for _, tc := range refusedProxmoxURLs {
 		for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodDelete} {
 			t.Run(tc.name+"/"+method, func(t *testing.T) {
@@ -130,6 +132,7 @@ func TestN01ProxmoxTransportRequiresHTTPS(t *testing.T) {
 }
 
 func TestN01ProxmoxTransportAcceptsHTTPS(t *testing.T) {
+	t.Parallel()
 	for _, base := range acceptedProxmoxURLs {
 		t.Run(base, func(t *testing.T) {
 			calls := 0
@@ -152,6 +155,7 @@ func TestN01ProxmoxTransportAcceptsHTTPS(t *testing.T) {
 }
 
 func TestN01ProxmoxRedirectsNeverForwardCredentials(t *testing.T) {
+	t.Parallel()
 	targets := []string{
 		"/redirected", "https://pve-node.example.invalid/redirected",
 		"https://other.example.invalid/redirected", "http://pve-node.example.invalid/redirected",

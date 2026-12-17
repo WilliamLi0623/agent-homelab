@@ -46,6 +46,7 @@ func revivalRows(t *testing.T, db *sql.DB, query string) string {
 // must preserve every identity, occurrence and already consumed nonce and must
 // not infer what operation the old UNKNOWN rows represented.
 func TestRevivalMigration23PreservesTenFiveThreeLegacyUnknownRows(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "legacy19.sqlite")
 	raw := buildSchema19Database(t, path)
