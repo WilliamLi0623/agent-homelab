@@ -724,7 +724,7 @@ sys.exit(run.run_ci_shard(0))
                 nested.write_text('import unittest\nclass Unassigned(unittest.TestCase):\n'
                                   '    def test_fail(self): self.fail("nested test was executed")\n')
                 label = {'ci': 'Test ci contracts (shard 1)', 'profiles': 'Test profiles contracts',
-                         'provisioning': 'Test provisioning contracts', 'contracts': 'Test recovery contracts'}[directory]
+                         'provisioning': 'Test provisioning contracts (shard 1)', 'contracts': 'Test recovery contracts'}[directory]
                 wrapper = '''import importlib.util, sys
 spec = importlib.util.spec_from_file_location('contracts_runner', sys.argv[1])
 run = importlib.util.module_from_spec(spec)
@@ -765,6 +765,11 @@ class ContractShards(unittest.TestCase):
             for group in run.CI_SHARDS:
                 for name in group:
                     (directory / (name + '.py')).touch()
+            prov_dir = root / 'tests/provisioning'
+            prov_dir.mkdir(parents=True)
+            for group in run.PROVISIONING_SHARDS:
+                for name in group:
+                    (prov_dir / (name + '.py')).touch()
             for suite, modules in run.SUITE_MODULES.items():
                 other = root / 'tests' / suite
                 other.mkdir()

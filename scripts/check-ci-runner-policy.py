@@ -411,8 +411,9 @@ NODE_VERSION = "22.23.3"
 SHELL = '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
 SUBMITTED_REF = '${{ github.event.pull_request.head.sha || github.sha }}'
 HEAVY_IF = "needs.scope.outputs.full != 'false'"
-GO_TEST_SHARDS = ["1", "2", "3"]
-PYTHON_GROUPS = ["1", "2", "3", "4"]
+GO_TEST_SHARDS = ["1", "2", "3", "4"]
+RACE_SHARDS = ["1", "2", "3"]
+PYTHON_GROUPS = ["1", "2", "3", "4", "5", "6"]
 
 
 def after(step):
@@ -633,14 +634,19 @@ PARSER_SCRIPT = '''python3 -m venv "$RUNNER_TEMP/wp9-python"
 "$RUNNER_TEMP/wp9-python/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r tests/requirements.txt'''
 
 GO_TEST_SCRIPT = r'''umask 022
-# Measured package groups. The last shard runs every package not listed here,
+# Measured package groups. Shards 1-2 split internal/store with complementary
+# top-level test patterns; the last shard runs every package not listed here,
 # so a new package is always tested; a listed package must still exist.
 groups=(
   'internal/store'
+  'internal/store'
   'internal/orchestrator internal/sessionruntime'
 )
+pattern='.'
 case "$SHARD" in
-  1|2|3) ;;
+  1) pattern='^.*[A-Ma-m0-4_]$' ;;
+  2) pattern='^.*[^A-Ma-m0-4_]$' ;;
+  3|4) ;;
   *) exit 1 ;;
 esac
 module=$(go list -m)
@@ -650,7 +656,10 @@ listed=' '
 for group in "${groups[@]}"; do
   for relative in $group; do
     printf '%s\n' "${packages[@]}" | grep -qxF -- "$module/$relative" || exit 1
-    listed+="$module/$relative "
+    case "$listed" in
+      *" $module/$relative "*) ;;
+      *) listed+="$module/$relative " ;;
+    esac
   done
 done
 selected=()
@@ -667,7 +676,15 @@ else
   done
 fi
 [ "${#selected[@]}" -gt 0 ] || exit 1
-go test -p 4 -count=1 -timeout=25m "${selected[@]}"'''
+go test -p 4 -run "$pattern" -count=1 -timeout=25m "${selected[@]}"'''
+
+RACE_SCRIPT = r'''case "$SHARD" in
+  1) packages=(./internal/opsmcp); pattern='^.*[A-Sa-s0-4_]$' ;;
+  2) packages=(./internal/opsmcp); pattern='^.*[^A-Sa-s0-4_]$' ;;
+  3) packages=(./cmd/homelab-ops-mcp ./internal/responsesbridge ./cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score); pattern='.' ;;
+  *) exit 1 ;;
+esac
+go test -race -run "$pattern" "${packages[@]}" -count=1 -timeout=30m'''
 
 UMASK_PACKAGES = ('./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge '
                   './cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score')
@@ -811,11 +828,12 @@ CI_WORKFLOW = {
              "if": after("openssh"), "env": {"SHARD": "${{ matrix.shard }}"}, "shell": SHELL,
              "run": GO_TEST_SCRIPT}],
             strategy={"fail-fast": "false", "matrix": {"shard": GO_TEST_SHARDS}}),
-        "race": heavy("Go race detector (ops, bridge and scorer packages)", "50", [
+        "race": heavy("Go race detector (shard ${{ matrix.shard }})", "50", [
             checkout(), policy(), setup_go(), openssh(),
             {"name": "Run bounded ops, bridge and scorer race suite", "id": "race", "timeout-minutes": "35",
-             "if": after("openssh"), "shell": SHELL,
-             "run": "go test -race " + UMASK_PACKAGES + " -count=1 -timeout=30m"}]),
+             "if": after("openssh"), "env": {"SHARD": "${{ matrix.shard }}"}, "shell": SHELL,
+             "run": RACE_SCRIPT}],
+            strategy={"fail-fast": "false", "matrix": {"shard": RACE_SHARDS}}),
         "python": heavy("Python and offline contracts (group ${{ matrix.group }})", "60", [
             checkout(), policy(), setup_go(), parser(),
             {"name": "Test contract group", "id": "python_contracts", "timeout-minutes": "40",
@@ -927,7 +945,7 @@ def check_file(path):
 
 # Hash pins the complete launcher: selection, grouping, concurrency,
 # environment, waiting and failure propagation need the same review as ci.yml.
-PYTHON_CONTRACTS_SHA256 = '9022960361ad56b9e4ca98a09f193c3af1909a01e9c5bff8a0168f2b52187620'
+PYTHON_CONTRACTS_SHA256 = '3891352a3fcc6d5a76a0d46748ed2f0870b7d4e6d3a0690f3d4cf7b1f56a1c42'
 
 
 def check_python_contracts(root):
@@ -942,12 +960,16 @@ def check_python_contracts(root):
     literals = {node.targets[0].id: ast.literal_eval(node.value)
                 for node in ast.parse(source).body if isinstance(node, ast.Assign)
                 and isinstance(node.targets[0], ast.Name)
-                and node.targets[0].id in ('CI_SHARDS', 'SUITE_MODULES', 'CI_GROUPS')}
+                and node.targets[0].id in ('CI_SHARDS', 'PROVISIONING_SHARDS', 'SUITE_MODULES', 'CI_GROUPS')}
     groups = literals['CI_SHARDS']
-    inventories = {'ci': tuple(name for group in groups for name in group), **literals['SUITE_MODULES']}
+    prov_groups = literals['PROVISIONING_SHARDS']
+    inventories = {'ci': tuple(name for group in groups for name in group),
+                   'provisioning': tuple(name for group in prov_groups for name in group),
+                   **literals['SUITE_MODULES']}
     require(set(inventories) == {'ci', 'profiles', 'provisioning', 'contracts'},
             'contract suite inventory is incomplete')
     require(bool(groups) and all(groups), 'CI partition must contain nonempty shards')
+    require(bool(prov_groups) and all(prov_groups), 'provisioning partition must contain nonempty shards')
     for suite, names in inventories.items():
         modules = [name.replace('.', '/') + '.py' for name in names]
         directory = root / 'tests' / suite
