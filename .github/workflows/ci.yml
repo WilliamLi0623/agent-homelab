@@ -531,14 +531,19 @@ jobs:
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: |
           umask 022
-          # Measured package groups. The last shard runs every package not listed here,
+          # Measured package groups. Shards 1-2 split internal/store with complementary
+          # top-level test patterns; the last shard runs every package not listed here,
           # so a new package is always tested; a listed package must still exist.
           groups=(
             'internal/store'
+            'internal/store'
             'internal/orchestrator internal/sessionruntime'
           )
+          pattern='.'
           case "$SHARD" in
-            1|2|3) ;;
+            1) pattern='^.*[A-Ma-m0-4_]$' ;;
+            2) pattern='^.*[^A-Ma-m0-4_]$' ;;
+            3|4) ;;
             *) exit 1 ;;
           esac
           module=$(go list -m)
@@ -548,7 +553,10 @@ jobs:
           for group in "${groups[@]}"; do
             for relative in $group; do
               printf '%s\n' "${packages[@]}" | grep -qxF -- "$module/$relative" || exit 1
-              listed+="$module/$relative "
+              case "$listed" in
+                *" $module/$relative "*) ;;
+                *) listed+="$module/$relative " ;;
+              esac
             done
           done
           selected=()
@@ -565,7 +573,7 @@ jobs:
             done
           fi
           [ "${#selected[@]}" -gt 0 ] || exit 1
-          go test -p 4 -count=1 -timeout=25m "${selected[@]}"
+          go test -p 4 -run "$pattern" -count=1 -timeout=25m "${selected[@]}"
     strategy:
       fail-fast: false
       matrix:
@@ -573,8 +581,9 @@ jobs:
           - '1'
           - '2'
           - '3'
+          - '4'
   race:
-    name: 'Go race detector (ops, bridge and scorer packages)'
+    name: 'Go race detector (shard ${{ matrix.shard }})'
     needs: 'scope'
     if: 'needs.scope.outputs.full != ''false'''
     runs-on: 'ubuntu-24.04'
@@ -664,8 +673,24 @@ jobs:
         id: 'race'
         timeout-minutes: 35
         if: '!cancelled() && steps.openssh.outcome == ''success'''
+        env:
+          SHARD: '${{ matrix.shard }}'
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        run: 'go test -race ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge ./cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 -timeout=30m'
+        run: |
+          case "$SHARD" in
+            1) packages=(./internal/opsmcp); pattern='^.*[A-Sa-s0-4_]$' ;;
+            2) packages=(./internal/opsmcp); pattern='^.*[^A-Sa-s0-4_]$' ;;
+            3) packages=(./cmd/homelab-ops-mcp ./internal/responsesbridge ./cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score); pattern='.' ;;
+            *) exit 1 ;;
+          esac
+          go test -race -run "$pattern" "${packages[@]}" -count=1 -timeout=30m
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - '1'
+          - '2'
+          - '3'
   python:
     name: 'Python and offline contracts (group ${{ matrix.group }})'
     needs: 'scope'
@@ -715,6 +740,8 @@ jobs:
           - '2'
           - '3'
           - '4'
+          - '5'
+          - '6'
   # The single required status check; it never needs a checkout.
   required:
     name: 'CI required result'

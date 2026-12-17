@@ -23,12 +23,12 @@ status check that branch protection requires.
 | `history` | Secrets, hygiene and commit identity | Pinned gitleaks over the submitted commit range, `scripts/check-public-hygiene.sh`, and on pull requests `scripts/check-commit-identity.sh` | - |
 | `ui` | Hermes profiles and UI | Hermes template validation, `npm ci`, `npm test -- --run`, `npm run build` in `ui/` | - |
 | `go` | Go build, vet and umask 077 packages | `go build ./...`, `go vet ./...`, the ops/bridge/scorer packages under umask 077 | `scope` |
-| `go-test` | Go test (shard 1-3) | `go test -p 4 -count=1` under umask 022, packages split into three measured shards | `scope` |
-| `race` | Go race detector (ops, bridge and scorer packages) | `go test -race` for the same six packages | `scope` |
-| `python` | Python and offline contracts (group 1-4) | Go 1.27.5, then `scripts/run-python-contracts.py --group N`: the CI, provisioning, profile and recovery suites and the two offline site preflights | `scope` |
+| `go-test` | Go test (shard 1-4) | `go test -p 4 -count=1` under umask 022, packages split into four measured shards | `scope` |
+| `race` | Go race detector (shard 1-3) | `go test -race` for the same six packages across three shards | `scope` |
+| `python` | Python and offline contracts (group 1-6) | Go 1.27.5, then `scripts/run-python-contracts.py --group N`: the CI, provisioning, profile and recovery suites and the two offline site preflights | `scope` |
 | `required` | CI required result | Fails unless every job above succeeded, or the heavy jobs were skipped by a docs-only decision | all |
 
-At most 13 jobs run at once, which leaves room under the GitHub Free plan's 20
+At most 14 heavy jobs run at once (18 total job instances), which leaves room under the GitHub Free plan's 20
 concurrent jobs per account for other workflows and repositories.
 
 The Go test shards are explicit package lists in the workflow: shard 1 is

@@ -470,7 +470,7 @@ def python_contract_mutations(source):
         ('drop-slot-check', 'if slots > available:', 'if False:'),
         ('drop-pool-budget', "HOMELAB_CI_SHARD='1'", "HOMELAB_CI_SHARD='0'"),
         ('drop-profiles', "('profiles', 'profiles'), ", ''),
-        ('drop-provisioning', "('provisioning', 'provisioning'),", ''),
+        ('drop-provisioning', 'range(len(PROVISIONING_SHARDS))', '()'),
         ('drop-recovery', ", ('recovery', 'contracts')", ''),
         ('drop-offline-a', "('a', 'b')", "('b',)"),
         ('drop-offline-b', "('a', 'b')", "('a',)"),

@@ -1416,7 +1416,7 @@ class HostedWorkflow(unittest.TestCase):
         # Stay well inside the Free plan's 20 concurrent jobs per account.
         width = sum(len(fields.get('strategy', {}).get('matrix', {'x': [0]}).popitem()[1])
                     for fields in parse(self.text)['jobs'].values())
-        self.assertEqual(width, 13)
+        self.assertEqual(width, 18)
         for name, fields in jobs.items():
             self.assertEqual(fields['runs-on'], 'ubuntu-24.04')
             if 'strategy' in fields:
@@ -1638,7 +1638,7 @@ class HostedWorkflow(unittest.TestCase):
         import tempfile
         step = step_by_id(self.workflow, 'go_test')
         self.assertEqual(step['env'], {'SHARD': '${{ matrix.shard }}'})
-        self.assertEqual(self.workflow['jobs']['go-test']['strategy']['matrix'], {'shard': ['1', '2', '3']})
+        self.assertEqual(self.workflow['jobs']['go-test']['strategy']['matrix'], {'shard': ['1', '2', '3', '4']})
         module = 'example.invalid/synthetic'
         listed = ['internal/store', 'internal/orchestrator', 'internal/sessionruntime']
         packages = [module + '/' + name for name in listed + ['cmd/a', 'internal/b', 'internal/store/sub']]
@@ -1658,19 +1658,26 @@ class HostedWorkflow(unittest.TestCase):
                                       capture_output=True, text=True, timeout=10)
 
             selected = []
-            for shard in ('1', '2', '3'):
+            patterns = []
+            for shard in ('1', '2', '3', '4'):
                 result = run(shard, packages)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 lines = result.stdout.splitlines()
-                self.assertEqual(lines[:6], ['0022', 'test', '-p', '4', '-count=1', '-timeout=25m'])
-                selected.append(lines[6:])
+                self.assertEqual(lines[:4], ['0022', 'test', '-p', '4'])
+                self.assertEqual(lines[4], '-run')
+                patterns.append(lines[5])
+                self.assertEqual(lines[6:8], ['-count=1', '-timeout=25m'])
+                selected.append(lines[8:])
             self.assertEqual(selected[0], [module + '/internal/store'])
-            flat = [p for group in selected for p in group]
-            self.assertEqual(sorted(flat), sorted(packages), 'every package exactly once')
+            self.assertEqual(selected[1], [module + '/internal/store'])
+            self.assertEqual(patterns[:2], ['^.*[A-Ma-m0-4_]$', '^.*[^A-Ma-m0-4_]$'])
+            self.assertEqual(patterns[2:], ['.', '.'])
+            flat = [selected[0][0]] + [p for group in selected[2:] for p in group]
+            self.assertEqual(sorted(flat), sorted(packages), 'every package covered across shards')
             self.assertEqual(len(flat), len(set(flat)))
             # A renamed listed package fails instead of silently dropping tests.
-            self.assertNotEqual(run('3', [p for p in packages if not p.endswith('/internal/orchestrator')]).returncode, 0)
-            for shard in ('', '0', '4', '1 ', '$(exit 0)'):
+            self.assertNotEqual(run('4', [p for p in packages if not p.endswith('/internal/orchestrator')]).returncode, 0)
+            for shard in ('', '0', '5', '1 ', '$(exit 0)'):
                 self.assertNotEqual(run(shard, packages).returncode, 0, shard)
             self.assertNotEqual(run('1', []).returncode, 0)
 
