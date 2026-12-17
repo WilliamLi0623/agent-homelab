@@ -73,7 +73,7 @@ and force-push the branch of your fork.
 
 Signed commits are welcome but not required from outside contributors, and no
 Developer Certificate of Origin sign-off is required. By opening a pull request you
-agree that your contribution is licensed under the repository's [Apache License, Version 2.0](LICENSE).
+agree that your contribution is dual-licensed under both the [Apache License, Version 2.0](LICENSE) and the [MIT License](LICENSE-MIT), without any additional terms or conditions.
 
 ## Credentials and private data
 
