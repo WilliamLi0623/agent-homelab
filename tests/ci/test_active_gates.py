@@ -20,13 +20,13 @@ ORDINARY = 'go test ' + ' '.join(PACKAGES) + ' -count=1 -timeout=10m'
 
 class ActiveGates(unittest.TestCase):
     def setUp(self):
-        self.workflow = parse((ROOT / '.github/workflows/ci.yml').read_text())
+        self.workflow = parse((ROOT / '.github/workflows/verify.yml').read_text())
 
     def run_openssh_check(self, root, trusted, workspace, path, resolver=None):
         step = step_by_id(self.workflow, 'openssh')
-        self.assertEqual(step['name'], 'Check OpenSSH test dependencies')
+        self.assertEqual(step['name'], 'Verify system OpenSSH')
         self.assertEqual(step['shell'], '/bin/bash --noprofile --norc -p -e -o pipefail {0}')
-        self.assertEqual(self.workflow['jobs']['go']['timeout-minutes'], '45')
+        self.assertEqual(self.workflow['jobs']['go-build']['timeout-minutes'], '45')
         # Render only the fixed tool directory; the absolute system resolver
         # stays unchanged. Use the exact fresh shell entry, with a script file.
         script = root / 'presence.sh'
@@ -288,7 +288,7 @@ class ActiveGates(unittest.TestCase):
                     POLICY.check(candidate)
 
     def test_race_names_its_executed_scope(self):
-        self.assertEqual(step_by_id(self.workflow, 'race')['name'], 'Run bounded ops, bridge and scorer race suite')
+        self.assertEqual(step_by_id(self.workflow, 'race')['name'], 'Run Go race shard')
         self.assertEqual(step_by_id(self.workflow, 'race')['run'].strip(), RACE)
         for package in PACKAGES:
             self.assertIn(package, RACE)
@@ -358,12 +358,12 @@ class ActiveGates(unittest.TestCase):
                         self.assertNotIn('if', steps[index + 1])
 
     def test_ui_working_directory_does_not_apply_to_policy_check(self):
-        steps = self.workflow['jobs']['ui']['steps']
+        steps = self.workflow['jobs']['web-ui']['steps']
         self.assertNotIn('working-directory', steps[1])
         self.assertEqual([s['working-directory'] for s in steps if s.get('run', '').startswith('npm ')], ['ui'] * 3)
         for directory in ('.', 'ui', '/tmp'):
             candidate = copy.deepcopy(self.workflow)
-            candidate['jobs']['ui']['steps'][1]['working-directory'] = directory
+            candidate['jobs']['web-ui']['steps'][1]['working-directory'] = directory
             with self.assertRaises(POLICY.PolicyError): POLICY.check(candidate)
 
     def test_jobs_cannot_lose_guards_needs_or_required_results(self):
@@ -381,7 +381,7 @@ class ActiveGates(unittest.TestCase):
                     with self.subTest(job=job, step=step['id']), self.assertRaises(POLICY.PolicyError):
                         POLICY.check(candidate)
         candidate = copy.deepcopy(self.workflow)
-        candidate['jobs']['required']['needs'].remove('race')
+        candidate['jobs']['merge-gate']['needs'].remove('go-race')
         with self.assertRaises(POLICY.PolicyError):
             POLICY.check(candidate)
 

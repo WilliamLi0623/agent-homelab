@@ -9,7 +9,7 @@ sys.dont_write_bytecode = True
 SPEC = importlib.util.spec_from_file_location("ci_policy", ROOT / "scripts/check-ci-runner-policy.py")
 POLICY = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(POLICY)
-HOSTED = ROOT / '.github/workflows/ci.yml'
+HOSTED = ROOT / '.github/workflows/verify.yml'
 PRESERVED = ROOT / 'deploy/runner/workflows/ci.yml'
 MANUAL = ROOT / 'deploy/runner/workflows/runner-reset-acceptance.yml'
 
@@ -133,7 +133,7 @@ class PolicyRegressionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp) / '.github/workflows'
             directory.mkdir(parents=True)
-            main = directory / 'ci.yml'
+            main = directory / 'verify.yml'
             main.write_text(baseline)
             for suffix in ('.yml', '.yaml'):
                 other = directory / ('other' + suffix)
@@ -411,7 +411,7 @@ class WorkflowPolicyTests(unittest.TestCase):
 
             # History checks read the submitted head; build jobs use the merge.
             hosted = parse(HOSTED.read_text())['jobs']
-            jobs = {'light': hosted['history'], 'event': hosted['ui']}
+            jobs = {'light': hosted['tree-hygiene'], 'event': hosted['web-ui']}
             event_steps = jobs['event']['steps']
             build = next(step for step in event_steps if step.get('run') == 'npm run build')
             # Stand in for npm dispatch so the Python suite needs no Node install.
@@ -528,7 +528,7 @@ class WorkflowPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             workflows = Path(tmp) / '.github/workflows'
             workflows.mkdir(parents=True)
-            path = workflows / 'ci.yml'
+            path = workflows / 'verify.yml'
             path.write_text(HOSTED.read_text())
             POLICY.check_path(path)
             # The preserved self-hosted workflows never belong in .github/workflows.
@@ -754,7 +754,7 @@ class ResetAcceptanceTests(unittest.TestCase):
             root = Path(tmp)
             for name in ('scripts/check-ci-runner-policy.sh', 'scripts/check-ci-runner-policy.py',
                          'scripts/check-ci-runner-policy-self-hosted.py',
-                         'scripts/run-python-contracts.py', 'tests/requirements.txt', '.github/workflows/ci.yml',
+                         'scripts/run-python-contracts.py', 'tests/requirements.txt', '.github/workflows/verify.yml',
                          'deploy/runner/workflows/ci.yml', 'deploy/runner/workflows/runner-reset-acceptance.yml',
                          'deploy/runner/workflows/README.md'):
                 target = root / name
@@ -770,7 +770,7 @@ class ResetAcceptanceTests(unittest.TestCase):
             wrapper = root / 'scripts/check-ci-runner-policy.sh'
             workflows = root / '.github/workflows'
             preserved = root / 'deploy/runner/workflows'
-            hosted = workflows / 'ci.yml'
+            hosted = workflows / 'verify.yml'
             main, manual = preserved / 'ci.yml', preserved / self.path.name
 
             def cli(*args, accepted):
@@ -873,7 +873,7 @@ class ResetAcceptanceTests(unittest.TestCase):
             main.write_text(content)
             cli(accepted=True)
             # A preserved file copied into .github/workflows is refused there.
-            (workflows / 'ci.yml').write_text(content)
+            (workflows / 'verify.yml').write_text(content)
             cli(accepted=False)
 
     def execute(self, workspace, cache, summary, phase='first', markers='', background=False, **overrides):
@@ -1335,7 +1335,7 @@ class HostedWorkflow(unittest.TestCase):
             with self.subTest(job=name):
                 self.assertTrue(setups and setups[0] < uses_tests[0])
                 self.assertEqual(steps[setups[0]]['with']['go-version'], POLICY.GO_VERSION)
-        self.assertEqual(sorted(runners), ['go', 'go-test', 'python', 'race'])
+        self.assertEqual(sorted(runners), ['go-build', 'go-race', 'go-unit', 'offline-contracts'])
         self.assertEqual(self.workflow['env']['GOTOOLCHAIN'], 'local')
 
     def test_whitespace_around_a_condition_is_refused_in_both_modes(self):
@@ -1400,19 +1400,19 @@ class HostedWorkflow(unittest.TestCase):
 
     def test_job_graph_and_single_required_check(self):
         jobs = self.workflow['jobs']
-        self.assertEqual(set(jobs), set(POLICY.JOB_IDS) | {'required'})
-        required = jobs['required']
-        self.assertEqual(required['name'], 'CI required result')
+        self.assertEqual(set(jobs), set(POLICY.JOB_IDS) | {'merge-gate'})
+        required = jobs['merge-gate']
+        self.assertEqual(required['name'], 'Merge Gate')
         self.assertEqual(required['if'], 'always()')
         self.assertEqual(required['needs'], list(POLICY.JOB_IDS))
         self.assertEqual([s.get('uses') for s in required['steps']], [None])
-        for name in ('scope', 'history', 'ui'):
+        for name in ('change-scope', 'tree-hygiene', 'web-ui'):
             self.assertNotIn('needs', jobs[name])
             self.assertNotIn('if', jobs[name])
-        for name in ('go', 'go-test', 'race', 'python'):
+        for name in ('go-build', 'go-unit', 'go-race', 'offline-contracts'):
             self.assertEqual((jobs[name]['needs'], jobs[name]['if']),
-                             ('scope', "needs.scope.outputs.full != 'false'"))
-        self.assertEqual(jobs['scope']['outputs'], {'full': '${{ steps.decide.outputs.full }}'})
+                             ('change-scope', "needs.change-scope.outputs.full != 'false'"))
+        self.assertEqual(jobs['change-scope']['outputs'], {'full': '${{ steps.decide.outputs.full }}'})
         # Stay well inside the Free plan's 20 concurrent jobs per account.
         width = sum(len(fields.get('strategy', {}).get('matrix', {'x': [0]}).popitem()[1])
                     for fields in parse(self.text)['jobs'].values())
@@ -1472,13 +1472,13 @@ class HostedWorkflow(unittest.TestCase):
         import os
         import shlex
         import subprocess
-        step = self.workflow['jobs']['required']['steps'][0]
-        names = {'SCOPE', 'HISTORY', 'UI', 'GO', 'GO_TEST', 'RACE', 'PYTHON'}
+        step = self.workflow['jobs']['merge-gate']['steps'][0]
+        names = {'CHANGE_SCOPE', 'TREE_HYGIENE', 'WEB_UI', 'GO_BUILD', 'GO_UNIT', 'GO_RACE', 'OFFLINE_CONTRACTS'}
         self.assertEqual(set(step['env']), names | {'FULL'})
         for name in names:
-            job = {'GO_TEST': 'go-test'}.get(name, name.lower())
+            job = name.lower().replace('_', '-')
             self.assertEqual(step['env'][name], '${{ needs.' + job + '.result }}')
-        heavy = {'GO', 'GO_TEST', 'RACE', 'PYTHON'}
+        heavy = {'GO_BUILD', 'GO_UNIT', 'GO_RACE', 'OFFLINE_CONTRACTS'}
 
         def run(env):
             return subprocess.run(shlex.split(step['shell'])[:-1] + ['-c', step['run']],
@@ -1503,7 +1503,7 @@ class HostedWorkflow(unittest.TestCase):
             self.assertNotEqual(run(skipped | {'FULL': full}), 0)
             self.assertNotEqual(run(dict.fromkeys(names, 'success') | {'FULL': full}), 0)
         # A failed scope job cannot authorize skipping, whatever it printed.
-        self.assertNotEqual(run(skipped | {'FULL': 'false', 'SCOPE': 'failure'}), 0)
+        self.assertNotEqual(run(skipped | {'FULL': 'false', 'CHANGE_SCOPE': 'failure'}), 0)
 
     def mutate(self, change):
         import copy
@@ -1514,16 +1514,16 @@ class HostedWorkflow(unittest.TestCase):
     def test_invariants_reject_each_unsafe_pattern(self):
         from mutation_sweep import yaml
         jobs = lambda w: w['jobs']
-        first = lambda w, job='history': jobs(w)[job]['steps']
+        first = lambda w, job='tree-hygiene': jobs(w)[job]['steps']
         cases = [
-            ('self-hosted', lambda w: jobs(w)['ui'].update({'runs-on': ['self-hosted', 'Linux', 'X64']})),
-            ('self-hosted', lambda w: jobs(w)['ui'].update({'runs-on': "${{ 'self-hosted' }}"})),
+            ('self-hosted', lambda w: jobs(w)['web-ui'].update({'runs-on': ['self-hosted', 'Linux', 'X64']})),
+            ('self-hosted', lambda w: jobs(w)['web-ui'].update({'runs-on': "${{ 'self-hosted' }}"})),
             ('self-hosted', lambda w: first(w)[2].update(name='Mentions Self-Hosted')),
-            ('pinned GitHub-hosted', lambda w: jobs(w)['ui'].update({'runs-on': 'ubuntu-latest'})),
-            ('pinned GitHub-hosted', lambda w: jobs(w)['ui'].update({'runs-on': '${{ vars.CI_RUNNER_LABELS }}'})),
-            ('pinned GitHub-hosted', lambda w: jobs(w)['ui'].update({'runs-on': '${{ matrix.runner }}'})),
-            ('pinned GitHub-hosted', lambda w: jobs(w)['ui'].update({'runs-on': ['ubuntu-24.04']})),
-            ('pinned GitHub-hosted', lambda w: jobs(w)['ui'].update({'runs-on': {'group': 'synthetic'}})),
+            ('pinned GitHub-hosted', lambda w: jobs(w)['web-ui'].update({'runs-on': 'ubuntu-latest'})),
+            ('pinned GitHub-hosted', lambda w: jobs(w)['web-ui'].update({'runs-on': '${{ vars.CI_RUNNER_LABELS }}'})),
+            ('pinned GitHub-hosted', lambda w: jobs(w)['web-ui'].update({'runs-on': '${{ matrix.runner }}'})),
+            ('pinned GitHub-hosted', lambda w: jobs(w)['web-ui'].update({'runs-on': ['ubuntu-24.04']})),
+            ('pinned GitHub-hosted', lambda w: jobs(w)['web-ui'].update({'runs-on': {'group': 'synthetic'}})),
             ('triggers', lambda w: w['on'].update(pull_request_target=None)),
             ('triggers', lambda w: w['on'].update(workflow_run=None)),
             ('triggers', lambda w: w['on'].update(issue_comment=None)),
@@ -1531,12 +1531,12 @@ class HostedWorkflow(unittest.TestCase):
             ('secrets', lambda w: first(w)[3]['env'].update(TOKEN="${{ secrets['SYNTHETIC'] }}")),
             ('secrets', lambda w: first(w)[3]['env'].update(TOKEN='${{ github.token }}')),
             ('secrets', lambda w: first(w)[3]['env'].update(TOKEN="${{ github['token'] }}")),
-            ('reusable workflows', lambda w: jobs(w)['ui'].update(secrets='inherit')),
-            ('reusable workflows', lambda w: jobs(w)['ui'].update(uses='./.github/workflows/other.yml')),
-            ('reusable workflows', lambda w: jobs(w)['ui'].update(container='synthetic')),
-            ('reusable workflows', lambda w: jobs(w)['ui'].update(services={'db': {'image': 'synthetic'}})),
-            ('reusable workflows', lambda w: jobs(w)['ui'].update(environment='synthetic')),
-            ('reusable workflows', lambda w: jobs(w)['ui'].update({'continue-on-error': 'true'})),
+            ('reusable workflows', lambda w: jobs(w)['web-ui'].update(secrets='inherit')),
+            ('reusable workflows', lambda w: jobs(w)['web-ui'].update(uses='./.github/workflows/other.yml')),
+            ('reusable workflows', lambda w: jobs(w)['web-ui'].update(container='synthetic')),
+            ('reusable workflows', lambda w: jobs(w)['web-ui'].update(services={'db': {'image': 'synthetic'}})),
+            ('reusable workflows', lambda w: jobs(w)['web-ui'].update(environment='synthetic')),
+            ('reusable workflows', lambda w: jobs(w)['web-ui'].update({'continue-on-error': 'true'})),
             ('ignore failures', lambda w: first(w)[2].update({'continue-on-error': 'true'})),
             ('full commit SHA', lambda w: first(w)[0].update(uses='actions/checkout@v4')),
             ('full commit SHA', lambda w: first(w)[0].update(uses='synthetic/checkout@' + 'a' * 40)),
@@ -1548,8 +1548,8 @@ class HostedWorkflow(unittest.TestCase):
             ('top-level permissions', lambda w: w['permissions'].update(contents='write')),
             ('top-level permissions', lambda w: w['permissions'].update(actions='read')),
             ('top-level permissions', lambda w: w.pop('permissions')),
-            ('permissions may not exceed', lambda w: jobs(w)['ui'].update(permissions={'contents': 'write'})),
-            ('permissions may not exceed', lambda w: jobs(w)['ui'].update(permissions='write-all')),
+            ('permissions may not exceed', lambda w: jobs(w)['web-ui'].update(permissions={'contents': 'write'})),
+            ('permissions may not exceed', lambda w: jobs(w)['web-ui'].update(permissions='write-all')),
             ('read expression values from env', lambda w: first(w)[4].update(
                 run='echo ${{ github.event.pull_request.title }}')),
             ('read expression values from env', lambda w: first(w)[4].update(run='echo ${{ github.head_ref }}')),
@@ -1561,29 +1561,29 @@ class HostedWorkflow(unittest.TestCase):
             ('concurrency', lambda w: w['concurrency'].update({'cancel-in-progress': 'false'})),
             ('concurrency', lambda w: w['concurrency'].update(group='ci-${{ github.run_id }}')),
             ('concurrency', lambda w: w.pop('concurrency')),
-            ('timeout-minutes', lambda w: jobs(w)['ui'].pop('timeout-minutes')),
-            ('timeout-minutes', lambda w: jobs(w)['ui'].update({'timeout-minutes': '61'})),
-            ('timeout-minutes', lambda w: jobs(w)['ui'].update({'timeout-minutes': '0'})),
-            ('timeout-minutes', lambda w: jobs(w)['ui'].update({'timeout-minutes': '${{ vars.T }}'})),
+            ('timeout-minutes', lambda w: jobs(w)['web-ui'].pop('timeout-minutes')),
+            ('timeout-minutes', lambda w: jobs(w)['web-ui'].update({'timeout-minutes': '61'})),
+            ('timeout-minutes', lambda w: jobs(w)['web-ui'].update({'timeout-minutes': '0'})),
+            ('timeout-minutes', lambda w: jobs(w)['web-ui'].update({'timeout-minutes': '${{ vars.T }}'})),
             ('step timeout', lambda w: first(w)[2].update({'timeout-minutes': '1.5'})),
-            ('explicit -timeout', lambda w: first(w, 'go')[6].update(run='umask 077\ngo test ./internal/opsmcp -count=1')),
-            ('setup-go', lambda w: jobs(w)['python']['steps'].pop(2)),
-            ('setup-go', lambda w: jobs(w)['go']['steps'].pop(2)),
-            ('setup-go', lambda w: jobs(w)['python']['steps'][2]['with'].update({'go-version': '1.27.4'})),
-            ('setup-go', lambda w: jobs(w)['python']['steps'][2]['with'].update({'go-version': '1.25.14'})),
-            ('setup-go', lambda w: jobs(w)['go']['steps'][2]['with'].update({'go-version': '1.24.11'})),
-            ('explicit -timeout', lambda w: first(w, 'race')[4].update(run='go test -race ./... -count=1 # -timeout')),
-            ('explicit -timeout', lambda w: first(w, 'go-test')[4].update(
-                run=first(w, 'go-test')[4]['run'].replace(' -timeout=25m', ''))),
+            ('explicit -timeout', lambda w: first(w, 'go-build')[6].update(run='umask 077\ngo test ./internal/opsmcp -count=1')),
+            ('setup-go', lambda w: jobs(w)['offline-contracts']['steps'].pop(2)),
+            ('setup-go', lambda w: jobs(w)['go-build']['steps'].pop(2)),
+            ('setup-go', lambda w: jobs(w)['offline-contracts']['steps'][2]['with'].update({'go-version': '1.27.4'})),
+            ('setup-go', lambda w: jobs(w)['offline-contracts']['steps'][2]['with'].update({'go-version': '1.25.14'})),
+            ('setup-go', lambda w: jobs(w)['go-build']['steps'][2]['with'].update({'go-version': '1.24.11'})),
+            ('explicit -timeout', lambda w: first(w, 'go-race')[4].update(run='go test -race ./... -count=1 # -timeout')),
+            ('explicit -timeout', lambda w: first(w, 'go-unit')[4].update(
+                run=first(w, 'go-unit')[4]['run'].replace(' -timeout=25m', ''))),
             ('no text around', lambda w: first(w)[2].update({'if': "${{ github.event_name == 'push' }} "})),
             ('no text around', lambda w: first(w)[2].update({'if': "${{ false }} || ${{ true }}"})),
             ('no text around', lambda w: first(w)[2].update({'if': "${{ github.event_name == 'push' }}\n"})),
-            ('no text around', lambda w: jobs(w)['go'].update({'if': "x ${{ github.event_name == 'push' }}"})),
-            ('who opened or triggered', lambda w: jobs(w)['go'].update({'if': "github.actor == 'synthetic'"})),
+            ('no text around', lambda w: jobs(w)['go-build'].update({'if': "x ${{ github.event_name == 'push' }}"})),
+            ('who opened or triggered', lambda w: jobs(w)['go-build'].update({'if': "github.actor == 'synthetic'"})),
             ('who opened or triggered', lambda w: first(w)[2].update({'if': "github.event.pull_request.author_association == 'OWNER'"})),
             ('who opened or triggered', lambda w: first(w)[2].update(
                 {'if': 'github.event.pull_request.head.repo.full_name == github.repository'})),
-            ('who opened or triggered', lambda w: jobs(w)['ui'].update(
+            ('who opened or triggered', lambda w: jobs(w)['web-ui'].update(
                 {'if': "contains(vars.CI_TRUSTED_ACTORS, github.triggering_actor)"})),
         ]
         for message, change in cases:
@@ -1638,7 +1638,7 @@ class HostedWorkflow(unittest.TestCase):
         import tempfile
         step = step_by_id(self.workflow, 'go_test')
         self.assertEqual(step['env'], {'SHARD': '${{ matrix.shard }}'})
-        self.assertEqual(self.workflow['jobs']['go-test']['strategy']['matrix'], {'shard': ['1', '2', '3', '4']})
+        self.assertEqual(self.workflow['jobs']['go-unit']['strategy']['matrix'], {'shard': ['1', '2', '3', '4']})
         module = 'example.invalid/synthetic'
         listed = ['internal/store', 'internal/orchestrator', 'internal/sessionruntime']
         packages = [module + '/' + name for name in listed + ['cmd/a', 'internal/b', 'internal/store/sub']]
@@ -1684,7 +1684,7 @@ class HostedWorkflow(unittest.TestCase):
     def test_python_groups_match_the_contract_runner(self):
         from test_python_contracts import runner
         run = runner()
-        self.assertEqual(self.workflow['jobs']['python']['strategy']['matrix'],
+        self.assertEqual(self.workflow['jobs']['offline-contracts']['strategy']['matrix'],
                          {'group': [str(i + 1) for i in range(len(run.CI_GROUPS))]})
         names = sorted(name for name, _, _ in run.contract_tasks())
         self.assertEqual(sorted(name for group in run.CI_GROUPS for name in group), names)
