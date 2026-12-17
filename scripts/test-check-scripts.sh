@@ -1317,7 +1317,7 @@ out=$(bash "$policy" --self-hosted "$preserved/runner-reset-acceptance.yml" 2>&1
 assert "preserved reset acceptance passes its own contract" '[ "$rc" -eq 0 ]'
 out=$(bash "$policy" "$preserved/ci.yml" 2>&1); rc=$?
 assert "preserved self-hosted CI fails the hosted-only rules" '[ "$rc" -ne 0 ]'
-out=$(bash "$policy" --self-hosted "$here/../.github/workflows/ci.yml" 2>&1); rc=$?
+out=$(bash "$policy" --self-hosted "$here/../.github/workflows/verify.yml" 2>&1); rc=$?
 assert "hosted CI fails the preserved self-hosted contract" '[ "$rc" -ne 0 ]'
 out=$(python3 -m unittest discover -s "$here/../tests/ci" -p test_workflow_policy.py 2>&1); rc=$?
 assert "CI policy regression and mutation tests" '[ "$rc" -eq 0 ]'

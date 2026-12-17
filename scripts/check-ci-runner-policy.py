@@ -410,7 +410,7 @@ GO_VERSION = "1.27.5"
 NODE_VERSION = "22.23.3"
 SHELL = '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
 SUBMITTED_REF = '${{ github.event.pull_request.head.sha || github.sha }}'
-HEAVY_IF = "needs.scope.outputs.full != 'false'"
+HEAVY_IF = "needs.change-scope.outputs.full != 'false'"
 GO_TEST_SHARDS = ["1", "2", "3", "4"]
 RACE_SHARDS = ["1", "2", "3"]
 PYTHON_GROUPS = ["1", "2", "3", "4", "5", "6"]
@@ -679,8 +679,8 @@ fi
 go test -p 4 -run "$pattern" -count=1 -timeout=25m "${selected[@]}"'''
 
 RACE_SCRIPT = r'''case "$SHARD" in
-  1) packages=(./internal/opsmcp); pattern='^.*[A-Sa-s0-4_]$' ;;
-  2) packages=(./internal/opsmcp); pattern='^.*[^A-Sa-s0-4_]$' ;;
+  1) packages=(./internal/opsmcp); pattern='^.*[A-Ra-r0-4_]$' ;;
+  2) packages=(./internal/opsmcp); pattern='^.*[^A-Ra-r0-4_]$' ;;
   3) packages=(./cmd/homelab-ops-mcp ./internal/responsesbridge ./cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score); pattern='.' ;;
   *) exit 1 ;;
 esac
@@ -704,18 +704,18 @@ check() {
   esac
   failed=1
 }
-for name in SCOPE HISTORY UI; do
+for name in CHANGE_SCOPE TREE_HYGIENE WEB_UI; do
   check "$name" "${!name}" no
 done
 # Only an explicit docs-only decision from a successful scope job lets the
 # heavy jobs be skipped; anything else requires all of them to succeed.
 optional=no
-case "$SCOPE:$FULL" in
+case "$CHANGE_SCOPE:$FULL" in
   success:true) ;;
   success:false) optional=yes ;;
   *) printf 'FULL: no valid scope decision\n' >&2; failed=1 ;;
 esac
-for name in GO GO_TEST RACE PYTHON; do
+for name in GO_BUILD GO_UNIT GO_RACE OFFLINE_CONTRACTS; do
   check "$name" "${!name}" "$optional"
 done
 [ "$failed" = 0 ]'''
@@ -731,7 +731,7 @@ def checkout(submitted=False):
 
 
 def policy():
-    return {"name": "Check CI workflow policy", "id": "policy", "timeout-minutes": "3",
+    return {"name": "Verify workflow policy", "id": "policy", "timeout-minutes": "3",
             "shell": SHELL, "run": "/bin/bash -p scripts/check-ci-runner-policy.sh"}
 
 
@@ -742,25 +742,25 @@ def setup_go():
 
 
 def openssh():
-    return {"name": "Check OpenSSH test dependencies", "id": "openssh", "timeout-minutes": "1",
+    return {"name": "Verify system OpenSSH", "id": "openssh", "timeout-minutes": "1",
             "if": after("go_setup"), "shell": SHELL, "run": OPENSSH_SCRIPT}
 
 
 def parser():
-    return {"name": "Install pinned test parser", "id": "parser", "timeout-minutes": "3",
+    return {"name": "Install YAML parser", "id": "parser", "timeout-minutes": "3",
             "if": after("policy"), "shell": SHELL, "run": PARSER_SCRIPT}
 
 
 def heavy(name, timeout, steps, **extra):
-    job = {"name": name, "needs": "scope", "if": HEAVY_IF, "runs-on": RUNNER,
+    job = {"name": name, "needs": "change-scope", "if": HEAVY_IF, "runs-on": RUNNER,
            "timeout-minutes": timeout, "steps": steps}
     job.update(extra)
     return job
 
 
-JOB_IDS = ("scope", "history", "ui", "go", "go-test", "race", "python")
+JOB_IDS = ("change-scope", "tree-hygiene", "web-ui", "go-build", "go-unit", "go-race", "offline-contracts")
 CI_WORKFLOW = {
-    "name": "CI",
+    "name": "Verify",
     "on": {"push": {"branches": ["main"]}, "pull_request": None, "workflow_dispatch": None},
     "permissions": {"contents": "read"},
     "concurrency": {
@@ -768,37 +768,37 @@ CI_WORKFLOW = {
         "cancel-in-progress": PR_CANCEL},
     "env": {"GOFLAGS": "-mod=readonly", "GOTOOLCHAIN": "local"},
     "jobs": {
-        "scope": {
-            "name": "CI scope", "runs-on": RUNNER, "timeout-minutes": "12",
+        "change-scope": {
+            "name": "Change Scope", "runs-on": RUNNER, "timeout-minutes": "12",
             "outputs": {"full": "${{ steps.decide.outputs.full }}"},
             "steps": [
                 checkout(submitted=True), policy(),
-                {"name": "Decide full or light suite", "id": "decide", "timeout-minutes": "3",
+                {"name": "Classify change scope", "id": "decide", "timeout-minutes": "3",
                  "env": {"EVENT_NAME": "${{ github.event_name }}", "BASE_REF": "${{ github.base_ref }}"},
                  "shell": SHELL, "run": SCOPE_SCRIPT}]},
-        "history": {
-            "name": "Secrets, hygiene and commit identity", "runs-on": RUNNER, "timeout-minutes": "25",
+        "tree-hygiene": {
+            "name": "Tree & Commit Hygiene", "runs-on": RUNNER, "timeout-minutes": "25",
             "steps": [
                 checkout(submitted=True), policy(),
-                {"name": "Install pinned secret scanner", "id": "scanner", "timeout-minutes": "3",
+                {"name": "Install gitleaks", "id": "scanner", "timeout-minutes": "3",
                  "if": after("policy"), "shell": SHELL, "run": GITLEAKS_SCRIPT},
-                {"name": "Scan submitted commit range", "id": "scan", "timeout-minutes": "5",
+                {"name": "Scan commit range for secrets", "id": "scan", "timeout-minutes": "5",
                  "if": after("scanner"),
                  "env": {"EVENT_NAME": "${{ github.event_name }}",
                          "PUSH_BEFORE": "${{ github.event.before }}",
                          "BASE_REF": "${{ github.base_ref }}"},
                  "shell": SHELL, "run": SCAN_SCRIPT},
-                {"name": "Check repository public hygiene", "id": "hygiene", "timeout-minutes": "3",
+                {"name": "Check public tree hygiene", "id": "hygiene", "timeout-minutes": "3",
                  "if": after("policy"), "shell": SHELL, "run": "bash scripts/check-public-hygiene.sh"},
-                {"name": "Check pull request commit identity", "id": "identity", "timeout-minutes": "3",
+                {"name": "Check commit identity", "id": "identity", "timeout-minutes": "3",
                  "if": after("policy") + " && github.event_name == 'pull_request'",
                  "env": {"BASE_REF": "${{ github.base_ref }}"},
                  "shell": SHELL, "run": IDENTITY_SCRIPT}]},
-        "ui": {
-            "name": "Hermes profiles and UI", "runs-on": RUNNER, "timeout-minutes": "35",
+        "web-ui": {
+            "name": "Web UI & Templates", "runs-on": RUNNER, "timeout-minutes": "35",
             "steps": [
                 checkout(), policy(), parser(),
-                {"name": "Validate Hermes template structure and synthetic artifacts", "id": "profile",
+                {"name": "Validate Hermes templates", "id": "profile",
                  "timeout-minutes": "2", "if": after("parser"), "shell": SHELL,
                  "run": '"$RUNNER_TEMP/wp9-python/bin/python" tests/profiles/validate_templates.py'},
                 {"uses": SETUP_NODE, "id": "node", "timeout-minutes": "5", "if": after("policy"),
@@ -807,53 +807,53 @@ CI_WORKFLOW = {
                 {"name": "Install UI dependencies", "id": "ui_dependencies", "timeout-minutes": "5",
                  "if": after("node"), "working-directory": "ui", "shell": SHELL,
                  "run": "npm ci --no-audit --no-fund"},
-                {"name": "Test UI", "id": "ui_test", "timeout-minutes": "5",
+                {"name": "Run UI tests", "id": "ui_test", "timeout-minutes": "5",
                  "if": after("ui_dependencies"), "working-directory": "ui", "shell": SHELL,
                  "run": "npm test -- --run"},
-                {"name": "Build UI", "id": "ui_build", "timeout-minutes": "5",
+                {"name": "Build UI bundle", "id": "ui_build", "timeout-minutes": "5",
                  "if": after("ui_dependencies"), "working-directory": "ui", "shell": SHELL,
                  "run": "npm run build"}]},
-        "go": heavy("Go build, vet and umask 077 packages", "45", [
+        "go-build": heavy("Go Build & Vet", "45", [
             checkout(), policy(), setup_go(), openssh(),
-            {"name": "Build", "id": "go_build", "timeout-minutes": "8", "if": after("openssh"),
+            {"name": "Compile Go packages", "id": "go_build", "timeout-minutes": "8", "if": after("openssh"),
              "shell": SHELL, "run": "go build ./..."},
-            {"name": "Vet", "id": "go_vet", "timeout-minutes": "8", "if": after("openssh"),
+            {"name": "Vet Go packages", "id": "go_vet", "timeout-minutes": "8", "if": after("openssh"),
              "shell": SHELL, "run": "go vet ./..."},
-            {"name": "Test supported packages with umask 077", "id": "go_umask", "timeout-minutes": "12",
+            {"name": "Run strict-umask package tests", "id": "go_umask", "timeout-minutes": "12",
              "if": after("openssh"), "shell": SHELL,
              "run": "umask 077\ngo test " + UMASK_PACKAGES + " -count=1 -timeout=10m"}]),
-        "go-test": heavy("Go test (shard ${{ matrix.shard }})", "45", [
+        "go-unit": heavy("Go Unit Suite (${{ matrix.shard }}/4)", "45", [
             checkout(), policy(), setup_go(), openssh(),
-            {"name": "Test package shard with umask 022", "id": "go_test", "timeout-minutes": "30",
+            {"name": "Run Go unit shard", "id": "go_test", "timeout-minutes": "30",
              "if": after("openssh"), "env": {"SHARD": "${{ matrix.shard }}"}, "shell": SHELL,
              "run": GO_TEST_SCRIPT}],
             strategy={"fail-fast": "false", "matrix": {"shard": GO_TEST_SHARDS}}),
-        "race": heavy("Go race detector (shard ${{ matrix.shard }})", "50", [
+        "go-race": heavy("Go Race Suite (${{ matrix.shard }}/3)", "50", [
             checkout(), policy(), setup_go(), openssh(),
-            {"name": "Run bounded ops, bridge and scorer race suite", "id": "race", "timeout-minutes": "35",
+            {"name": "Run Go race shard", "id": "race", "timeout-minutes": "35",
              "if": after("openssh"), "env": {"SHARD": "${{ matrix.shard }}"}, "shell": SHELL,
              "run": RACE_SCRIPT}],
             strategy={"fail-fast": "false", "matrix": {"shard": RACE_SHARDS}}),
-        "python": heavy("Python and offline contracts (group ${{ matrix.group }})", "60", [
+        "offline-contracts": heavy("Offline Contracts (${{ matrix.group }}/6)", "60", [
             checkout(), policy(), setup_go(), parser(),
-            {"name": "Test contract group", "id": "python_contracts", "timeout-minutes": "40",
+            {"name": "Run offline contract group", "id": "python_contracts", "timeout-minutes": "40",
              "if": after("parser"), "env": {"GROUP": "${{ matrix.group }}"}, "shell": SHELL,
              "run": '"$RUNNER_TEMP/wp9-python/bin/python" scripts/run-python-contracts.py --group "$GROUP"'}],
             strategy={"fail-fast": "false", "matrix": {"group": PYTHON_GROUPS}}),
-        "required": {
+        "merge-gate": {
             # The single required status check. It never needs a checkout.
-            "name": "CI required result", "needs": list(JOB_IDS), "if": "always()",
+            "name": "Merge Gate", "needs": list(JOB_IDS), "if": "always()",
             "runs-on": RUNNER, "timeout-minutes": "5",
-            "steps": [{"name": "Require every job result", "id": "result", "timeout-minutes": "1",
+            "steps": [{"name": "Verify all required jobs", "id": "result", "timeout-minutes": "1",
                        "shell": SHELL,
-                       "env": {"SCOPE": "${{ needs.scope.result }}",
-                               "FULL": "${{ needs.scope.outputs.full }}",
-                               "HISTORY": "${{ needs.history.result }}",
-                               "UI": "${{ needs.ui.result }}",
-                               "GO": "${{ needs.go.result }}",
-                               "GO_TEST": "${{ needs.go-test.result }}",
-                               "RACE": "${{ needs.race.result }}",
-                               "PYTHON": "${{ needs.python.result }}"},
+                       "env": {"CHANGE_SCOPE": "${{ needs.change-scope.result }}",
+                               "FULL": "${{ needs.change-scope.outputs.full }}",
+                               "TREE_HYGIENE": "${{ needs.tree-hygiene.result }}",
+                               "WEB_UI": "${{ needs.web-ui.result }}",
+                               "GO_BUILD": "${{ needs.go-build.result }}",
+                               "GO_UNIT": "${{ needs.go-unit.result }}",
+                               "GO_RACE": "${{ needs.go-race.result }}",
+                               "OFFLINE_CONTRACTS": "${{ needs.offline-contracts.result }}"},
                        "run": RESULT_SCRIPT}]},
     },
 }
@@ -909,7 +909,7 @@ def check(workflow, text=None):
     # Exact equality covers expressions as well as commands; no submitted
     # expression, environment value, new step or job can escape this pin.
     require(normalized(workflow) == normalized(CI_WORKFLOW),
-            "ci.yml must match the reviewed workflow contract in scripts/check-ci-runner-policy.py")
+            "verify.yml must match the reviewed workflow contract in scripts/check-ci-runner-policy.py")
 
 
 # Test dependency inventory: one exact, hash-pinned line.
@@ -982,7 +982,7 @@ def check_python_contracts(root):
             'workflow contract groups must match the contract runner groups')
 
 
-WORKFLOW_FILE = "ci.yml"
+WORKFLOW_FILE = "verify.yml"
 # The scanner's exact-fingerprint ignore list is the only non-workflow entry.
 WORKFLOW_METADATA = ".gitleaksignore"
 

@@ -84,8 +84,8 @@ def decide(repo, step, event, base_ref='main', path=None):
 
 class ScopeDecisionTests(unittest.TestCase):
     def setUp(self):
-        jobs = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']
-        self.step = next(step for step in jobs['scope']['steps'] if step.get('id') == 'decide')
+        jobs = parse((ROOT / '.github/workflows/verify.yml').read_text())['jobs']
+        self.step = next(step for step in jobs['change-scope']['steps'] if step.get('id') == 'decide')
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.repo = SyntheticRepo(Path(temp.name))
@@ -109,7 +109,7 @@ class ScopeDecisionTests(unittest.TestCase):
         active = ['docs/evals/input.json', 'docs/runbooks/guide.md',
                   'docs/provisioning/guide.md', 'internal/new.go', 'tests/new.py',
                   'tools/new.py', 'scripts/new.sh', 'ui/README.md', 'deploy/README.md',
-                  '.github/workflows/ci.yml', '.superpowers/plan.md', 'readme.md',
+                  '.github/workflows/verify.yml', '.superpowers/plan.md', 'readme.md',
                   'nested/README.md', 'README.md.bak', 'unknown', 'docs',
                   'README.fr.md', 'README.zh-cn.md', 'README.ja.md.bak', 'ui/README.ko.md']
         for name in inert + active:
