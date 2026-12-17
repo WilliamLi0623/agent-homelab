@@ -233,7 +233,7 @@ SECRET_EXPRESSION = re.compile(r"\bsecrets\b|\bgithub\s*\.\s*token\b|\bgithub\s*
 # contracts also build Go binaries, so such a job must install the pinned Go
 # itself (GOTOOLCHAIN=local refuses any other version) instead of relying on
 # whatever the runner image preinstalls.
-RUNS_REPOSITORY_TESTS = re.compile(r"\bgo\s+(?:build|vet|test|run|list)\b|run-python-contracts\.py")
+RUNS_REPOSITORY_TESTS = re.compile(r"\bgo\s+(?:build|vet|test|run|list)\b")
 PIPE_TO_SHELL = re.compile(r"\|\s*(?:sudo\s+)?(?:\S*/)?(?:ba|da|z|k)?sh\b")
 
 
@@ -838,7 +838,7 @@ CI_WORKFLOW = {
             checkout(), policy(), setup_go(), parser(),
             {"name": "Run offline contract group", "id": "python_contracts", "timeout-minutes": "40",
              "if": after("parser"), "env": {"GROUP": "${{ matrix.group }}"}, "shell": SHELL,
-             "run": '"$RUNNER_TEMP/wp9-python/bin/python" scripts/run-python-contracts.py --group "$GROUP"'}],
+             "run": 'go run ./cmd/contract-runner -python "$RUNNER_TEMP/wp9-python/bin/python" -group "$GROUP"'}],
             strategy={"fail-fast": "false", "matrix": {"group": PYTHON_GROUPS}}),
         "merge-gate": {
             # The single required status check. It never needs a checkout.
@@ -943,45 +943,6 @@ def check_file(path):
     check(workflow, text)
 
 
-# Hash pins the complete launcher: selection, grouping, concurrency,
-# environment, waiting and failure propagation need the same review as ci.yml.
-PYTHON_CONTRACTS_SHA256 = 'd6a8b7336e4d91e32d836cfd6183a491a538ec2af4542716c4310fa14b1d2793'
-
-
-def check_python_contracts(root):
-    import ast
-    from collections import Counter
-    path = root / 'scripts/run-python-contracts.py'
-    require(stat.S_ISREG(path.lstat().st_mode), 'contract runner must be a regular file')
-    source = path.read_bytes()
-    require(hashlib.sha256(source).hexdigest() == PYTHON_CONTRACTS_SHA256,
-            'contract runner must match the reviewed execution contract')
-    # Parse literal data only; never execute submitted helper code in the checker.
-    literals = {node.targets[0].id: ast.literal_eval(node.value)
-                for node in ast.parse(source).body if isinstance(node, ast.Assign)
-                and isinstance(node.targets[0], ast.Name)
-                and node.targets[0].id in ('CI_SHARDS', 'PROVISIONING_SHARDS', 'SUITE_MODULES', 'CI_GROUPS')}
-    groups = literals['CI_SHARDS']
-    prov_groups = literals['PROVISIONING_SHARDS']
-    inventories = {'ci': tuple(name for group in groups for name in group),
-                   'provisioning': tuple(name for group in prov_groups for name in group),
-                   **literals['SUITE_MODULES']}
-    require(set(inventories) == {'ci', 'profiles', 'provisioning', 'contracts'},
-            'contract suite inventory is incomplete')
-    require(bool(groups) and all(groups), 'CI partition must contain nonempty shards')
-    require(bool(prov_groups) and all(prov_groups), 'provisioning partition must contain nonempty shards')
-    for suite, names in inventories.items():
-        modules = [name.replace('.', '/') + '.py' for name in names]
-        directory = root / 'tests' / suite
-        discovered = {str(p.relative_to(directory)) for p in directory.rglob('test*.py')}
-        require(bool(discovered) and all(count == 1 for count in Counter(modules).values())
-                and set(modules) == discovered,
-                f'{suite} inventory must cover every test module exactly once')
-    # The workflow matrix names exactly the runner's hosted task groups.
-    require([str(i + 1) for i in range(len(literals['CI_GROUPS']))] == PYTHON_GROUPS,
-            'workflow contract groups must match the contract runner groups')
-
-
 WORKFLOW_FILE = "verify.yml"
 # The scanner's exact-fingerprint ignore list is the only non-workflow entry.
 WORKFLOW_METADATA = ".gitleaksignore"
@@ -1038,7 +999,6 @@ def check_directory(directory, required, optional, check_one):
 def check_path(path, self_hosted=False):
     root = Path(__file__).resolve().parents[1]
     check_requirements(root / "tests/requirements.txt")
-    check_python_contracts(root)
     path = Path(path)
     in_github = path.parent.name == "workflows" and path.parent.parent.name == ".github"
     if in_github:

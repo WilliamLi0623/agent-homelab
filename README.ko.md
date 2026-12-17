@@ -76,7 +76,7 @@ bash scripts/check-public-hygiene.sh
 Python 계약 테스트를 실행합니다([`tests/requirements.txt`](tests/requirements.txt)를 먼저 설치하세요. 전체 실행에는 몇 분이 걸립니다).
 
 ```sh
-python3 -B scripts/run-python-contracts.py
+go run ./cmd/contract-runner
 ```
 
 `scripts/` 아래를 변경한 경우에는 `bash scripts/test-check-scripts.sh`도 실행합니다. 사전 요구 사항, 오프라인 모듈 캐시, 임시 디렉터리 설정은 [소스 부트스트랩 가이드](docs/development/bootstrap.md)에서 다룹니다.
