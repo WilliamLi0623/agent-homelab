@@ -35,6 +35,7 @@ func (s *ambiguousCreateServer) roundTrip(r *http.Request) (*http.Response, erro
 }
 
 func TestAmbiguousCreateIsReconciledByObservingTheDeterministicJob(t *testing.T) {
+	t.Parallel()
 	server := &ambiguousCreateServer{accepted: true, attempt: "attempt"}
 	handles := &fakeHandles{}
 	e := New(ambiguousRuntime(server.roundTrip), handles)
@@ -62,6 +63,7 @@ func TestAmbiguousCreateIsReconciledByObservingTheDeterministicJob(t *testing.T)
 }
 
 func TestAmbiguousCreateWithoutJobStaysUnknownAndIsNotResubmitted(t *testing.T) {
+	t.Parallel()
 	server := &ambiguousCreateServer{accepted: false}
 	handles := &fakeHandles{}
 	e := New(ambiguousRuntime(server.roundTrip), handles)
@@ -84,6 +86,7 @@ func TestAmbiguousCreateWithoutJobStaysUnknownAndIsNotResubmitted(t *testing.T) 
 }
 
 func TestAmbiguousCreateDoesNotAdoptAJobOwnedByAnotherAttempt(t *testing.T) {
+	t.Parallel()
 	server := &ambiguousCreateServer{accepted: true, attempt: "someone-else"}
 	handles := &fakeHandles{}
 	e := New(ambiguousRuntime(server.roundTrip), handles)

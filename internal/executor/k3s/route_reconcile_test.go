@@ -70,6 +70,7 @@ func lostCreateRuntime(t *testing.T, tamper func(labels map[string]string)) (*Ku
 }
 
 func TestReconcileAcceptsAJobCarryingTheFrozenRoute(t *testing.T) {
+	t.Parallel()
 	route := frozenTestRoute()
 	snapshot := snapshotOf(route)
 	runtime, posts := lostCreateRuntime(t, nil)
@@ -88,6 +89,7 @@ func TestReconcileAcceptsAJobCarryingTheFrozenRoute(t *testing.T) {
 }
 
 func TestReconcileRejectsAJobWhoseFrozenRouteDiffers(t *testing.T) {
+	t.Parallel()
 	cases := map[string]func(labels map[string]string){
 		"fingerprint": func(l map[string]string) { l["codex-route-fingerprint"] = "foreign-route" },
 		"generation":  func(l map[string]string) { l["codex-route-generation"] = "12" },
@@ -124,6 +126,7 @@ func TestReconcileRejectsAJobWhoseFrozenRouteDiffers(t *testing.T) {
 }
 
 func TestReconcileRejectsARouteJobWhenTheAttemptFrozeNone(t *testing.T) {
+	t.Parallel()
 	route := frozenTestRoute()
 	runtime, _ := lostCreateRuntime(t, nil)
 	handles := &fakeHandles{}
@@ -142,6 +145,7 @@ func TestReconcileRejectsARouteJobWhenTheAttemptFrozeNone(t *testing.T) {
 // Without a durable route source the executor still compares against the route
 // of the request it submitted, and never accepts what it cannot verify.
 func TestReconcileComparesTheSubmittedRouteWhenNoDurableRouteSourceExists(t *testing.T) {
+	t.Parallel()
 	route := frozenTestRoute()
 	runtime, _ := lostCreateRuntime(t, func(l map[string]string) { l["codex-route-fingerprint"] = "foreign-route" })
 	handles := &fakeHandles{}
@@ -158,6 +162,7 @@ func TestReconcileComparesTheSubmittedRouteWhenNoDurableRouteSourceExists(t *tes
 }
 
 func TestReconcileFailsClosedForARouteJobFromAnotherProcessWithoutARouteSource(t *testing.T) {
+	t.Parallel()
 	route := frozenTestRoute()
 	runtime, _ := lostCreateRuntime(t, nil)
 	handles := &fakeHandles{}

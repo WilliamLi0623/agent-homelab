@@ -138,6 +138,7 @@ func (r doneRecovery) noPlatformCalls(t *testing.T) {
 // with or without its claim. Recovery settles it from the completed-release
 // record alone, under the admission the finished release still holds.
 func TestObservationResumesReleaseAdmissionAfterDoneCommit(t *testing.T) {
+	t.Parallel()
 	for _, boundary := range []doneBoundary{doneHeldClaimPresent, doneHeldClaimDeleted} {
 		t.Run(string(boundary), func(t *testing.T) {
 			f := newDoneFixture(t, boundary)
@@ -165,6 +166,7 @@ func TestObservationResumesReleaseAdmissionAfterDoneCommit(t *testing.T) {
 // again: a replacement claim is refused before any platform call, so DONE
 // recovery can never meet a live replacement worker. Synthetic data only.
 func TestReleasedAttemptCannotBeProvisionedAgain(t *testing.T) {
+	t.Parallel()
 	f := newDoneFixture(t, doneSettled)
 	r := f.open(t)
 	ctx := context.Background()
@@ -192,6 +194,7 @@ func TestReleasedAttemptCannotBeProvisionedAgain(t *testing.T) {
 // written directly, as an older build could have) cannot be attributed to the
 // finished release. DONE recovery leaves it recorded and reports it.
 func TestDoneRecoveryKeepsAClaimItCannotAttribute(t *testing.T) {
+	t.Parallel()
 	f := newDoneFixture(t, doneSettled)
 	raw, err := sql.Open("sqlite", f.path+"?_pragma=busy_timeout%3d5000")
 	if err != nil {
@@ -217,6 +220,7 @@ func TestDoneRecoveryKeepsAClaimItCannotAttribute(t *testing.T) {
 // validated before anything is deleted: the claim and the held admission stay
 // recorded and the validation failure is reported. Synthetic corruption only.
 func TestDoneRecoveryValidatesStoredEvidenceBeforeDeletingTheClaim(t *testing.T) {
+	t.Parallel()
 	f := newDoneFixture(t, doneHeldClaimPresent)
 	raw, err := sql.Open("sqlite", f.path+"?_pragma=busy_timeout%3d5000")
 	if err != nil {

@@ -51,6 +51,7 @@ func (f *releaseProxmoxFake) Stop(context.Context, int) error    { return f.call
 func (f *releaseProxmoxFake) Destroy(context.Context, int) error { return f.call("destroy") }
 
 func TestReleaseOperationsComposesK3sAndProxmoxBoundaries(t *testing.T) {
+	t.Parallel()
 	k3s := &releaseK3sFake{}
 	proxmox := &releaseProxmoxFake{state: capacity.NodeStopped, name: "codex-node"}
 	operations := NewReleaseOperations(k3s, proxmox)
@@ -67,6 +68,7 @@ func TestReleaseOperationsComposesK3sAndProxmoxBoundaries(t *testing.T) {
 }
 
 func TestReleaseOperationsQuiescesBeforeNodeDeletion(t *testing.T) {
+	t.Parallel()
 	k3s := &releaseK3sFake{}
 	proxmox := &releaseProxmoxFake{state: capacity.NodeRunning}
 	operations := NewReleaseOperations(k3s, proxmox)
@@ -80,6 +82,7 @@ func TestReleaseOperationsQuiescesBeforeNodeDeletion(t *testing.T) {
 }
 
 func TestReleaseOperationsWaitsForStoppedStatePropagation(t *testing.T) {
+	t.Parallel()
 	k3s := &releaseK3sFake{}
 	proxmox := &releaseProxmoxFake{states: []capacity.NodeState{capacity.NodeRunning, capacity.NodeRunning, capacity.NodeStopped}, name: "codex-node"}
 	operations := NewReleaseOperations(k3s, proxmox)
@@ -95,6 +98,7 @@ func TestReleaseOperationsWaitsForStoppedStatePropagation(t *testing.T) {
 }
 
 func TestReleaseOperationsBoundsProxmoxObserveWithDeadline(t *testing.T) {
+	t.Parallel()
 	k3s := &releaseK3sFake{}
 	proxmox := &releaseProxmoxFake{state: capacity.NodeStopped, name: "codex-node"}
 	operations := NewReleaseOperations(k3s, proxmox)
@@ -109,6 +113,7 @@ func TestReleaseOperationsBoundsProxmoxObserveWithDeadline(t *testing.T) {
 }
 
 func TestReleaseOperationsFailsClosedWhenEitherBoundaryMissing(t *testing.T) {
+	t.Parallel()
 	if err := capacity.ReleaseWorker(context.Background(), capacity.Node{VMID: 3010, Generation: "gen", TaskID: "task", AttemptID: "attempt", KubeNode: "node", State: capacity.NodeStopped}, NewReleaseOperations(nil, nil)); !errors.Is(err, ErrReleaseOperationsUnavailable) {
 		t.Fatalf("error = %v", err)
 	}

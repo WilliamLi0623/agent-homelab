@@ -73,6 +73,7 @@ func countCalls(calls []string, name string) int {
 // released through the normal release path exactly once and the cancellation
 // completes. No clone or start is ever repeated.
 func TestRefusedOrFailedStartIsReleasedExactlyOnce(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"definite-4xx", "task-failed-unknown", "untyped-start-error"} {
 		t.Run(mode, func(t *testing.T) {
 			db, path, control, _, req := preparationReviewFixture(t)
@@ -176,6 +177,7 @@ func TestRefusedOrFailedStartIsReleasedExactlyOnce(t *testing.T) {
 // read-back of the owned guest, stopped, settles an UNKNOWN start. Every other
 // observation keeps it UNKNOWN with no release step and no second start.
 func TestUnknownStartWithoutStoppedOwnedReadbackStaysUnknown(t *testing.T) {
+	t.Parallel()
 	cases := map[string]func(*startSettlementRuntime){
 		"read-unknown":       func(r *startSettlementRuntime) { r.readErr = capacity.ErrUnknown },
 		"guest-absent":       func(r *startSettlementRuntime) { r.readErr = capacity.ErrNotFound },
@@ -229,6 +231,7 @@ func TestUnknownStartWithoutStoppedOwnedReadbackStaysUnknown(t *testing.T) {
 // TestUnknownStartReadBackRunningStillRecordsReady is the positive control: a
 // running owned guest is recorded READY, not START_FAILED.
 func TestUnknownStartReadBackRunningStillRecordsReady(t *testing.T) {
+	t.Parallel()
 	db, _, control, _, req := preparationReviewFixture(t)
 	ctx := context.Background()
 	runtime := &startSettlementRuntime{readState: capacity.NodeRunning, startErr: fmt.Errorf("%w: wait for task", capacity.ErrUnknown)}
@@ -253,6 +256,7 @@ func TestUnknownStartReadBackRunningStillRecordsReady(t *testing.T) {
 // not admit another START, and the store refuses to record it for any claim
 // that is not an admitted START.
 func TestStartFailedIsNeverAStartAdmission(t *testing.T) {
+	t.Parallel()
 	db, _, control, _, req := preparationReviewFixture(t)
 	ctx := context.Background()
 	runtime := &startSettlementRuntime{readState: capacity.NodeStopped, startErr: fmt.Errorf("%w: synthetic HTTP 400", capacity.ErrRejected)}
@@ -289,6 +293,7 @@ func TestStartFailedIsNeverAStartAdmission(t *testing.T) {
 // proceed for now (no UNKNOWN), and a later dispatch of the same attempt
 // provisions normally.
 func TestFailedVMIDPreflightLeavesAttemptDispatchable(t *testing.T) {
+	t.Parallel()
 	db, _, control, _, req := preparationReviewFixture(t)
 	ctx := context.Background()
 	runtime := &startSettlementRuntime{inventoryErr: fmt.Errorf("%w: synthetic inventory 503", capacity.ErrUnknown)}
@@ -323,6 +328,7 @@ func TestFailedVMIDPreflightLeavesAttemptDispatchable(t *testing.T) {
 // only to a claim this caller just reserved. A claim whose clone outcome is
 // UNKNOWN is not preflighted again and stays UNKNOWN on every re-dispatch.
 func TestPreflightRefusalCannotClearARealUnknown(t *testing.T) {
+	t.Parallel()
 	db, _, control, _, req := preparationReviewFixture(t)
 	ctx := context.Background()
 	runtime := &startSettlementRuntime{}
@@ -389,6 +395,7 @@ func (o *orderedReleaseOps) Destroy(ctx context.Context, node capacity.Node) err
 // read-back are mutually exclusive; the worker is released once, after the
 // start outcome is recorded.
 func TestCancellationBetweenStartAdmissionAndStartCannotReleaseTheClone(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"start-succeeds", "start-unknown-stays-stopped"} {
 		t.Run(mode, func(t *testing.T) {
 			db, _, _, _, req := preparationReviewFixture(t)

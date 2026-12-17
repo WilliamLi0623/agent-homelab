@@ -17,6 +17,7 @@ import (
 )
 
 func TestKubernetesRuntimeCreateJobIsDeterministicAndIdempotent(t *testing.T) {
+	t.Parallel()
 	var calls int
 	var created bool
 	var manifest map[string]any
@@ -97,6 +98,7 @@ func TestKubernetesRuntimeCreateJobIsDeterministicAndIdempotent(t *testing.T) {
 }
 
 func TestKubernetesRuntimePropagatesReasoningEffort(t *testing.T) {
+	t.Parallel()
 	var manifest map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
@@ -122,6 +124,7 @@ func TestKubernetesRuntimePropagatesReasoningEffort(t *testing.T) {
 }
 
 func TestKubernetesRuntimeAppliesResolvedRouteToJob(t *testing.T) {
+	t.Parallel()
 	var manifest map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
@@ -172,6 +175,7 @@ func TestKubernetesRuntimeAppliesResolvedRouteToJob(t *testing.T) {
 }
 
 func TestKubernetesRuntimeDoesNotReuseJobWithDifferentRouteFingerprint(t *testing.T) {
+	t.Parallel()
 	var created bool
 	var savedLabels map[string]string
 	creates := 0
@@ -221,6 +225,7 @@ func TestKubernetesRuntimeDoesNotReuseJobWithDifferentRouteFingerprint(t *testin
 }
 
 func TestKubernetesRuntimeRouteCommandsDeferProviderInitialization(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name  string
 		route modelrouter.ResolvedRoute
@@ -241,6 +246,7 @@ func TestKubernetesRuntimeRouteCommandsDeferProviderInitialization(t *testing.T)
 }
 
 func TestKubernetesRuntimeValidatesResolvedRouteBeforeKubernetesAPI(t *testing.T) {
+	t.Parallel()
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
@@ -262,6 +268,7 @@ func TestKubernetesRuntimeValidatesResolvedRouteBeforeKubernetesAPI(t *testing.T
 }
 
 func TestProductionKubernetesRuntimeRejectsNilRouteBeforeKubernetesAPI(t *testing.T) {
+	t.Parallel()
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
@@ -282,6 +289,7 @@ func TestProductionKubernetesRuntimeRejectsNilRouteBeforeKubernetesAPI(t *testin
 }
 
 func TestArchivedRouteRuntimeCreatesJobWithFrozenRoute(t *testing.T) {
+	t.Parallel()
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
@@ -319,6 +327,7 @@ func TestArchivedRouteRuntimeCreatesJobWithFrozenRoute(t *testing.T) {
 }
 
 func TestKubernetesRuntimeRejectsUnconfiguredModelProfile(t *testing.T) {
+	t.Parallel()
 	r := NewKubernetesRuntime(KubernetesConfig{
 		BaseURL: "http://127.0.0.1", Namespace: "default", Token: "secret",
 		WorkerImage: "worker:latest", ServiceAccount: "sa", ModelProfile: "muse-spark-1.3-contributor",
@@ -329,6 +338,7 @@ func TestKubernetesRuntimeRejectsUnconfiguredModelProfile(t *testing.T) {
 }
 
 func TestKubernetesRuntimeRequiresKueueRequests(t *testing.T) {
+	t.Parallel()
 	config := KubernetesConfig{BaseURL: "http://127.0.0.1", Namespace: "default", Token: "secret", WorkerImage: "worker:latest", ServiceAccount: "sa", QueueName: "default"}
 	if err := config.ValidateConfig(); err == nil || !strings.Contains(err.Error(), "CPU and memory requests") {
 		t.Fatalf("ValidateConfig() error = %v, want required Kueue requests", err)
@@ -336,6 +346,7 @@ func TestKubernetesRuntimeRequiresKueueRequests(t *testing.T) {
 }
 
 func TestKubernetesRuntimeValidatesKubernetesQuantities(t *testing.T) {
+	t.Parallel()
 	base := KubernetesConfig{BaseURL: "http://127.0.0.1", Namespace: "default", Token: "secret", WorkerImage: "worker:latest", ServiceAccount: "sa", QueueName: "default", CPURequest: "500m", MemoryRequest: "1Gi"}
 	for _, value := range []string{"1k", "1.5Gi", "1e3"} {
 		config := base
@@ -354,12 +365,14 @@ func TestKubernetesRuntimeValidatesKubernetesQuantities(t *testing.T) {
 }
 
 func TestKubernetesRuntimeUsesDirectMuseAgentdCommand(t *testing.T) {
+	t.Parallel()
 	command := workerCommand(KubernetesConfig{Model: "muse-spark-1.3-contributor", ModelProfile: "muse-spark-1.3-contributor"})
 	if strings.Contains(command, "codex login") || strings.Contains(command, "/opt/codex/vendor") || !strings.Contains(command, "/usr/local/bin/codex-agentd") {
 		t.Fatalf("Muse command = %q", command)
 	}
 }
 func TestKubernetesRuntimeRejectsNonAttemptWorkspacePath(t *testing.T) {
+	t.Parallel()
 	r := NewKubernetesRuntime(KubernetesConfig{BaseURL: "http://127.0.0.1", Namespace: "default", Token: "secret", WorkerImage: "worker:latest", ServiceAccount: "sa"})
 	if _, err := r.CreateJob(context.Background(), JobRequest{TaskID: "task-1", AttemptID: "attempt-1", WorkspacePath: "/workspace/other"}); err == nil {
 		t.Fatal("CreateJob accepted a workspace outside the attempt scope")
@@ -367,6 +380,7 @@ func TestKubernetesRuntimeRejectsNonAttemptWorkspacePath(t *testing.T) {
 }
 
 func TestKubernetesRuntimeNodeLifecycleCordonDrainRemoveAndVerify(t *testing.T) {
+	t.Parallel()
 	activePodDeleted := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -414,6 +428,7 @@ func TestKubernetesRuntimeNodeLifecycleCordonDrainRemoveAndVerify(t *testing.T) 
 }
 
 func TestKubernetesRuntimeCordonTreatsMissingNodeAsIdempotent(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPatch || r.URL.Path != "/api/v1/nodes/codex-node" {
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
@@ -428,6 +443,7 @@ func TestKubernetesRuntimeCordonTreatsMissingNodeAsIdempotent(t *testing.T) {
 }
 
 func TestKubernetesRuntimeVerifyNodeRemovedWaitsForDeletionPropagation(t *testing.T) {
+	t.Parallel()
 	gets := 0
 	deleted := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -521,6 +537,7 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) { return f(request) }
 
 func TestKubernetesRuntimeConfigValidationAndFailClosed(t *testing.T) {
+	t.Parallel()
 	for _, config := range []KubernetesConfig{{}, {BaseURL: "ftp://host", Namespace: "ns", WorkerImage: "image", ServiceAccount: "sa", Token: "x"}, {BaseURL: "http://host", Namespace: "", WorkerImage: "image", ServiceAccount: "sa", Token: "x"}, {BaseURL: "http://host", Namespace: "ns", WorkerImage: "", ServiceAccount: "sa", Token: "x"}, {BaseURL: "http://host", Namespace: "ns", WorkerImage: "image", ServiceAccount: "sa", Token: ""}} {
 		if err := config.ValidateConfig(); err == nil {
 			t.Fatalf("config unexpectedly valid: %+v", config)
@@ -542,6 +559,7 @@ func TestKubernetesRuntimeConfigValidationAndFailClosed(t *testing.T) {
 }
 
 func TestKubernetesRuntimeLongAndEmptyIdentifiersHaveDNS1123Names(t *testing.T) {
+	t.Parallel()
 	for _, ids := range [][2]string{{strings.Repeat("T", 200), "attempt"}, {"", ""}} {
 		name := jobName(ids[0], ids[1])
 		if len(name) > 63 || name[0] == '-' || name[len(name)-1] == '-' || strings.ToLower(name) != name {
@@ -551,6 +569,7 @@ func TestKubernetesRuntimeLongAndEmptyIdentifiersHaveDNS1123Names(t *testing.T) 
 }
 
 func TestKubernetesRuntimeObserveNotFoundIsUnknown(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { writeNotFound(w, r) }))
 	defer server.Close()
 	r := NewKubernetesRuntime(KubernetesConfig{BaseURL: server.URL, Namespace: "ns", WorkerImage: "image", ServiceAccount: "sa", Token: "token", HTTPClient: server.Client()})
@@ -561,6 +580,7 @@ func TestKubernetesRuntimeObserveNotFoundIsUnknown(t *testing.T) {
 }
 
 func TestKubernetesRuntimeCancelDoesNotTreatNetworkFailureAsNotFound(t *testing.T) {
+	t.Parallel()
 	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("network unavailable") })}
 	r := NewKubernetesRuntime(KubernetesConfig{BaseURL: "http://kubernetes.invalid", Namespace: "ns", WorkerImage: "image", ServiceAccount: "sa", Token: "token", HTTPClient: client})
 	if err := r.Cancel(context.Background(), "job", "task", "attempt"); !errors.Is(err, ErrUnknown) {
@@ -569,6 +589,7 @@ func TestKubernetesRuntimeCancelDoesNotTreatNetworkFailureAsNotFound(t *testing.
 }
 
 func TestKubernetesRuntimeCancelTreatsExplicitNotFoundAsIdempotent(t *testing.T) {
+	t.Parallel()
 	var methods []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		methods = append(methods, r.Method)
@@ -585,6 +606,7 @@ func TestKubernetesRuntimeCancelTreatsExplicitNotFoundAsIdempotent(t *testing.T)
 }
 
 func TestKubernetesRuntimeCancelUsesJobUIDDeletePrecondition(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			serveExecutionJobFixture(w)
@@ -612,6 +634,7 @@ func TestKubernetesRuntimeCancelUsesJobUIDDeletePrecondition(t *testing.T) {
 }
 
 func TestKubernetesRuntimeFourXXDoesNotEchoResponseBody(t *testing.T) {
+	t.Parallel()
 	secret := "echo-secret-token"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
@@ -626,6 +649,7 @@ func TestKubernetesRuntimeFourXXDoesNotEchoResponseBody(t *testing.T) {
 }
 
 func TestKubernetesRuntimeRejectsInvalidLabelValues(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Fatal("request should be rejected before HTTP") }))
 	defer server.Close()
 	r := NewKubernetesRuntime(KubernetesConfig{BaseURL: server.URL, Namespace: "ns", WorkerImage: "image", ServiceAccount: "sa", Token: "token", HTTPClient: server.Client()})
@@ -637,6 +661,7 @@ func TestKubernetesRuntimeRejectsInvalidLabelValues(t *testing.T) {
 }
 
 func TestKubernetesRuntimeObserveMapsStates(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		serveExecutionJobFixture(w)
 	}))
@@ -649,6 +674,7 @@ func TestKubernetesRuntimeObserveMapsStates(t *testing.T) {
 }
 
 func TestKubernetesRuntimeObserveRejectsMismatchedJobLabels(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"job","uid":"uid-1","labels":{"task_id":"other-task","attempt_id":"attempt","executor":"k3s"}}}`))
@@ -661,6 +687,7 @@ func TestKubernetesRuntimeObserveRejectsMismatchedJobLabels(t *testing.T) {
 }
 
 func TestKubernetesRuntimeTimeoutIsUnknownAndTokenIsNotLeaked(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(100 * time.Millisecond)
 	}))
@@ -674,6 +701,7 @@ func TestKubernetesRuntimeTimeoutIsUnknownAndTokenIsNotLeaked(t *testing.T) {
 }
 
 func TestKubernetesRuntimeCollectResultUsesPersistentResultProxy(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -702,6 +730,7 @@ func TestKubernetesRuntimeCollectResultUsesPersistentResultProxy(t *testing.T) {
 }
 
 func TestKubernetesRuntimeFollowUpUnsupportedAndCancelNotFound(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/apis/batch/v1/namespaces/ns/jobs/job" {
 			serveExecutionJobFixture(w)
@@ -717,6 +746,7 @@ func TestKubernetesRuntimeFollowUpUnsupportedAndCancelNotFound(t *testing.T) {
 }
 
 func TestKubernetesRuntimeSendMessageUsesPodProxy(t *testing.T) {
+	t.Parallel()
 	var gotPath, gotBody string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/apis/batch/v1/namespaces/ns/jobs/job" {
@@ -750,6 +780,7 @@ func TestKubernetesRuntimeSendMessageUsesPodProxy(t *testing.T) {
 }
 
 func TestKubernetesRuntimeSendMessageRejectsPodWithWrongOwner(t *testing.T) {
+	t.Parallel()
 	proxied := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/apis/batch/v1/namespaces/ns/jobs/job" {
@@ -773,6 +804,7 @@ func TestKubernetesRuntimeSendMessageRejectsPodWithWrongOwner(t *testing.T) {
 }
 
 func TestKubernetesRuntimeCollectResultRequiresCommitSHA(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/apis/batch/v1/namespaces/ns/jobs/job" {
 			serveExecutionJobFixture(w)
@@ -798,6 +830,7 @@ func TestKubernetesRuntimeCollectResultRequiresCommitSHA(t *testing.T) {
 }
 
 func TestKubernetesRuntimeCollectResultRejectsInvalidCommitSHA(t *testing.T) {
+	t.Parallel()
 	for _, commitSHA := range []string{"abc123", "0123456789abcdef0123456789abcdef0123456z"} {
 		t.Run(commitSHA, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -821,6 +854,7 @@ func TestKubernetesRuntimeCollectResultRejectsInvalidCommitSHA(t *testing.T) {
 }
 
 func TestKubernetesRuntimeCleanupExecutionDeletesJobAndVerifiesPodsGone(t *testing.T) {
+	t.Parallel()
 	jobDeleted := false
 	podDeleted := false
 	jobID := jobName("task", "attempt")
@@ -893,6 +927,7 @@ func TestKubernetesRuntimeCleanupExecutionDeletesJobAndVerifiesPodsGone(t *testi
 }
 
 func TestKubernetesRuntimeCleanupRejectsRecreatedJobUID(t *testing.T) {
+	t.Parallel()
 	jobID := jobName("task", "attempt")
 	jobPath := "/apis/batch/v1/namespaces/ns/jobs/" + jobID
 	gets, podDeletes := 0, 0
@@ -930,6 +965,7 @@ func TestKubernetesRuntimeCleanupRejectsRecreatedJobUID(t *testing.T) {
 }
 
 func TestKubernetesRuntimeCleanupDoesNotDeleteOrphanPodWithoutKnownJobUID(t *testing.T) {
+	t.Parallel()
 	jobID := jobName("task", "attempt")
 	podDeletes := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

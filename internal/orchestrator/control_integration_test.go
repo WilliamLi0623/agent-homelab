@@ -282,6 +282,7 @@ func (f *controlledReleaseFixture) Release(ctx context.Context, c Claim) error {
 	return nil
 }
 func TestR4InitialAdmissionAndColdCustodyAfterWorkerLoss(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"normal-create", "lost-create-ack", "interrupted-bundle-download", "digest-matching-invalid-bundle"} {
 		t.Run(mode, func(t *testing.T) { runControlCustodyIntegration(t, mode) })
 	}

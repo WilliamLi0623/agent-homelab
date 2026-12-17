@@ -27,6 +27,7 @@ func (f *fakeReleaseReconciler) ReconcileRelease(ctx context.Context, claim orch
 }
 
 func TestHealthReportsControllerReady(t *testing.T) {
+	t.Parallel()
 	server := newTestServer(t)
 	recorder := httptest.NewRecorder()
 
@@ -38,6 +39,7 @@ func TestHealthReportsControllerReady(t *testing.T) {
 }
 
 func TestReadinessReportsDispatcherUnavailable(t *testing.T) {
+	t.Parallel()
 	server := newTestServer(t)
 	recorder := httptest.NewRecorder()
 
@@ -52,6 +54,7 @@ func TestReadinessReportsDispatcherUnavailable(t *testing.T) {
 }
 
 func TestReadinessReportsConfiguredDispatcher(t *testing.T) {
+	t.Parallel()
 	base := newTestServer(t)
 	server := NewServerWithDispatcher(base.store, &fakeDispatcher{})
 	recorder := httptest.NewRecorder()
@@ -64,6 +67,7 @@ func TestReadinessReportsConfiguredDispatcher(t *testing.T) {
 }
 
 func TestStatusReportsControllerAndTaskCounts(t *testing.T) {
+	t.Parallel()
 	server := newTestServer(t)
 	createTestTask(t, server)
 
@@ -83,6 +87,7 @@ func TestStatusReportsControllerAndTaskCounts(t *testing.T) {
 }
 
 func TestCreateTaskIsIdempotentOverHTTP(t *testing.T) {
+	t.Parallel()
 	server := newTestServer(t)
 	payload := []byte(`{"repository":"owner/repository","base_ref":"main","objective":"Fix the failing tests","idempotency_key":"request-1"}`)
 
@@ -113,6 +118,7 @@ func TestCreateTaskIsIdempotentOverHTTP(t *testing.T) {
 }
 
 func TestListAndGetTaskExposePersistedTask(t *testing.T) {
+	t.Parallel()
 	server := newTestServer(t)
 	payload := []byte(`{"repository":"owner/repository","base_ref":"main","objective":"Fix the failing tests","idempotency_key":"request-1"}`)
 	created := httptest.NewRecorder()
@@ -153,6 +159,7 @@ func TestListAndGetTaskExposePersistedTask(t *testing.T) {
 }
 
 func TestSendMessagePersistsObservableTaskEvent(t *testing.T) {
+	t.Parallel()
 	server := newTestServer(t)
 	taskID := createTestTask(t, server)
 
@@ -192,6 +199,7 @@ func TestSendMessagePersistsObservableTaskEvent(t *testing.T) {
 }
 
 func TestCancelTaskPersistsCancellation(t *testing.T) {
+	t.Parallel()
 	server := newTestServer(t)
 	taskID := createTestTask(t, server)
 
@@ -210,6 +218,7 @@ func TestCancelTaskPersistsCancellation(t *testing.T) {
 }
 
 func TestRetryCreatesNewAttemptForCancelledTask(t *testing.T) {
+	t.Parallel()
 	server := newTestServer(t)
 	taskID := createTestTask(t, server)
 	cancelled := httptest.NewRecorder()
@@ -236,6 +245,7 @@ func TestRetryCreatesNewAttemptForCancelledTask(t *testing.T) {
 }
 
 func TestReconcileAttemptRejectsUnknownOutcome(t *testing.T) {
+	t.Parallel()
 	server := newTestServer(t)
 	if err := server.EnableTaskRecoveryOperator(testTaskRecoveryToken); err != nil {
 		t.Fatal(err)
@@ -250,6 +260,7 @@ func TestReconcileAttemptRejectsUnknownOutcome(t *testing.T) {
 }
 
 func TestReconcileReleaseUsesDurableClaimIdentity(t *testing.T) {
+	t.Parallel()
 	base := newTestServer(t)
 	taskID := createTestTask(t, base)
 	claim, _, err := base.store.ClaimCapacity(context.Background(), store.CapacityClaimRequest{
@@ -291,6 +302,7 @@ func TestReconcileReleaseUsesDurableClaimIdentity(t *testing.T) {
 }
 
 func TestReconcileReleaseRejectsClaimIdentityMismatch(t *testing.T) {
+	t.Parallel()
 	base := newTestServer(t)
 	taskID := createTestTask(t, base)
 	if _, _, err := base.store.ClaimCapacity(context.Background(), store.CapacityClaimRequest{
@@ -316,6 +328,7 @@ func TestReconcileReleaseRejectsClaimIdentityMismatch(t *testing.T) {
 }
 
 func TestReconcileReleaseRequiresProof(t *testing.T) {
+	t.Parallel()
 	base := newTestServer(t)
 	server := NewServerWithDispatcherCompletionAndRelease(base.store, nil, nil, &fakeReleaseReconciler{store: base.store})
 	if err := server.EnableTaskRecoveryOperator(testTaskRecoveryToken); err != nil {
@@ -333,6 +346,7 @@ func TestReconcileReleaseRequiresProof(t *testing.T) {
 }
 
 func TestReconcileReleaseRequiresUnknownDurableProgress(t *testing.T) {
+	t.Parallel()
 	base := newTestServer(t)
 	taskID := createTestTask(t, base)
 	if _, _, err := base.store.ClaimCapacity(context.Background(), store.CapacityClaimRequest{
@@ -364,6 +378,7 @@ func TestReconcileReleaseRequiresUnknownDurableProgress(t *testing.T) {
 }
 
 func TestDispatchRejectsUnknownAttemptBeforeDispatcher(t *testing.T) {
+	t.Parallel()
 	base := newTestServer(t)
 	dispatcher := &fakeDispatcher{}
 	server := NewServerWithDispatcher(base.store, dispatcher)
@@ -376,6 +391,7 @@ func TestDispatchRejectsUnknownAttemptBeforeDispatcher(t *testing.T) {
 }
 
 func TestDispatchRejectsMissingValidationCommandBeforeDispatcher(t *testing.T) {
+	t.Parallel()
 	base := newTestServer(t)
 	dispatcher := &fakeDispatcher{}
 	server := NewServerWithDispatcher(base.store, dispatcher)
@@ -392,6 +408,7 @@ func TestDispatchRejectsMissingValidationCommandBeforeDispatcher(t *testing.T) {
 }
 
 func TestDispatchRejectsAttemptBelongingToAnotherTaskBeforeDispatcher(t *testing.T) {
+	t.Parallel()
 	base := newTestServer(t)
 	dispatcher := &fakeDispatcher{}
 	server := NewServerWithDispatcher(base.store, dispatcher)

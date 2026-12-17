@@ -161,6 +161,7 @@ func (withoutFrozenRoute) GetAttemptRoute(context.Context, string, string) (stor
 }
 
 func TestCreateJobIsIdempotentPerAttempt(t *testing.T) {
+	t.Parallel()
 	r := &fakeRuntime{}
 	e := New(r, &fakeHandles{})
 	req := JobRequest{TaskID: "task-1", AttemptID: "attempt-1", Prompt: "run tests"}
@@ -177,6 +178,7 @@ func TestCreateJobIsIdempotentPerAttempt(t *testing.T) {
 	}
 }
 func TestExecutorDelegatesMessageCancellationAndResult(t *testing.T) {
+	t.Parallel()
 	r := &fakeRuntime{results: map[string]Result{"job-1": {Output: "ok", CommitSHA: "abc123"}}}
 	e := New(r, &fakeHandles{})
 	j, err := e.CreateJob(context.Background(), JobRequest{TaskID: "task-1", AttemptID: "attempt-1"})
@@ -201,6 +203,7 @@ func TestExecutorDelegatesMessageCancellationAndResult(t *testing.T) {
 	}
 }
 func TestUnknownCreateCannotReplayAndCanReconcile(t *testing.T) {
+	t.Parallel()
 	r := &fakeRuntime{createErr: ErrUnknown}
 	h := &fakeHandles{}
 	e := New(r, h)
@@ -228,6 +231,7 @@ func TestUnknownCreateCannotReplayAndCanReconcile(t *testing.T) {
 }
 
 func TestObserveRejectsRuntimeIdentityMismatch(t *testing.T) {
+	t.Parallel()
 	r := &fakeRuntime{jobs: map[string]Job{"job-1": {ID: "job-1", TaskID: "another-task", AttemptID: "attempt-1", State: JobRunning}}}
 	h := &fakeHandles{handles: map[string]store.ExecutionHandle{"attempt-1": {TaskID: "task-1", AttemptID: "attempt-1", ExternalID: "job-1", State: string(HandleRunning)}}}
 	e := New(r, h)
@@ -236,6 +240,7 @@ func TestObserveRejectsRuntimeIdentityMismatch(t *testing.T) {
 	}
 }
 func TestUnknownMutationIsRejected(t *testing.T) {
+	t.Parallel()
 	h := &fakeHandles{handles: map[string]store.ExecutionHandle{"attempt-1": {AttemptID: "attempt-1", ExternalID: "job-1", State: string(HandleUnknown)}}}
 	e := New(&fakeRuntime{}, h)
 	if err := e.SendMessage(context.Background(), "job-1", "retry"); !errors.Is(err, ErrUnknownUnresolved) {
@@ -244,6 +249,7 @@ func TestUnknownMutationIsRejected(t *testing.T) {
 }
 
 func TestSendMessageForAttemptUsesExecutionHandle(t *testing.T) {
+	t.Parallel()
 	r := &fakeRuntime{}
 	e := New(r, &fakeHandles{})
 	if _, err := e.CreateJob(context.Background(), JobRequest{TaskID: "task-1", AttemptID: "attempt-1"}); err != nil {
@@ -258,6 +264,7 @@ func TestSendMessageForAttemptUsesExecutionHandle(t *testing.T) {
 }
 
 func TestSendMessageForAttemptDoesNotReplayUnknownDelivery(t *testing.T) {
+	t.Parallel()
 	r := &fakeRuntime{sendErr: ErrUnknown}
 	e := New(r, &fakeHandles{})
 	if _, err := e.CreateJob(context.Background(), JobRequest{TaskID: "task-1", AttemptID: "attempt-1"}); err != nil {

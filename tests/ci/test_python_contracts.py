@@ -724,7 +724,7 @@ sys.exit(run.run_ci_shard(0))
                 nested.write_text('import unittest\nclass Unassigned(unittest.TestCase):\n'
                                   '    def test_fail(self): self.fail("nested test was executed")\n')
                 label = {'ci': 'Test ci contracts (shard 1)', 'profiles': 'Test profiles contracts',
-                         'provisioning': 'Test provisioning contracts (shard 1)', 'contracts': 'Test recovery contracts'}[directory]
+                         'provisioning': 'Test provisioning contracts (shard 1, part 1/3)', 'contracts': 'Test recovery contracts'}[directory]
                 wrapper = '''import importlib.util, sys
 spec = importlib.util.spec_from_file_location('contracts_runner', sys.argv[1])
 run = importlib.util.module_from_spec(spec)

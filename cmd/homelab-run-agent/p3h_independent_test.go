@@ -199,6 +199,7 @@ func TestP3HCredentialShapedLocaleFailClosed(t *testing.T) {
 	}
 }
 func TestP3HUncertainNeverReplayIndependent(t *testing.T) {
+	t.Parallel()
 	s, c := startFixture(t, "exit 1\n")
 	_, e := s.Start(c)
 	if !errors.Is(e, ErrOutcomeUncertain) {

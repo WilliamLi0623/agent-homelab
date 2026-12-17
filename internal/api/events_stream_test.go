@@ -9,6 +9,7 @@ import (
 )
 
 func TestListEventsSupportsAfterCursor(t *testing.T) {
+	t.Parallel()
 	server := newTestServer(t)
 	taskID := createTestTask(t, server)
 	first := httptest.NewRecorder()
@@ -45,6 +46,7 @@ func TestListEventsSupportsAfterCursor(t *testing.T) {
 }
 
 func TestListEventsRejectsUnknownCursor(t *testing.T) {
+	t.Parallel()
 	server := newTestServer(t)
 	taskID := createTestTask(t, server)
 	recorder := httptest.NewRecorder()
@@ -55,6 +57,7 @@ func TestListEventsRejectsUnknownCursor(t *testing.T) {
 }
 
 func TestEventStreamEmitsSSEAndClosesOnTerminalEvent(t *testing.T) {
+	t.Parallel()
 	server := newTestServer(t)
 	taskID := createTestTask(t, server)
 	cancel := httptest.NewRecorder()

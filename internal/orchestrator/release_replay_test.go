@@ -29,6 +29,7 @@ func (o *cancellingStopOps) Stop(context.Context, capacity.Node) error {
 }
 
 func TestCapacityAdapterReleaseKeepsUnknownWhenCallerContextIsCancelledDuringStop(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(filepath.Join(t.TempDir(), "release.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -111,6 +112,7 @@ func (o *crashingReleaseOps) VerifyIdentity(context.Context, capacity.Node) erro
 }
 
 func TestCapacityAdapterReleaseDoesNotReplayMutationAfterCrashBeforeCheckpoint(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		crashAfter string
 		step       string
@@ -247,6 +249,7 @@ func resumeAfterBoundary(t *testing.T, boundary string) (*boundaryReleaseOps, *s
 }
 
 func TestCapacityAdapterResumedDestructiveStepRechecksGuestIdentity(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		boundary string
 		resumed  string
@@ -295,6 +298,7 @@ func TestCapacityAdapterResumedDestructiveStepRechecksGuestIdentity(t *testing.T
 }
 
 func TestCapacityAdapterResumedDestructiveStepProceedsWhenIdentityIsStillOwned(t *testing.T) {
+	t.Parallel()
 	ops, db, _, manager, config, claim := resumeAfterBoundary(t, store.ReleaseStepVerifyIdentity)
 	checksBefore := ops.identityChecks
 	if err := NewCapacityAdapterWithConfig(db, manager, config).Release(context.Background(), claim); err != nil {

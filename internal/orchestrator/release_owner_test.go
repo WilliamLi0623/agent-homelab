@@ -10,6 +10,7 @@ import (
 )
 
 func TestFreshNativeSameAdapterLoserCannotEraseLiveOwner(t *testing.T) {
+	t.Parallel()
 	ops := &overlapOps{holdOn: "stop", entered: make(chan struct{}, 2), release: make(chan struct{})}
 	db, manager, config, claim := overlapFixture(t, store.ReleaseStepVerifyIdentity, ops)
 	a := NewCapacityAdapterWithConfig(db, manager, config)

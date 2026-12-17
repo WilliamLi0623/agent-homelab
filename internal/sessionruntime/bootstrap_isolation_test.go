@@ -9,6 +9,7 @@ import (
 )
 
 func TestBootstrapIsolationRequiresOwnedFencedConfigSnapshot(t *testing.T) {
+	t.Parallel()
 	binding := consoleTestBinding()
 	owner, err := encodeOwnership(sessionOwnership{Version: 1, SessionID: binding.SessionID, EpochID: binding.EpochID, Generation: binding.Generation})
 	if err != nil {

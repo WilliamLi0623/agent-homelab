@@ -131,6 +131,7 @@ func roundTrip(t *testing.T, backend *stdioBackend, line string) rpcResponse {
 }
 
 func TestStdioInitializeAndToolsList(t *testing.T) {
+	t.Parallel()
 	backend := testBackend(t)
 	init := roundTrip(t, backend, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
 	if init.Error != nil {
@@ -152,6 +153,7 @@ func TestStdioInitializeAndToolsList(t *testing.T) {
 }
 
 func TestStdioToolsCallExecutesGuardrailedTools(t *testing.T) {
+	t.Parallel()
 	backend := testBackend(t)
 	call := roundTrip(t, backend, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_worker","arguments":{"profile":"standard","card_id":"card-1","idempotency_key":"card-1:attempt:1:create"}}}`)
 	if call.Error != nil {
@@ -174,6 +176,7 @@ func TestStdioToolsCallExecutesGuardrailedTools(t *testing.T) {
 }
 
 func TestStdioToolsCallUnknownIsErrorResult(t *testing.T) {
+	t.Parallel()
 	backend := testBackend(t)
 	call := roundTrip(t, backend, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"missing","arguments":{}}}`)
 	if call.Error != nil {
@@ -189,6 +192,7 @@ func TestStdioToolsCallUnknownIsErrorResult(t *testing.T) {
 }
 
 func TestStdioToolsCallInvalidParamsIsErrorResult(t *testing.T) {
+	t.Parallel()
 	backend := testBackend(t)
 	call := roundTrip(t, backend, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"destroy_worker","arguments":{"vmid":101,"card_id":"c1"}}}`)
 	if call.Error != nil {
@@ -226,6 +230,7 @@ func TestStdioRunRejectsOversizeLine(t *testing.T) {
 }
 
 func TestStdioRunRequiresConfig(t *testing.T) {
+	t.Parallel()
 	var output bytes.Buffer
 	err := run(strings.NewReader(""), &output)
 	if err == nil {
@@ -243,6 +248,7 @@ func (f *fakeSSHMain) FindRun(ctx context.Context, req opsmcp.StartRunRequest) (
 }
 
 func TestAttemptRefusalSurvivesStdioFraming(t *testing.T) {
+	t.Parallel()
 	for _, params := range []string{
 		`{"name":"reuse_worker","arguments":{}}`,
 		`{"name":"switch_harness","arguments":{}}`,

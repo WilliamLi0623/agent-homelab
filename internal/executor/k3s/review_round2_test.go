@@ -18,6 +18,7 @@ import (
 // its own MESSAGE operation: the handle is usable again, across a restart,
 // and a later message is delivered once. Synthetic transport and SQLite.
 func TestMessageBeforeWorkerPodIsListedIsARefusalNotAnUnknownDelivery(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	var ready atomic.Bool
 	var posts atomic.Int32
@@ -58,6 +59,7 @@ func TestMessageBeforeWorkerPodIsListedIsARefusalNotAnUnknownDelivery(t *testing
 // cluster: its CREATE intent is cleared instead of left UNKNOWN, and a later
 // valid creation submits exactly once.
 func TestCreateRefusedByLocalValidationClearsItsIntent(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	request := f.createFixture(t)
 	var requests, posts atomic.Int32
@@ -97,6 +99,7 @@ func TestCreateRefusedByLocalValidationClearsItsIntent(t *testing.T) {
 // the kind that was deleted. A syntactically valid object of another kind
 // that echoes the name and UID does not establish the deletion.
 func TestJobDeleteReplyOfAnotherKindIsNotAnAcknowledgment(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"Pod", "Node", "Job"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newProtocolFixture(t)
@@ -128,6 +131,7 @@ func TestJobDeleteReplyOfAnotherKindIsNotAnAcknowledgment(t *testing.T) {
 }
 
 func TestPodAndNodeDeleteRepliesMustNameTheirKind(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"Job", "Node", "Pod"} {
 		t.Run("pod_reply_"+kind, func(t *testing.T) {
 			var deletes atomic.Int32
@@ -179,6 +183,7 @@ func TestPodAndNodeDeleteRepliesMustNameTheirKind(t *testing.T) {
 // same complete route projection as every later operation: an extra route
 // label is a mismatch, and the creation stays unresolved.
 func TestInitialJobEvidenceRejectsAnExtraRouteLabel(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{"existing", "create_reply"} {
 		t.Run(phase, func(t *testing.T) {
 			f := newProtocolFixture(t)

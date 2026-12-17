@@ -14,6 +14,7 @@ import (
 )
 
 func TestX2CommandChild(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("X2_COMMAND_CHILD") != "1" {
 		return
 	}
@@ -47,6 +48,7 @@ func x2Command(t *testing.T, path string, args ...string) (int, string, string) 
 }
 
 func TestX2InitializeCommand(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -110,6 +112,7 @@ func TestX2InitializeCommand(t *testing.T) {
 }
 
 func TestX2InitializeRefusals(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"nonempty", "existing-journal", "symlink-dir", "symlink-ancestor", "symlink-journal", "mode", "missing-directory", "relative", "wrong-name", "empty"} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -192,6 +195,7 @@ func TestCommandServingArguments(t *testing.T) {
 }
 
 func TestX2CommandStrictArguments(t *testing.T) {
+	t.Parallel()
 	for _, args := range [][]string{{"stdio"}, {"check-config", "extra"}, {"check-config", ""}, {"check-config "}, {" check-config"}, {"initialize-journal", "extra"}, {"initialize-journal", "--path", "synthetic-private-value"}, {"unknown"}, {"--version", "extra"}, {"--help", "extra"}} {
 		dir := t.TempDir()
 		code, out, errOut := x2Command(t, filepath.Join(dir, "journal.json"), args...)

@@ -9,6 +9,7 @@ import (
 )
 
 func TestParseOriginalCommandAllowlist(t *testing.T) {
+	t.Parallel()
 	_, c := startFixture(t, "exit 0\n")
 	_ = wireCommand(t, boundWire(t, c))
 	for _, action := range []string{"status", "tail", "cancel", "collect", "reconcile"} {
@@ -23,6 +24,7 @@ func TestParseOriginalCommandAllowlist(t *testing.T) {
 }
 
 func TestShellQuotePreventsExpansionOfPathFields(t *testing.T) {
+	t.Parallel()
 	value := "folder with spaces; $(touch marker) 'quoted'"
 	quoted := shellQuote(value)
 	if quoted != "'folder with spaces; $(touch marker) '\"'\"'quoted'\"'\"''" {
@@ -31,6 +33,7 @@ func TestShellQuotePreventsExpansionOfPathFields(t *testing.T) {
 }
 
 func TestRootAndSymlinkEscapeRejected(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	inside := filepath.Join(root, "repo")
 	outside := t.TempDir()
@@ -53,6 +56,7 @@ func TestRootAndSymlinkEscapeRejected(t *testing.T) {
 }
 
 func TestRunEnvironmentIsolated(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	store := NewStore(root, []string{root}, "", "")
 	first, err := store.runEnvironment("one", filepath.Join(root, "repo"), nil)
@@ -107,6 +111,7 @@ func TestWorkerCountsOutputAndExit(t *testing.T) {
 }
 
 func TestDuplicateRunIDNeverStartsAnotherWorker(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	work := filepath.Join(root, "repo")
 	if err := os.Mkdir(work, 0700); err != nil {

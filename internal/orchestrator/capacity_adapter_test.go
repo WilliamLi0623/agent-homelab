@@ -93,6 +93,7 @@ func (r *adapterRuntime) Stop(context.Context, int) error    { return nil }
 func (r *adapterRuntime) Destroy(context.Context, int) error { r.destroyCalls++; return nil }
 
 func TestCapacityAdapterRecordsUnknownAndDoesNotReplayCreateOrRelease(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(filepath.Join(t.TempDir(), "capacity.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -120,6 +121,7 @@ func TestCapacityAdapterRecordsUnknownAndDoesNotReplayCreateOrRelease(t *testing
 }
 
 func TestCapacityAdapterSkipsExternallyOccupiedVMID(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(filepath.Join(t.TempDir(), "capacity.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -137,6 +139,7 @@ func TestCapacityAdapterSkipsExternallyOccupiedVMID(t *testing.T) {
 }
 
 func TestCapacityAdapterRetriesDeterministicVMIDCollision(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(filepath.Join(t.TempDir(), "capacity.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -154,6 +157,7 @@ func TestCapacityAdapterRetriesDeterministicVMIDCollision(t *testing.T) {
 }
 
 func TestCapacityAdapterRemovesRejectedCreateClaimSoRetryCanProceed(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(filepath.Join(t.TempDir(), "capacity.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -179,6 +183,7 @@ func TestCapacityAdapterRemovesRejectedCreateClaimSoRetryCanProceed(t *testing.T
 }
 
 func TestCapacityAdapterSameAttemptIsIdempotentAndDoesNotCreateTwice(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(filepath.Join(t.TempDir(), "capacity.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -204,6 +209,7 @@ func TestCapacityAdapterSameAttemptIsIdempotentAndDoesNotCreateTwice(t *testing.
 }
 
 func TestCapacityAdapterReleaseFailsClosedBeforeFullLifecycle(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(filepath.Join(t.TempDir(), "capacity.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -224,6 +230,7 @@ func TestCapacityAdapterReleaseFailsClosedBeforeFullLifecycle(t *testing.T) {
 }
 
 func TestCapacityAdapterReleasePersistsOrderAndIsIdempotent(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(filepath.Join(t.TempDir(), "capacity.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -263,6 +270,7 @@ func TestCapacityAdapterReleasePersistsOrderAndIsIdempotent(t *testing.T) {
 }
 
 func TestCapacityAdapterDelayedStopIsNotReplayedAfterRefusedAbsent(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(filepath.Join(t.TempDir(), "capacity.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -318,6 +326,7 @@ func TestCapacityAdapterDelayedStopIsNotReplayedAfterRefusedAbsent(t *testing.T)
 }
 
 func TestCapacityAdapterObservedEffectAdvancesWithoutReplay(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(filepath.Join(t.TempDir(), "capacity.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -370,6 +379,7 @@ func TestCapacityAdapterObservedEffectAdvancesWithoutReplay(t *testing.T) {
 }
 
 func TestCapacityAdapterImplementsCapacityWithDeterministicGeneration(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(filepath.Join(t.TempDir(), "capacity.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -398,6 +408,7 @@ func TestCapacityAdapterImplementsCapacityWithDeterministicGeneration(t *testing
 }
 
 func TestCapacityAdapterReturnsUnknownWhenUnknownPersistenceFailsAndNeverRetries(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(filepath.Join(t.TempDir(), "capacity.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -426,6 +437,7 @@ func TestCapacityAdapterReturnsUnknownWhenUnknownPersistenceFailsAndNeverRetries
 }
 
 func TestCapacityAdapterClaimUsesConfiguredTemplateAndNilReceiverFailsClosed(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(filepath.Join(t.TempDir(), "capacity.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -464,6 +476,7 @@ func (r *interferingRuntime) Create(ctx context.Context, request capacity.Create
 }
 
 func TestCapacityClaimIsNotOverwrittenByAWriterThatDidNotObserveItsState(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(filepath.Join(t.TempDir(), "claim.sqlite"))
 	if err != nil {
 		t.Fatal(err)

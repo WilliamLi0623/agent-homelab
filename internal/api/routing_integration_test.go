@@ -34,6 +34,7 @@ func (r *integrationQuotaReader) Read(context.Context) (codexrouting.QuotaSnapsh
 }
 
 func TestQuotaCoordinatorToFrozenAttemptRouteIntegration(t *testing.T) {
+	t.Parallel()
 	base := newTestServer(t)
 	dispatcher := &fakeDispatcher{}
 	server := NewServerWithRoutingStateAndRoutes(base.store, dispatcher, nil, nil, nil, testRoutingToken, testAPIroutes(), true)
@@ -94,6 +95,7 @@ func TestQuotaCoordinatorToFrozenAttemptRouteIntegration(t *testing.T) {
 }
 
 func TestFirstAttemptUsesConfiguredNormalRouteWhenStateIsMissing(t *testing.T) {
+	t.Parallel()
 	base := newTestServer(t)
 	server := NewServerWithRoutingStateAndRoutes(base.store, &fakeDispatcher{}, nil, nil, nil, testRoutingToken, testAPIroutes(), true)
 	taskID := createTaskWithKey(t, server, "first-attempt-default-normal")
@@ -109,6 +111,7 @@ func TestFirstAttemptUsesConfiguredNormalRouteWhenStateIsMissing(t *testing.T) {
 }
 
 func TestFirstAttemptStillFailsClosedWithoutNormalRouteConfiguration(t *testing.T) {
+	t.Parallel()
 	base := newTestServer(t)
 	server := NewServerWithRoutingStateAndRoutes(base.store, nil, nil, nil, nil, testRoutingToken, modelrouter.RouteConfig{}, true)
 	taskID := createTaskWithKey(t, server, "first-attempt-no-normal-route")
@@ -120,6 +123,7 @@ func TestFirstAttemptStillFailsClosedWithoutNormalRouteConfiguration(t *testing.
 }
 
 func TestDispatchUsesFrozenRouteAfterProviderConfigurationChanges(t *testing.T) {
+	t.Parallel()
 	base := newTestServer(t)
 	dispatcher := &fakeDispatcher{}
 	originalConfig := testAPIroutes()

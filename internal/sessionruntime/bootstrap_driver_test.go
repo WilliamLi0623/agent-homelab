@@ -35,6 +35,7 @@ func (s *bootstrapBoundStageFake) Observe(context.Context, store.SessionRuntimeB
 }
 
 func TestBootstrapStageDriverDispatchesEachOrderedStage(t *testing.T) {
+	t.Parallel()
 	stages := make(map[store.SessionBootstrapStage]bootstrapBoundStage, len(bootstrapStages()))
 	for _, name := range bootstrapStages() {
 		stages[name] = &bootstrapBoundStageFake{name: string(name), verified: true}
@@ -74,6 +75,7 @@ func TestBootstrapStageDriverDispatchesEachOrderedStage(t *testing.T) {
 }
 
 func TestBootstrapStageDriverRejectsIncompleteOrUnexpectedStageSet(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		mutate func(map[store.SessionBootstrapStage]bootstrapBoundStage)
@@ -102,6 +104,7 @@ func TestBootstrapStageDriverRejectsIncompleteOrUnexpectedStageSet(t *testing.T)
 }
 
 func TestBootstrapStageDriverDoesNotHideStageErrors(t *testing.T) {
+	t.Parallel()
 	stages := make(map[store.SessionBootstrapStage]bootstrapBoundStage, len(bootstrapStages()))
 	for _, stage := range bootstrapStages() {
 		stages[stage] = &bootstrapBoundStageFake{verified: true}

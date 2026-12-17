@@ -34,6 +34,7 @@ func allAuthRoutes(t *testing.T) *Server {
 	return s
 }
 func TestAuthRouteTableGolden(t *testing.T) {
+	t.Parallel()
 	want := []Route{
 		{"GET /v1/health", authPublic, ""}, {"GET /v1/ready", authPublic, ""}, {"GET /v1/status", authPrincipal, "read"},
 		{"POST /v1/tasks", authPrincipal, "task-write"}, {"GET /v1/tasks", authPrincipal, "read"}, {"GET /v1/tasks/{id}", authPrincipal, "read"},
@@ -68,6 +69,7 @@ func TestAuthRouteTableGolden(t *testing.T) {
 	}
 }
 func TestAuthRouteRegistrationCannotBypassClassification(t *testing.T) {
+	t.Parallel()
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
@@ -91,6 +93,7 @@ func TestAuthRouteRegistrationCannotBypassClassification(t *testing.T) {
 	}
 }
 func TestAuthNewRouteRequiresExplicitClassification(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		class authClass
 		scope string

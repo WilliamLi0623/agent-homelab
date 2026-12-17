@@ -41,6 +41,7 @@ func mustJSONValue(value any) string {
 }
 
 func TestFrozenRouteIsCheckedBeforeCancel(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	var deletes atomic.Int32
 	labels := routeLabels(frozenTestRoute())
@@ -61,6 +62,7 @@ func TestFrozenRouteIsCheckedBeforeCancel(t *testing.T) {
 }
 
 func TestFrozenRouteIsCheckedBeforeDelivery(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	var posts atomic.Int32
 	labels := routeLabels(frozenTestRoute())
@@ -83,6 +85,7 @@ func TestFrozenRouteIsCheckedBeforeDelivery(t *testing.T) {
 }
 
 func TestWorkerEventsMustBeAStringArray(t *testing.T) {
+	t.Parallel()
 	cases := map[string]struct {
 		events string
 		valid  bool
@@ -123,6 +126,7 @@ func TestWorkerEventsMustBeAStringArray(t *testing.T) {
 }
 
 func TestExistingJobCreationRequiresCompleteIdentity(t *testing.T) {
+	t.Parallel()
 	cases := map[string]func(metadata map[string]any){
 		"missing_uid":     func(m map[string]any) { delete(m, "uid") },
 		"empty_uid":       func(m map[string]any) { m["uid"] = "" },
@@ -180,6 +184,7 @@ func TestExistingJobCreationRequiresCompleteIdentity(t *testing.T) {
 // the malformed replies of the protocol. Each must leave the operation UNKNOWN
 // and a second call must submit nothing.
 func TestMalformedReplyTableForJobMethods(t *testing.T) {
+	t.Parallel()
 	type method struct {
 		name     string
 		identity [2]string
@@ -252,6 +257,7 @@ func TestMalformedReplyTableForJobMethods(t *testing.T) {
 }
 
 func TestMalformedReplyTableForNodeLifecycle(t *testing.T) {
+	t.Parallel()
 	const node = "codex-node"
 	nodeReplies := k8sMalformedReplies(node, "node-uid")
 	nodeReplies["not_cordoned"] = `{"kind":"Node","apiVersion":"v1","metadata":{"name":"` + node + `"},"spec":{"unschedulable":false}}`

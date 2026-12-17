@@ -10,6 +10,7 @@ import (
 )
 
 func TestSelectedEnvironmentNeverNil(t *testing.T) {
+	t.Parallel()
 	for _, harness := range []string{"codex", "claude-code", "opencode"} {
 		for _, includeRunState := range []bool{false, true} {
 			for _, source := range [][]string{nil, {}, {"BUILD_TOKEN=synthetic-review-only"}} {
@@ -26,6 +27,7 @@ func TestSelectedEnvironmentNeverNil(t *testing.T) {
 // regression for every harness. Record names only; all credentials are synthetic.
 // This entry is private and is not accepted by the SSH command parser.
 func TestRV3P3DirectPrivateSupervisorEnvironment(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		binary      string
 		credentials []string

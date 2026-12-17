@@ -6,6 +6,7 @@ import (
 )
 
 func TestBootstrapNetworkEnableFormUsesDigestAndPreservesNICOptions(t *testing.T) {
+	t.Parallel()
 	config := map[string]json.RawMessage{"digest": json.RawMessage(`"0123456789012345678901234567890123456789"`), "net0": json.RawMessage(`"name=eth0,bridge=vmbr0,hwaddr=AA:BB:CC:DD:EE:FF,ip=dhcp,link_down=1,tag=20,firewall=1"`), "net1": json.RawMessage(`"name=eth1,ip=dhcp,link_down=1"`)}
 	form, err := bootstrapNetworkEnableForm(config)
 	if err != nil {
@@ -17,6 +18,7 @@ func TestBootstrapNetworkEnableFormUsesDigestAndPreservesNICOptions(t *testing.T
 }
 
 func TestBootstrapNetworkEnableFormRejectsUnverifiedSnapshots(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, digest, network string }{
 		{"missing digest", `null`, `"name=eth0,ip=dhcp,link_down=1"`},
 		{"invalid digest", `"not-a-digest"`, `"name=eth0,ip=dhcp,link_down=1"`},

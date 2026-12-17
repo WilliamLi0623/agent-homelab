@@ -59,6 +59,7 @@ func drainRuntime(server *httptest.Server) *KubernetesRuntime {
 }
 
 func TestDrainDeletesPodsOnlyWithTheirListedUIDPrecondition(t *testing.T) {
+	t.Parallel()
 	state := &drainServer{deleteStatus: http.StatusOK, listed: `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"work","namespace":"default","uid":"work-uid-1"},"spec":{"nodeName":"codex-node"},"status":{"phase":"Running"}}]}`}
 	server := httptest.NewServer(state.handler(t))
 	defer server.Close()
@@ -71,6 +72,7 @@ func TestDrainDeletesPodsOnlyWithTheirListedUIDPrecondition(t *testing.T) {
 }
 
 func TestDrainDoesNotFailWhenAListedPodWasReplacedBeforeItsDelete(t *testing.T) {
+	t.Parallel()
 	// The precondition fails: the Pod at that name is no longer the listed
 	// one. It is not deleted, and the next listing decides what remains.
 	state := &drainServer{deleteStatus: http.StatusConflict, listed: `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"work","namespace":"default","uid":"work-uid-1"},"spec":{"nodeName":"codex-node"},"status":{"phase":"Running"}}]}`}
@@ -85,6 +87,7 @@ func TestDrainDoesNotFailWhenAListedPodWasReplacedBeforeItsDelete(t *testing.T) 
 }
 
 func TestDrainRefusesAPodListedWithoutAUID(t *testing.T) {
+	t.Parallel()
 	state := &drainServer{deleteStatus: http.StatusOK, listed: `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"work","namespace":"default"},"spec":{"nodeName":"codex-node"},"status":{"phase":"Running"}}]}`}
 	server := httptest.NewServer(state.handler(t))
 	defer server.Close()

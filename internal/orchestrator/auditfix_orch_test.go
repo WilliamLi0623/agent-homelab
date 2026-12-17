@@ -47,6 +47,7 @@ func auditfixCount(order []string, step string) int {
 // a failure injected at each local write after the teardown, without any
 // second teardown or Job submission.
 func TestDefiniteCreateRefusalLeavesATerminalRetryableAttempt(t *testing.T) {
+	t.Parallel()
 	for _, inject := range []struct{ name, trigger string }{
 		{"uninterrupted", ""},
 		{"lost-final-released-write", `CREATE TRIGGER auditfix_fail BEFORE UPDATE ON execution_handles WHEN NEW.state='RELEASED' BEGIN SELECT RAISE(ABORT,'synthetic settlement failure'); END`},
@@ -110,6 +111,7 @@ func TestDefiniteCreateRefusalLeavesATerminalRetryableAttempt(t *testing.T) {
 // The terminal record requires proof that no Job ever ran: a pinned Job or a
 // release that has not completed is never turned into a refusal.
 func TestReleasedUnstartedFailureRefusesWithoutProof(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newCreateRecoveryFixture(t)
 	f.dispatch(t, false)
@@ -146,6 +148,7 @@ func (r *raceRuntime) Observe(ctx context.Context, vmid int) (capacity.Node, err
 // AUDIT finding 2 (P2): a duplicate capacity request that read the reservation
 // must not report readiness unless the claim is durably READY.
 func TestDuplicateCapacityRequestRevalidatesDurableReadiness(t *testing.T) {
+	t.Parallel()
 	for _, lostReady := range []bool{true, false} {
 		t.Run(map[bool]string{true: "lost-ready", false: "ready-control"}[lostReady], func(t *testing.T) {
 			ctx := context.Background()
@@ -257,6 +260,7 @@ func (p auditfixPlatform) Observe(context.Context, int) (capacity.Node, error) {
 // AUDIT finding 3 (P2): a cancellation before any Job was admitted completes
 // through the production pinned cleanup.
 func TestNeverStartedCancellationCompletesPinnedCleanup(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newCreateRecoveryFixture(t)
 	request, err := f.control.PrepareJob(ctx, k3s.JobRequest{TaskID: f.task.ID, AttemptID: f.attempt.ID, Repository: f.task.Repository, BaseRef: "main", Prompt: "initial", ValidationCommand: []string{"true"}, WorkspacePath: "/workspace/" + f.attempt.ID, Route: &f.route})
@@ -310,6 +314,7 @@ func TestNeverStartedCancellationCompletesPinnedCleanup(t *testing.T) {
 // destructive step is not an UNKNOWN destroy; once the check succeeds the
 // first destroy is submitted exactly once.
 func TestReadOnlyIdentityFailureDoesNotInventUnknownDestroy(t *testing.T) {
+	t.Parallel()
 	ops, db, _, manager, config, claim := resumeAfterBoundary(t, store.ReleaseStepVerifyStopped)
 	ops.identityErr = capacity.ErrUnknown
 	if err := NewCapacityAdapterWithConfig(db, manager, config).Release(context.Background(), claim); !errors.Is(err, ErrCapacityReleaseUnsafe) {
@@ -339,6 +344,7 @@ func (auditfixFailingWorker) ReconcileMaintenance(context.Context, store.Executi
 
 // AUDIT finding 5 (P2): one failed pass does not end the background loop.
 func TestObservationLoopSurvivesTransientPassFailure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, path, task, attempt := p18Fixture(t)
 	if _, _, err := db.ClaimCapacity(ctx, store.CapacityClaimRequest{TaskID: task.ID, AttemptID: attempt.ID, Generation: deterministicGeneration(task.ID, attempt.ID), Priority: 1}); err != nil {
@@ -380,6 +386,7 @@ func TestObservationLoopSurvivesTransientPassFailure(t *testing.T) {
 
 // AUDIT finding 6 (P2): STOPPED evidence must name the expected worker.
 func TestStoppedEvidenceMustNameTheExpectedWorker(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, observed string
 		ok             bool

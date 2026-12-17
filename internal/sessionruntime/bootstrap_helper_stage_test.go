@@ -14,6 +14,7 @@ import (
 )
 
 func TestBootstrapHelperStageVerifiesCacheAndPinsGenerationWithoutRetry(t *testing.T) {
+	t.Parallel()
 	registry, binding := materialRegistryFixture(t)
 	if _, err := registry.Prepare(context.Background(), binding); err != nil {
 		t.Fatal(err)
@@ -87,6 +88,7 @@ func TestBootstrapHelperStageVerifiesCacheAndPinsGenerationWithoutRetry(t *testi
 // A failed address resolution happens before any guest side effect; its typed
 // cause must reach the logged class instead of collapsing to the stage error.
 func TestBootstrapHelperStageCarriesTypedResolveCauseWithoutInstalling(t *testing.T) {
+	t.Parallel()
 	registry, binding := materialRegistryFixture(t)
 	if _, err := registry.Prepare(context.Background(), binding); err != nil {
 		t.Fatal(err)

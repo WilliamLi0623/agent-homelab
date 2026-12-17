@@ -12,6 +12,7 @@ import (
 )
 
 func TestUnicodeDestroyReceiptKeepsExactIntentAndVMIDAcrossReopen(t *testing.T) {
+	t.Parallel()
 	for _, escaped := range []bool{false, true} {
 		for _, reverse := range []bool{false, true} {
 			name := "literal"

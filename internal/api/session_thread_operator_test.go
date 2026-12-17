@@ -39,6 +39,7 @@ func (f *fakeSessionThread) VerifyThread(ctx context.Context, _, _ string) (sess
 }
 
 func TestSessionThreadOperatorRoutes(t *testing.T) {
+	t.Parallel()
 	server, _ := newSessionOperatorServer(t, &operatorFakeRuntime{})
 	if err := server.EnableSessionThreadOperator(nil); err == nil {
 		t.Fatal("thread routes were enabled without a service")

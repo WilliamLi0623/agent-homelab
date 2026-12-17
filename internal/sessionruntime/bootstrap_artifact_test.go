@@ -15,6 +15,7 @@ import (
 )
 
 func TestBootstrapArtifactVerifierAcceptsOnlyCompletePinnedBundle(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("artifact owner/mode verification is Linux-specific")
 	}
@@ -33,6 +34,7 @@ func TestBootstrapArtifactVerifierAcceptsOnlyCompletePinnedBundle(t *testing.T) 
 }
 
 func TestBootstrapArtifactVerifierHonorsCancellation(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("artifact owner/mode verification is Linux-specific")
 	}
@@ -49,6 +51,7 @@ func TestBootstrapArtifactVerifierHonorsCancellation(t *testing.T) {
 }
 
 func TestBootstrapArtifactVerifierRejectsIncompleteTamperedAndExtraFiles(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("artifact owner/mode verification is Linux-specific")
 	}
@@ -100,6 +103,7 @@ func TestBootstrapArtifactVerifierRejectsIncompleteTamperedAndExtraFiles(t *test
 }
 
 func TestBootstrapCodex0155BundlePinsObservedLXC3006Files(t *testing.T) {
+	t.Parallel()
 	if bootstrapCodex0155Bundle.version != "0.155.0" || bootstrapCodex0155Bundle.target != "x86_64-unknown-linux-musl" || len(bootstrapCodex0155Bundle.files) != 44 {
 		t.Fatalf("bundle identity = %q/%q with %d files", bootstrapCodex0155Bundle.version, bootstrapCodex0155Bundle.target, len(bootstrapCodex0155Bundle.files))
 	}
@@ -114,6 +118,7 @@ func TestBootstrapCodex0155BundlePinsObservedLXC3006Files(t *testing.T) {
 }
 
 func TestBootstrapCodex0155BundleValidatesConfiguredArtifactRoot(t *testing.T) {
+	t.Parallel()
 	root := os.Getenv("CODEX_P28_ARTIFACT_ROOT")
 	if root == "" {
 		t.Skip("set CODEX_P28_ARTIFACT_ROOT for an opt-in live artifact verification")
@@ -125,6 +130,7 @@ func TestBootstrapCodex0155BundleValidatesConfiguredArtifactRoot(t *testing.T) {
 }
 
 func TestBootstrapCodexBundleSelectionIsVersionPinnedAndKeepsRollback(t *testing.T) {
+	t.Parallel()
 	for _, version := range []string{"0.155.0", "0.160.0"} {
 		bundle, err := bootstrapCodexBundleForVersion(version)
 		if err != nil {
@@ -147,6 +153,7 @@ func TestBootstrapCodexBundleSelectionIsVersionPinnedAndKeepsRollback(t *testing
 }
 
 func TestBootstrapCodex0160ManifestMatchesReleaseRootWhenProvided(t *testing.T) {
+	t.Parallel()
 	root := os.Getenv("P28_CODEX0160_ARTIFACT_ROOT")
 	if root == "" {
 		t.Skip("set P28_CODEX0160_ARTIFACT_ROOT to verify the downloaded official Linux release bundle")

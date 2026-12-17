@@ -61,6 +61,7 @@ func TestExportBootstrapTLSArchiveStreamsFixedBytesAndReturnsIntegrityAndIsolati
 }
 
 func TestBootstrapTLSArchiveCommandMarkersAlwaysMatchArchiveDecoderAlphabet(t *testing.T) {
+	t.Parallel()
 	for attempt := 0; attempt < 128; attempt++ {
 		markers, _, err := makeBootstrapTLSArchiveCommand()
 		if err != nil {
@@ -75,6 +76,7 @@ func TestBootstrapTLSArchiveCommandMarkersAlwaysMatchArchiveDecoderAlphabet(t *t
 }
 
 func TestBootstrapSessionImageArchiveCommandUsesExactAllowlistedRoots(t *testing.T) {
+	t.Parallel()
 	policy := bootstrapArchivePolicySessionImageCredentialsV2
 	roots, ok := bootstrapArchivePolicyRoots(policy)
 	if !ok || len(roots) != 23 {
@@ -145,6 +147,7 @@ func TestExportBootstrapSessionImageArchiveUsesCombinedPolicy(t *testing.T) {
 }
 
 func TestBootstrapTLSArchiveFixedCommandRequiresSuccessfulTarPipeline(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("Linux shell characterization; skipped explicitly on non-Linux hosts")
 	}

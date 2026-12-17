@@ -47,6 +47,7 @@ func (b authUnreadBody) Read([]byte) (int, error) {
 func (b authUnreadBody) Close() error { return nil }
 
 func TestRequestAuthRejectsBeforeDependencies(t *testing.T) {
+	t.Parallel()
 	token := strings.Repeat("a", 43)
 	s := NewServer(nil)
 	if err := s.EnableRequestAuth(requestAuthFixture(t, token, "read"), nil); err != nil {
@@ -87,6 +88,7 @@ func TestRequestAuthRejectsBeforeDependencies(t *testing.T) {
 }
 
 func TestRequestAuthSevenScopeMatrix(t *testing.T) {
+	t.Parallel()
 	routes := NewServer(nil).Routes()
 	for _, scope := range []string{"read", "task-write", "task-cancel", "attempt-write", "turn", "dispatch", "complete"} {
 		s := &Server{mux: newRouteMux()}
@@ -128,6 +130,7 @@ func TestRequestAuthSevenScopeMatrix(t *testing.T) {
 }
 
 func TestRequestAuthSpecialTokenIsolation(t *testing.T) {
+	t.Parallel()
 	principalToken := strings.Repeat("p", 43)
 	s := allAuthRoutes(t)
 	if err := s.EnableRequestAuth(requestAuthFixture(t, principalToken, "read", "task-write", "task-cancel", "attempt-write", "turn", "dispatch", "complete"), nil); err != nil {
@@ -156,6 +159,7 @@ func TestRequestAuthSpecialTokenIsolation(t *testing.T) {
 	}
 }
 func TestRequestAuthSpecialCollisionBothEnableOrders(t *testing.T) {
+	t.Parallel()
 	token := strings.Repeat("a", 43)
 	for _, class := range []string{"session", "recovery", "routing"} {
 		for _, principalFirst := range []bool{false, true} {
@@ -216,6 +220,7 @@ func TestRequestAuthSpecialCollisionBothEnableOrders(t *testing.T) {
 }
 
 func TestRequestAuthDeniedRequestsLeaveStoreAndDependenciesUntouched(t *testing.T) {
+	t.Parallel()
 	database, taskID, attemptID := continuationFixture(t)
 	dispatcher := &fakeDispatcher{}
 	completer := &fakeCompleter{}
@@ -285,6 +290,7 @@ func TestRequestAuthDeniedRequestsLeaveStoreAndDependenciesUntouched(t *testing.
 }
 
 func TestRequestAuthAuditRedactionAndRateLimit(t *testing.T) {
+	t.Parallel()
 	token := strings.Repeat("a", 43)
 	var logs bytes.Buffer
 	s := &Server{mux: newRouteMux()}
@@ -321,6 +327,7 @@ func TestRequestAuthAuditRedactionAndRateLimit(t *testing.T) {
 }
 
 func TestRequestAuthHEADAndStreamWriterPreserved(t *testing.T) {
+	t.Parallel()
 	token := strings.Repeat("a", 43)
 	s := &Server{mux: newRouteMux()}
 	if err := s.EnableRequestAuth(requestAuthFixture(t, token, "read"), nil); err != nil {

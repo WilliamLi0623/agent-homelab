@@ -61,6 +61,7 @@ const (
 // is not a Pod. It must leave the drain unresolved before any Pod reference is
 // built: no DELETE, no mirror/DaemonSet exemption, no completed drain.
 func TestDrainRejectsExplicitlyForeignListItemType(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []struct {
 		name       string
 		controlled bool
@@ -99,6 +100,7 @@ func TestDrainRejectsExplicitlyForeignListItemType(t *testing.T) {
 // Positive controls: untyped items (the normal list shape) and items typed as
 // core/v1 Pods keep today's behavior in both modes.
 func TestDrainAcceptsUntypedAndCoreV1PodListItems(t *testing.T) {
+	t.Parallel()
 	for _, typeMeta := range []struct{ name, meta string }{
 		{"untyped", ``},
 		{"pod-v1", `"kind":"Pod","apiVersion":"v1",`},

@@ -11,6 +11,7 @@ import (
 )
 
 func TestConflictRequiresTransportStatus(t *testing.T) {
+	t.Parallel()
 	for _, text := range []string{"", "HTTP 409"} {
 		for _, code := range []int{200, 307, 403, 404, 409, 500} {
 			t.Run(fmt.Sprintf("%d/%s", code, text), func(t *testing.T) {
@@ -29,6 +30,7 @@ func TestConflictRequiresTransportStatus(t *testing.T) {
 }
 
 func TestUntypedRuntimeErrorCannotClearIntent(t *testing.T) {
+	t.Parallel()
 	for _, text := range []string{"", "HTTP 403", "HTTP 404", "HTTP 409"} {
 		t.Run("create/"+text, func(t *testing.T) {
 			f := newProtocolFixture(t)
@@ -65,6 +67,7 @@ func TestUntypedRuntimeErrorCannotClearIntent(t *testing.T) {
 }
 
 func TestTypedStatusAloneAuthorizesIntentClearance(t *testing.T) {
+	t.Parallel()
 	for _, code := range []int{307, 403, 404, 409, 500, 503} {
 		for _, body := range []string{"", "HTTP 403 HTTP 404 HTTP 409"} {
 			t.Run(fmt.Sprintf("%d/%s", code, body), func(t *testing.T) {
@@ -94,6 +97,7 @@ func TestTypedStatusAloneAuthorizesIntentClearance(t *testing.T) {
 }
 
 func TestDrainUnprovenReplyCannotMasqueradeAsConflict(t *testing.T) {
+	t.Parallel()
 	for _, body := range []string{"", `{"HTTP 409":0,"HTTP 409":1}`} {
 		t.Run(body, func(t *testing.T) {
 			state := &drainServer{deleteStatus: 200, listed: `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"work","namespace":"default","uid":"work-uid-1"},"spec":{"nodeName":"codex-node"},"status":{"phase":"Running"}}]}`}

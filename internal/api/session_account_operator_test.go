@@ -52,6 +52,7 @@ func (f *fakeSessionAccount) DefaultModel(context.Context, string, string) (code
 }
 
 func TestSessionAccountOperatorRequiresOperatorRoutes(t *testing.T) {
+	t.Parallel()
 	database, err := store.Open(t.TempDir() + "/account.sqlite")
 	if err != nil {
 		t.Fatal(err)

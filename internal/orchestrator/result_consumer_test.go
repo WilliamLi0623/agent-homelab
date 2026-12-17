@@ -72,6 +72,7 @@ func (o observingResults) CollectResult(context.Context, string) (k3s.Result, er
 func (o observingResults) Observe(context.Context, string) (k3s.Job, error) { return o.job, nil }
 
 func TestResultConsumerObserveAndCompleteRequiresSucceededJob(t *testing.T) {
+	t.Parallel()
 	database, task, attempt := resultConsumerFixture(t)
 	input := CompletionInput{TaskID: task.ID, AttemptID: attempt.ID, Branch: "refs/heads/task-1", ValidationCommand: []string{"go", "test"}}
 	consumer := NewLegacyResultConsumer(database, observingResults{job: k3s.Job{AttemptID: attempt.ID, State: k3s.JobPending}}, &releaseCapacity{})
@@ -85,6 +86,7 @@ func TestResultConsumerObserveAndCompleteRequiresSucceededJob(t *testing.T) {
 }
 
 func TestResultConsumerCompletesRunningJobWhenResultIsReady(t *testing.T) {
+	t.Parallel()
 	database, task, attempt := resultConsumerFixture(t)
 	input := CompletionInput{TaskID: task.ID, AttemptID: attempt.ID, Branch: "refs/heads/task-1", ValidationCommand: []string{"go", "test"}}
 	releaser := &releaseCapacity{}
@@ -99,6 +101,7 @@ func TestResultConsumerCompletesRunningJobWhenResultIsReady(t *testing.T) {
 }
 
 func TestResultConsumerObserveAndCompleteStoredRequiresPersistedSpec(t *testing.T) {
+	t.Parallel()
 	database, task, attempt := resultConsumerFixture(t)
 	consumer := NewLegacyResultConsumer(database, observingResults{job: k3s.Job{AttemptID: attempt.ID, State: k3s.JobRunning}}, &releaseCapacity{})
 	if _, _, err := consumer.ObserveAndCompleteStored(context.Background(), task.ID, attempt.ID); !errors.Is(err, store.ErrExecutionSpecNotFound) {
@@ -122,6 +125,7 @@ func (c *releaseCapacity) Release(context.Context, Claim) error {
 }
 
 func TestResultConsumerPersistsCompletionBeforeReleasingCapacity(t *testing.T) {
+	t.Parallel()
 	database, task, attempt := resultConsumerFixture(t)
 	events := []string{}
 	collector := &cancellableResultCollector{result: k3s.Result{CommitSHA: resultTestCommitSHA}, events: &events}
@@ -144,6 +148,7 @@ func TestResultConsumerPersistsCompletionBeforeReleasingCapacity(t *testing.T) {
 }
 
 func TestResultConsumerFailsClosedWhenCancellingExecutionFails(t *testing.T) {
+	t.Parallel()
 	database, task, attempt := resultConsumerFixture(t)
 	events := []string{}
 	collector := &cancellableResultCollector{result: k3s.Result{CommitSHA: resultTestCommitSHA}, events: &events, err: errors.New("cancel failed")}
@@ -163,6 +168,7 @@ func TestResultConsumerFailsClosedWhenCancellingExecutionFails(t *testing.T) {
 }
 
 func TestResultConsumerDoesNotRecollectAfterDurableCompletionWhenReleaseWasUnknown(t *testing.T) {
+	t.Parallel()
 	database, task, attempt := resultConsumerFixture(t)
 	collector := &resultCollector{result: k3s.Result{CommitSHA: resultTestCommitSHA}}
 	releaser := &releaseCapacity{err: errors.New("release outcome unknown")}
@@ -184,6 +190,7 @@ func TestResultConsumerDoesNotRecollectAfterDurableCompletionWhenReleaseWasUnkno
 }
 
 func TestObserveAndCompleteStoredRetriesOnlyReleaseAfterDurableCompletion(t *testing.T) {
+	t.Parallel()
 	database, task, attempt := resultConsumerFixture(t)
 	if _, _, err := database.EnsureAttemptExecutionSpec(context.Background(), store.AttemptExecutionSpec{TaskID: task.ID, AttemptID: attempt.ID, Branch: "refs/heads/task-1", ValidationCommand: []string{"go", "test"}}); err != nil {
 		t.Fatal(err)
@@ -210,6 +217,7 @@ func TestObserveAndCompleteStoredRetriesOnlyReleaseAfterDurableCompletion(t *tes
 }
 
 func TestResultConsumerRejectsMissingCommitAndUnknownHandle(t *testing.T) {
+	t.Parallel()
 	database, task, attempt := resultConsumerFixture(t)
 	collector := &resultCollector{}
 	releaser := &releaseCapacity{}

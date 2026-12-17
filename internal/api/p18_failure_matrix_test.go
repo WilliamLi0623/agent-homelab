@@ -75,6 +75,7 @@ func p18FailAttempt(t *testing.T, path, taskID, attemptID, state string) {
 // The HTTP preflight rejects it, while the production dispatcher retains the
 // final transactional admission fence against a cancellation racing this read.
 func TestP18DispatchAfterCancelDoesNotReachDispatcher(t *testing.T) {
+	t.Parallel()
 	dispatcher := &fakeDispatcher{}
 	server, _, _ := p18Server(t, dispatcher)
 	taskID := createTestTask(t, server)
@@ -91,6 +92,7 @@ func TestP18DispatchAfterCancelDoesNotReachDispatcher(t *testing.T) {
 // P18 cell (b) repeated cancel: cancelling twice is idempotent and records one
 // cancellation event.
 func TestP18RepeatedCancelIsIdempotentWithOneEvent(t *testing.T) {
+	t.Parallel()
 	server, database, _ := p18Server(t, nil)
 	taskID := createTestTask(t, server)
 	for i := 0; i < 3; i++ {
@@ -116,6 +118,7 @@ func TestP18RepeatedCancelIsIdempotentWithOneEvent(t *testing.T) {
 // P18 cell (b) cancel after completion: a SUCCEEDED task cannot be cancelled
 // and keeps its state.
 func TestP18CancelAfterCompletionIsRejectedAndKeepsSucceeded(t *testing.T) {
+	t.Parallel()
 	server, database, _ := p18Server(t, nil)
 	taskID := createTestTask(t, server)
 	attemptID := startIntegrationAttempt(t, server, taskID)
@@ -135,6 +138,7 @@ func TestP18CancelAfterCompletionIsRejectedAndKeepsSucceeded(t *testing.T) {
 // accepted (the downstream calls are idempotent); a repeat with a different
 // validation command conflicts and never reaches the dispatcher.
 func TestP18DuplicateDispatchIdenticalAcceptedConflictingRejected(t *testing.T) {
+	t.Parallel()
 	dispatcher := &fakeDispatcher{}
 	server, _, _ := p18Server(t, dispatcher)
 	taskID := createTestTask(t, server)
@@ -157,6 +161,7 @@ func TestP18DuplicateDispatchIdenticalAcceptedConflictingRejected(t *testing.T) 
 // attempt and a retry over a non-terminal attempt are both refused, so a
 // double submit cannot create a second concurrent worker for one task.
 func TestP18DuplicateStartAndRetryWhileActiveCreateNoSecondAttempt(t *testing.T) {
+	t.Parallel()
 	server, database, _ := p18Server(t, nil)
 	taskID := createTestTask(t, server)
 	startIntegrationAttempt(t, server, taskID)
@@ -181,6 +186,7 @@ func TestP18DuplicateStartAndRetryWhileActiveCreateNoSecondAttempt(t *testing.T)
 // production code writes either (see KNOWN DEFECT P18-D3 in the matrix
 // document).
 func TestP18RetryAfterFailureFailsOverToNewRouteOnFreshAttempt(t *testing.T) {
+	t.Parallel()
 	dispatcher := &fakeDispatcher{}
 	server, database, path := p18Server(t, dispatcher)
 	ctx := context.Background()

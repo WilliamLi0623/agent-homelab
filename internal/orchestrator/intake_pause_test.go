@@ -21,6 +21,7 @@ func (o *pausedObserver) Observe(context.Context, string) (k3s.Job, error) {
 // A paused coordinator withholds an attempt's initial turn. The loop counts
 // that as paused, not as an error or a failure, and settles nothing.
 func TestObservationLoopCountsWithheldInitialTurnAsPaused(t *testing.T) {
+	t.Parallel()
 	database, task, attempt := resultConsumerFixture(t)
 	if _, _, err := database.EnsureAttemptExecutionSpec(context.Background(), store.AttemptExecutionSpec{TaskID: task.ID, AttemptID: attempt.ID, Branch: "refs/heads/codex/task/attempt", ValidationCommand: []string{"go", "test"}}); err != nil {
 		t.Fatal(err)

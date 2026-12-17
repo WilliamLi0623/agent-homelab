@@ -102,6 +102,7 @@ func TestObserveBootstrapGuestIdentityRejectsStaleBindingOrClientKey(t *testing.
 }
 
 func TestObserveBootstrapGuestIdentityBoundsGuestSideCommandOutput(t *testing.T) {
+	t.Parallel()
 	binding := store.SessionRuntimeBinding{ID: "binding", SessionID: "session", EpochID: "epoch", Generation: "generation", VMID: 4002}
 	markers, command, _, err := makeBootstrapGuestIdentityObserveCommand(binding, publicMaterialFixture(t))
 	if err != nil || !validBootstrapGuestIdentityObserveMarkers(markers) {
@@ -119,6 +120,7 @@ func TestObserveBootstrapGuestIdentityBoundsGuestSideCommandOutput(t *testing.T)
 }
 
 func TestBootstrapGuestIdentityCaptureBoundedCapsOutputAndPreservesFailure(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("capture helper execution requires Linux shell semantics")
 	}

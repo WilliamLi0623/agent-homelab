@@ -15,6 +15,7 @@ import (
 )
 
 func TestReviewMuseTaskRecordMustMatchUPIDAndToken(t *testing.T) {
+	t.Parallel()
 	const upid = "UPID:pve-node:001:002:003:vzstart:4001:test@pve!unit:"
 	for _, field := range []string{"valid", "upid", "node", "type", "id", "user", "tokenid", "missing_type", "missing_id", "missing_user", "missing_tokenid", "rotated_controller_token", "legacy_combined_user", "null_data"} {
 		t.Run(field, func(t *testing.T) {
@@ -61,6 +62,7 @@ func TestReviewMuseTaskRecordMustMatchUPIDAndToken(t *testing.T) {
 }
 
 func TestReviewMuseWrongTaskCannotSettleBindingOrReplacement(t *testing.T) {
+	t.Parallel()
 	for _, replacement := range []bool{false, true} {
 		for _, wrong := range []string{"type", "id", "record_type", "record_id", "source_template_id"} {
 			t.Run(fmt.Sprintf("replacement=%t/%s", replacement, wrong), func(t *testing.T) {
@@ -156,6 +158,7 @@ func TestReviewMuseWrongTaskCannotSettleBindingOrReplacement(t *testing.T) {
 }
 
 func TestReviewMuseTaskSettlementControls(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, kind, worker, id, exit string
 		complete                     bool

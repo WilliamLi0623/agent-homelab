@@ -16,6 +16,7 @@ import (
 // Review item 1 (reviewer probe TestRvResultInvalidAfterLimitChange): verified,
 // settled custody stays readable when the configured limits are lowered later.
 func TestSettledCustodySurvivesLoweredLimits(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	s := fixtureStore(t, binary)
@@ -54,6 +55,7 @@ func TestSettledCustodySurvivesLoweredLimits(t *testing.T) {
 // The limits recorded with an unsettled result (at its first intent) decide
 // its verdict; configuration changed later does not.
 func TestRecordedLimitsDecideTheVerdict(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	// Recorded under defaults, completed under a lowered configuration.
@@ -92,6 +94,7 @@ func TestRecordedLimitsDecideTheVerdict(t *testing.T) {
 // Review item 1: a read error during inspection is a retryable failure, never
 // a terminal verdict, and leaves no terminal marker behind.
 func TestInjectedReadErrorIsNotTerminal(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	invalid := append(append([]byte(nil), data...), []byte("extra")...)
 	_, bad := alteredBundle(t, invalid, a)
@@ -138,6 +141,7 @@ func TestInjectedReadErrorIsNotTerminal(t *testing.T) {
 // settles the key, so it stops holding a live worst-case reservation. The
 // invalid bundle stays for diagnostics; nothing is deleted.
 func TestInvalidResultReleasesItsLiveReservation(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	invalid := append(append([]byte(nil), data...), []byte("extra")...)
 	_, bad := alteredBundle(t, invalid, a)

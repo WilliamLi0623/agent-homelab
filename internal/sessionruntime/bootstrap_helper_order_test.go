@@ -7,6 +7,7 @@ import (
 )
 
 func TestBootstrapHelperPrecedesArtifactVerification(t *testing.T) {
+	t.Parallel()
 	stages := bootstrapStages()
 	for i, stage := range stages {
 		if stage == store.SessionBootstrapHelperVerified {

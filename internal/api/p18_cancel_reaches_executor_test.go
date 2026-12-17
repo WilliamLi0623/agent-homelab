@@ -72,6 +72,7 @@ func p18CancelFixture(t *testing.T) (*Server, *p18Capacity, *p18CancelRuntime, s
 // task row. No executor cancel and no claim release ever happens, so the Job
 // keeps running on the claimed worker.
 func TestP18CancelDuringExecutionStopsTheRunningJobAndReleasesTheClaim(t *testing.T) {
+	t.Parallel()
 	p18KnownDefect(t, "P18-D5")
 	server, capacity, runtime, taskID, attemptID := p18CancelFixture(t)
 	if recorder := p18Post(server, "/v1/tasks/"+taskID+"/dispatch", p18DispatchBody(attemptID, "go", "test")); recorder.Code != http.StatusAccepted {
@@ -95,6 +96,7 @@ func TestP18CancelDuringExecutionStopsTheRunningJobAndReleasesTheClaim(t *testin
 // KNOWN DEFECT P18-D5 (with the D1 capacity leak): the dispatch completes after
 // the cancel (see also D4), and nothing cancels the Job or releases the claim.
 func TestP18CancelDuringDispatchStopsTheJobAndReleasesTheClaim(t *testing.T) {
+	t.Parallel()
 	p18KnownDefect(t, "P18-D5")
 	server, capacity, runtime, taskID, attemptID := p18CancelFixture(t)
 	runtime.entered, runtime.resume = make(chan struct{}), make(chan struct{})

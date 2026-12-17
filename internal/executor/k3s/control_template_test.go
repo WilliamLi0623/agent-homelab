@@ -20,6 +20,7 @@ func controlTemplateConfig(endpoint string) KubernetesConfig {
 	return KubernetesConfig{BaseURL: endpoint, Namespace: "test", Token: "synthetic-kube", WorkerImage: "worker:test", ServiceAccount: "worker", WorkerControlRoot: "/var/lib/worker-control", WorkerPolicyPath: "/etc/worker/policy.json", WorkerPolicySecretName: "worker-policy", WorkerPolicySecretKey: "policy.json", LegacyAgentdUnfreeze: true}
 }
 func TestR4ProductionJobStartsOnlyAuthenticatedControlEndpoint(t *testing.T) {
+	t.Parallel()
 	for _, route := range []modelrouter.ResolvedRoute{
 		{Mode: modelrouter.ModeNormal, Generation: 1, Role: modelrouter.RoleWorker, Provider: "openai", Model: "gpt-6-luna", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "high", BaseURL: "https://openai.example.invalid/v1", SecretName: "model", SecretKey: "api-key"},
 		{Mode: modelrouter.Mode("fixed_glm"), Generation: 1, Role: modelrouter.RoleWorker, Provider: "cch", Model: "glm-5.3-flash", WireAPI: modelrouter.WireAPIChatCompletions, ReasoningEffort: "max", BaseURL: "https://cch.example.invalid/v1", SecretName: "model", SecretKey: "api-key"},
@@ -80,6 +81,7 @@ func TestR4ProductionJobStartsOnlyAuthenticatedControlEndpoint(t *testing.T) {
 	}
 }
 func TestR4ProductionJobRefusesMissingProtocolBeforeKubernetes(t *testing.T) {
+	t.Parallel()
 	calls := 0
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++; writeNotFound(w, r) }))
 	defer s.Close()

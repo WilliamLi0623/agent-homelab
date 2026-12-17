@@ -307,6 +307,7 @@ func TestW3ForkChainCleanupWaitsForSupervisor(t *testing.T) {
 }
 
 func TestW3ForkChainCleanupRequiresEveryWriter(t *testing.T) {
+	t.Parallel()
 	self, _, _, err := processInfo(os.Getpid())
 	if err != nil {
 		t.Fatal(err)
@@ -349,6 +350,7 @@ func TestW3ForkChainCleanupRequiresEveryWriter(t *testing.T) {
 }
 
 func TestW3ForkChainCleanupWithoutProof(t *testing.T) {
+	t.Parallel()
 	binary := buildForkChain(t)
 	s, c := startFixture(t, "exit 0\n")
 	if _, err := s.Start(c); err != nil {
@@ -455,6 +457,7 @@ func checkForkChainQuiescence(r record, cancelErr error, readProof func() bool, 
 }
 
 func TestW3ForkChainObservationOrder(t *testing.T) {
+	t.Parallel()
 	for _, hasProof := range []bool{false, true} {
 		t.Run(fmt.Sprintf("proof=%v", hasProof), func(t *testing.T) {
 			var order string
@@ -487,6 +490,7 @@ func TestW3ForkChainObservationOrder(t *testing.T) {
 }
 
 func TestW3ForkChainObservationRejectsFalseProof(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		r         record

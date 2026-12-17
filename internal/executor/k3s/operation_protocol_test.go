@@ -85,6 +85,7 @@ func (f protocolFixture) handle(t *testing.T) store.ExecutionHandle {
 }
 
 func TestStaleObservationCannotEraseAnUnknownMutation(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	observed := make(chan struct{})
 	release := make(chan struct{})
@@ -140,6 +141,7 @@ func (g *gatedHandles) GetExecutionHandleByExternalID(ctx context.Context, id st
 }
 
 func TestOverlappingMutationsAcquireTheHandleExclusively(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	entered := make(chan struct{}, 2)
 	release := make(chan struct{})
@@ -198,6 +200,7 @@ func TestOverlappingMutationsAcquireTheHandleExclusively(t *testing.T) {
 }
 
 func TestCollectResultCannotEraseAnUnknownMutation(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	reading := make(chan struct{})
 	release := make(chan struct{})
@@ -244,6 +247,7 @@ func TestCollectResultCannotEraseAnUnknownMutation(t *testing.T) {
 }
 
 func TestRunningJobDoesNotSettleAnUnknownCancel(t *testing.T) {
+	t.Parallel()
 	for name, deleting := range map[string]bool{"job_still_running": false, "deletion_pending": true} {
 		t.Run(name, func(t *testing.T) {
 			f := newProtocolFixture(t)
@@ -274,6 +278,7 @@ func TestRunningJobDoesNotSettleAnUnknownCancel(t *testing.T) {
 }
 
 func TestAbsentJobSettlesAnUnknownCancelByObservation(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	var deletes int
 	runtime := ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
@@ -305,6 +310,7 @@ func TestAbsentJobSettlesAnUnknownCancelByObservation(t *testing.T) {
 }
 
 func TestUnknownCreateIsDurableBeforeSubmission(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	ctx := context.Background()
 	task, _, err := f.db.CreateTask(ctx, domain.NewTask("create", "example.invalid/repo", "main", "create", "create"))
@@ -346,6 +352,7 @@ func TestUnknownCreateIsDurableBeforeSubmission(t *testing.T) {
 }
 
 func TestMissingRouteSourceAndLabelsMustRemainUnknown(t *testing.T) {
+	t.Parallel()
 	route := frozenTestRoute()
 	runtime, _ := lostCreateRuntime(t, func(labels map[string]string) {
 		for key := range labels {
@@ -393,6 +400,7 @@ func (refusingCreateIntent) BeginExecutionCreate(context.Context, string, string
 }
 
 func TestCreateIsNotSubmittedWhenItsIntentCannotBePersisted(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	request := f.createFixture(t)
 	var posts int
@@ -413,6 +421,7 @@ func TestCreateIsNotSubmittedWhenItsIntentCannotBePersisted(t *testing.T) {
 }
 
 func TestDefinitiveCreateRefusalClearsTheIntentSoALaterCreationCanProceed(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	request := f.createFixture(t)
 	var posts int
@@ -449,6 +458,7 @@ func (resolveRefusingHandles) ResolveExecutionOperation(context.Context, string,
 }
 
 func TestCreateReportsUnknownWhenTheCreatedJobCannotBeRecorded(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	request := f.createFixture(t)
 	var posts int
@@ -484,6 +494,7 @@ func (g *gatedCreateHandles) GetExecutionHandle(ctx context.Context, attemptID s
 }
 
 func TestOverlappingCreatesFromSeparateControllersSubmitOnce(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	request := f.createFixture(t)
 	entered := make(chan struct{}, 2)
@@ -534,6 +545,7 @@ func TestOverlappingCreatesFromSeparateControllersSubmitOnce(t *testing.T) {
 }
 
 func TestAmbiguousMessageIsNotSettledByTheJobExisting(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	var posts int
 	runtime := ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
@@ -564,6 +576,7 @@ func TestAmbiguousMessageIsNotSettledByTheJobExisting(t *testing.T) {
 }
 
 func TestAmbiguousObservationIsSettledByObservingTheSameJobAgain(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	var gets int
 	runtime := ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
@@ -608,6 +621,7 @@ func (r *learnedIdentityRuntime) Observe(_ context.Context, id, taskID, attemptI
 }
 
 func TestUnknownCreateBindsTheIdentityTheRuntimeLearned(t *testing.T) {
+	t.Parallel()
 	runtime := &learnedIdentityRuntime{fakeRuntime: &fakeRuntime{jobs: map[string]Job{}}}
 	handles := &fakeHandles{}
 	e := New(runtime, handles)

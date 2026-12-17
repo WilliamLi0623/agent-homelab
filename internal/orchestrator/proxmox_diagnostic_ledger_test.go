@@ -19,6 +19,7 @@ type diagnosticTransport func(*http.Request) (*http.Response, error)
 func (f diagnosticTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestProxmoxPrivateDiagnosticsNeverReachReleaseLedger(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"redirect-body", "malformed-location", "transport", "receipt-duplicate", "foreign-receipt", "status-duplicate", "status-exit", "status-transport"} {
 		t.Run(kind, func(t *testing.T) {
 			ctx := context.Background()

@@ -17,6 +17,7 @@ import (
 )
 
 func TestBootstrapArtifactTarIsDeterministicAndPreservesManifestFiles(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	manifest, entries := writeTransferFixture(t, root)
 	var first, second bytes.Buffer
@@ -70,6 +71,7 @@ func TestBootstrapArtifactTarIsDeterministicAndPreservesManifestFiles(t *testing
 }
 
 func TestBootstrapArtifactTarRejectsChangedFileBeforeReportingSuccess(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	manifest, entries := writeTransferFixture(t, root)
 	if err := os.WriteFile(filepath.Join(root, "bin", "codex"), []byte("changed executable"), 0755); err != nil {
@@ -82,6 +84,7 @@ func TestBootstrapArtifactTarRejectsChangedFileBeforeReportingSuccess(t *testing
 }
 
 func TestBootstrapArtifactTarRejectsUnsafeManifestAndCancellation(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	manifest, entries := writeTransferFixture(t, root)
 	unsafe := manifest
@@ -111,6 +114,7 @@ func TestBootstrapArtifactTarRejectsUnsafeManifestAndCancellation(t *testing.T) 
 }
 
 func TestBootstrapArtifactTransferCommitsOnlyAfterSecondVerifiedPass(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("source ownership and mode verification is Linux-specific")
 	}
@@ -141,6 +145,7 @@ func TestBootstrapArtifactTransferCommitsOnlyAfterSecondVerifiedPass(t *testing.
 }
 
 func TestBootstrapArtifactInstallDigestBindsGenerationAndVerifiedBundle(t *testing.T) {
+	t.Parallel()
 	binding := store.SessionRuntimeBinding{ID: "binding-1", SessionID: "session-1", EpochID: "epoch-1", Generation: "generation-1", VMID: 4001}
 	evidence := store.SessionBootstrapEvidence{SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
 	digest := bootstrapCodexGenerationArtifactDigest(binding, bootstrapCodex0155Bundle, evidence)
