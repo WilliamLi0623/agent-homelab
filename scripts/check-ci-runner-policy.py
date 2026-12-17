@@ -634,12 +634,12 @@ PARSER_SCRIPT = '''python3 -m venv "$RUNNER_TEMP/wp9-python"
 "$RUNNER_TEMP/wp9-python/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r tests/requirements.txt'''
 
 GO_TEST_SCRIPT = r'''umask 022
-# Measured package groups. Shards 1-2 split internal/store with complementary
-# top-level test patterns; the last shard runs every package not listed here,
-# so a new package is always tested; a listed package must still exist.
+# Measured package groups. Shards 1-2 split internal/store and cmd/homelab-run-agent
+# with complementary top-level test patterns; the last shard runs every package not
+# listed here, so a new package is always tested; a listed package must still exist.
 groups=(
-  'internal/store'
-  'internal/store'
+  'internal/store cmd/homelab-run-agent'
+  'internal/store cmd/homelab-run-agent'
   'internal/orchestrator internal/sessionruntime'
 )
 pattern='.'
@@ -945,7 +945,7 @@ def check_file(path):
 
 # Hash pins the complete launcher: selection, grouping, concurrency,
 # environment, waiting and failure propagation need the same review as ci.yml.
-PYTHON_CONTRACTS_SHA256 = 'f9343ed14f49b1b90b41c61c6e0af44674ea18557653bce0dba167ea8fa3cb96'
+PYTHON_CONTRACTS_SHA256 = 'd6a8b7336e4d91e32d836cfd6183a491a538ec2af4542716c4310fa14b1d2793'
 
 
 def check_python_contracts(root):

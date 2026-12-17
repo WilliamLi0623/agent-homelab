@@ -75,6 +75,7 @@ func commandEnvironmentIssues(file *ast.File) []token.Pos {
 }
 
 func TestEveryCommandHasExplicitEnvironment(t *testing.T) {
+	t.Parallel()
 	files, err := filepath.Glob("*.go")
 	if err != nil || len(files) == 0 {
 		t.Fatal("package source unavailable", err)
@@ -92,6 +93,7 @@ func TestEveryCommandHasExplicitEnvironment(t *testing.T) {
 }
 
 func TestCommandEnvironmentAuditControls(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, body string
 		want       int

@@ -16,6 +16,7 @@ import (
 // The tmux substitute executes the exact received shell command in the received
 // environment; only negative controls deliberately remove/change a trusted pin.
 func TestW1LaunchCarriesDeploymentPins(t *testing.T) {
+	t.Parallel()
 	binary := filepath.Join(t.TempDir(), "run-agent")
 	build := exec.Command("go", "build", "-o", binary, ".")
 	build.Env = os.Environ()

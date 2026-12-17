@@ -41,6 +41,7 @@ func (r *revivalCancelRuntime) Cancel(context.Context, string, string, string) e
 	return k3s.ErrUnknown
 }
 func TestRevivalReleaseAndCancelShareDurableAdmission(t *testing.T) {
+	t.Parallel()
 	db, task, attempt := resultConsumerFixture(t)
 	ctx := context.Background()
 	stored, err := db.GetCapacityClaim(ctx, task.ID, attempt.ID)

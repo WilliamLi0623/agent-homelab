@@ -170,9 +170,11 @@ func runQuiescentCancellationRecovery(t *testing.T) {
 	}
 }
 func TestCancellationRecoveryWaitsForQuiescenceAcrossRestart(t *testing.T) {
+	t.Parallel()
 	runQuiescentCancellationRecovery(t)
 }
 func TestFailedTurnTerminalCleanupSurvivesRestart(t *testing.T) {
+	t.Parallel()
 	f := newMaintenanceFixture(t)
 	ctx := context.Background()
 	failed := wp.TurnReceipt{Version: 1, Binding: f.turn.Request.Binding, OperationID: f.turn.Request.OperationID, Revision: f.turn.Request.Revision, State: wp.Failed, ErrorCode: "execution_failed"}
@@ -202,6 +204,7 @@ func TestFailedTurnTerminalCleanupSurvivesRestart(t *testing.T) {
 	}
 }
 func TestCancellationDoneReleaseClaimDeletionRecoversOnlyLocally(t *testing.T) {
+	t.Parallel()
 	f := newMaintenanceFixture(t)
 	ctx := context.Background()
 	m, err := f.service.RequestCancellation(ctx, f.task, store.CancellationRequest{IdempotencyKey: "cancel-cleanup"})
@@ -242,6 +245,7 @@ func TestCancellationDoneReleaseClaimDeletionRecoversOnlyLocally(t *testing.T) {
 }
 
 func TestMaintenanceReviewRecoversDoneAfterClaimDeleted(t *testing.T) {
+	t.Parallel()
 	for _, fault := range []bool{false, true} {
 		t.Run(map[bool]string{false: "control", true: "settlement-lost"}[fault], func(t *testing.T) {
 			f := newMaintenanceFixture(t)
@@ -327,6 +331,7 @@ func (r *capacityReviewRuntime) VerifyIdentity(ctx context.Context, node capacit
 	return r.adapterRuntime.VerifyIdentity(ctx, node)
 }
 func TestCapacityReviewCancellationAtProvisioningBoundaries(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"ready-control", "ready-lost", "preflight-unavailable", "unknown-start"} {
 		t.Run(mode, func(t *testing.T) {
 			db, path, control, _, req := preparationReviewFixture(t)
@@ -450,6 +455,7 @@ func (w *neverStartedReviewWorker) ReconcileMaintenance(ctx context.Context, m s
 }
 
 func TestCapacityReviewRefusalDeletesReservationAndAdmissionTogether(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"explicit-occupied", "clone-occupied", "refused-delete-fault", "reserved-delete-fault", "refused-control"} {
 		t.Run(mode, func(t *testing.T) {
 			db, path, _, _, req := preparationReviewFixture(t)
@@ -521,6 +527,7 @@ func TestCapacityReviewRefusalDeletesReservationAndAdmissionTogether(t *testing.
 }
 
 func TestCapacityReviewContradictoryRefusalKeepsUnknown(t *testing.T) {
+	t.Parallel()
 	db, _, _, _, req := preparationReviewFixture(t)
 	ctx := context.Background()
 	runtime := &capacityReviewRuntime{adapterRuntime: adapterRuntime{createErr: errors.Join(capacity.ErrVMIDOccupied, capacity.ErrUnknown)}}
@@ -540,6 +547,7 @@ func TestCapacityReviewContradictoryRefusalKeepsUnknown(t *testing.T) {
 }
 
 func TestMaintenanceReviewProvisioningReadCannotSuppressWorkerStop(t *testing.T) {
+	t.Parallel()
 	f := newMaintenanceFixture(t)
 	ctx := context.Background()
 	f.worker.ready = true
@@ -575,6 +583,7 @@ func TestMaintenanceReviewProvisioningReadCannotSuppressWorkerStop(t *testing.T)
 	}
 }
 func TestCapacityReviewLegacyOrphanReservation(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{"RESERVED", "CLONE", "control"} {
 		t.Run(phase, func(t *testing.T) {
 			db, _, _, _, req := preparationReviewFixture(t)

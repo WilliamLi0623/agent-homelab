@@ -31,6 +31,7 @@ func (o *proxmoxDestroyOps) Destroy(ctx context.Context, n capacity.Node) error 
 }
 
 func TestMissingDestroyReceiptCannotReleaseTheVMID(t *testing.T) {
+	t.Parallel()
 	for name, body := range map[string]string{"empty": "", "null_data": `{"data":null}`, "invalid": "broken"} {
 		t.Run(name, func(t *testing.T) {
 			db, manager, config, claim := overlapFixture(t, store.ReleaseStepVerifyStopped, &overlapOps{})
@@ -63,6 +64,7 @@ func (o *verifyOnlyOps) VerifyNodeRemoved(ctx context.Context, n capacity.Node) 
 }
 
 func TestRestartCannotReplayADeleteHiddenInNodeVerification(t *testing.T) {
+	t.Parallel()
 	db, manager, config, claim := overlapFixture(t, store.ReleaseStepRemoveNode, &overlapOps{})
 	deletes := 0
 	runtime := k3s.NewKubernetesRuntime(k3s.KubernetesConfig{BaseURL: "https://example.invalid", Namespace: "codex", WorkerImage: "worker", ServiceAccount: "worker", Token: "synthetic", HTTPClient: &http.Client{Transport: syntheticTransport(func(r *http.Request) (*http.Response, error) {
@@ -141,6 +143,7 @@ func storedCompletionFixture(t *testing.T, deleteStatus func(deletes int) int, j
 }
 
 func TestStoredCompletionCannotReplayAnUnknownCancelThroughDrain(t *testing.T) {
+	t.Parallel()
 	db, runtime, executor, task, attempt, deletes := storedCompletionFixture(t,
 		func(int) int { return 500 }, func(int) bool { return false })
 	ctx := context.Background()
@@ -156,6 +159,7 @@ func TestStoredCompletionCannotReplayAnUnknownCancelThroughDrain(t *testing.T) {
 }
 
 func TestStoredCompletionSettlesAnAbsentCancelThenReleases(t *testing.T) {
+	t.Parallel()
 	db, _, executor, task, attempt, deletes := storedCompletionFixture(t,
 		func(int) int { return 500 }, func(deletes int) bool { return deletes > 0 })
 	ctx := context.Background()

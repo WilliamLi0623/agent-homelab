@@ -88,6 +88,7 @@ func newBootstrapFixtureAt(t *testing.T, path string) (*store.Store, store.Sessi
 }
 
 func TestBootstrapEnsureReportsWhenUnknownCheckpointCannotBePersisted(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "bootstrap-persistence-failure.sqlite")
 	db, binding := newBootstrapFixtureAt(t, path)
 	driver := &bootstrapDriverFuncs{apply: func(context.Context, store.SessionRuntimeBinding, store.SessionBootstrapStage) (store.SessionBootstrapEvidence, error) {
@@ -120,6 +121,7 @@ func TestBootstrapEnsureReportsWhenUnknownCheckpointCannotBePersisted(t *testing
 }
 
 func TestBootstrapEnsurePersistsIntentBeforeApplyingEveryOrderedStage(t *testing.T) {
+	t.Parallel()
 	db, binding := newBootstrapFixture(t)
 	var coordinator *BootstrapCoordinator
 	driver := &bootstrapDriverFuncs{apply: func(ctx context.Context, got store.SessionRuntimeBinding, stage store.SessionBootstrapStage) (store.SessionBootstrapEvidence, error) {
@@ -161,6 +163,7 @@ func TestBootstrapEnsurePersistsIntentBeforeApplyingEveryOrderedStage(t *testing
 }
 
 func TestBootstrapVerifyReadyRequiresCompleteMatchingReadOnlyObservations(t *testing.T) {
+	t.Parallel()
 	db, binding := newBootstrapFixture(t)
 	driver := &bootstrapDriverFuncs{observe: func(_ context.Context, _ store.SessionRuntimeBinding, _ store.SessionBootstrapStage) (store.SessionBootstrapEvidence, bool, error) {
 		return store.SessionBootstrapEvidence{SHA256: bootstrapTestSHA256}, true, nil
@@ -192,6 +195,7 @@ func TestBootstrapVerifyReadyRequiresCompleteMatchingReadOnlyObservations(t *tes
 // never pass. Their checkpoints must still be COMPLETE; the released guest is
 // proven by network_enabled and the pinned-SSH stages after it.
 func TestBootstrapVerifyReadyDoesNotReobserveFencedStages(t *testing.T) {
+	t.Parallel()
 	db, binding := newBootstrapFixture(t)
 	driver := &bootstrapDriverFuncs{observe: func(_ context.Context, _ store.SessionRuntimeBinding, stage store.SessionBootstrapStage) (store.SessionBootstrapEvidence, bool, error) {
 		switch stage {
@@ -216,6 +220,7 @@ func TestBootstrapVerifyReadyDoesNotReobserveFencedStages(t *testing.T) {
 // readback that stays observable after network release; a missing or changed
 // backup must still prevent technical READY.
 func TestBootstrapVerifyReadyRejectsUnavailableDurableBackup(t *testing.T) {
+	t.Parallel()
 	db, binding := newBootstrapFixture(t)
 	backupAvailable := true
 	driver := &bootstrapDriverFuncs{observe: func(_ context.Context, _ store.SessionRuntimeBinding, stage store.SessionBootstrapStage) (store.SessionBootstrapEvidence, bool, error) {
@@ -238,6 +243,7 @@ func TestBootstrapVerifyReadyRejectsUnavailableDurableBackup(t *testing.T) {
 }
 
 func TestBootstrapVerifyReadyRejectsChangedObservedEvidence(t *testing.T) {
+	t.Parallel()
 	db, binding := newBootstrapFixture(t)
 	driver := &bootstrapDriverFuncs{observe: func(_ context.Context, _ store.SessionRuntimeBinding, _ store.SessionBootstrapStage) (store.SessionBootstrapEvidence, bool, error) {
 		return store.SessionBootstrapEvidence{SHA256: strings.Repeat("b", 64)}, true, nil
@@ -259,6 +265,7 @@ func TestBootstrapVerifyReadyRejectsChangedObservedEvidence(t *testing.T) {
 }
 
 func TestBootstrapEnsureReconcilesPersistedIntentByObservationOnly(t *testing.T) {
+	t.Parallel()
 	db, binding := newBootstrapFixture(t)
 	if _, claimed, err := db.BeginSessionBootstrapStage(context.Background(), binding.ID, binding.Generation, store.SessionBootstrapIsolation); err != nil || !claimed {
 		t.Fatalf("BeginSessionBootstrapStage() = claimed %t, err %v", claimed, err)
@@ -294,6 +301,7 @@ func TestBootstrapEnsureReconcilesPersistedIntentByObservationOnly(t *testing.T)
 }
 
 func TestBootstrapEnsureNeverReappliesTimedOutSideEffect(t *testing.T) {
+	t.Parallel()
 	db, binding := newBootstrapFixture(t)
 	for run := 0; run < 2; run++ {
 		driver := &bootstrapDriverFuncs{apply: func(context.Context, store.SessionRuntimeBinding, store.SessionBootstrapStage) (store.SessionBootstrapEvidence, error) {
@@ -317,6 +325,7 @@ func TestBootstrapEnsureNeverReappliesTimedOutSideEffect(t *testing.T) {
 }
 
 func TestBootstrapEnsureCancellationPreservesUnknownCheckpoint(t *testing.T) {
+	t.Parallel()
 	db, binding := newBootstrapFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	driver := &bootstrapDriverFuncs{apply: func(context.Context, store.SessionRuntimeBinding, store.SessionBootstrapStage) (store.SessionBootstrapEvidence, error) {
@@ -337,6 +346,7 @@ func TestBootstrapEnsureCancellationPreservesUnknownCheckpoint(t *testing.T) {
 }
 
 func TestBootstrapEnsureInvalidEvidencePreservesUnknown(t *testing.T) {
+	t.Parallel()
 	db, binding := newBootstrapFixture(t)
 	driver := &bootstrapDriverFuncs{apply: func(context.Context, store.SessionRuntimeBinding, store.SessionBootstrapStage) (store.SessionBootstrapEvidence, error) {
 		return store.SessionBootstrapEvidence{SHA256: "not-a-digest"}, nil
@@ -355,6 +365,7 @@ func TestBootstrapEnsureInvalidEvidencePreservesUnknown(t *testing.T) {
 }
 
 func TestBootstrapEnsureRejectsStaleBindingBeforeDriverCalls(t *testing.T) {
+	t.Parallel()
 	db, binding := newBootstrapFixture(t)
 	driver := &bootstrapDriverFuncs{}
 	coordinator, err := NewBootstrapCoordinator(db, driver)
@@ -386,6 +397,7 @@ func TestBootstrapEnsureRejectsStaleBindingBeforeDriverCalls(t *testing.T) {
 }
 
 func TestBootstrapEnsureRedactsDriverIdentityErrors(t *testing.T) {
+	t.Parallel()
 	db, binding := newBootstrapFixture(t)
 	secret := "private-guest-credential"
 	driver := &bootstrapDriverFuncs{verify: func(context.Context, store.SessionRuntimeBinding) error {
@@ -410,6 +422,7 @@ func TestBootstrapEnsureRedactsDriverIdentityErrors(t *testing.T) {
 }
 
 func TestBootstrapEnsureRedactsDriverErrorsAndKeepsUnknown(t *testing.T) {
+	t.Parallel()
 	db, binding := newBootstrapFixture(t)
 	secret := "access-token-should-not-appear"
 	driver := &bootstrapDriverFuncs{apply: func(context.Context, store.SessionRuntimeBinding, store.SessionBootstrapStage) (store.SessionBootstrapEvidence, error) {
@@ -430,6 +443,7 @@ func TestBootstrapEnsureRedactsDriverErrorsAndKeepsUnknown(t *testing.T) {
 }
 
 func TestBootstrapEnsureCompletesAllStagesWithoutImplyingAccountReadiness(t *testing.T) {
+	t.Parallel()
 	db, binding := newBootstrapFixture(t)
 	driver := &bootstrapDriverFuncs{}
 	coordinator, err := NewBootstrapCoordinator(db, driver)
@@ -446,6 +460,7 @@ func TestBootstrapEnsureCompletesAllStagesWithoutImplyingAccountReadiness(t *tes
 }
 
 func TestBootstrapEnsureConcurrentCallsDoNotDuplicateActions(t *testing.T) {
+	t.Parallel()
 	db, binding := newBootstrapFixture(t)
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -488,6 +503,7 @@ func TestBootstrapEnsureConcurrentCallsDoNotDuplicateActions(t *testing.T) {
 }
 
 func TestBootstrapEnsureSeparateCoordinatorsShareSQLiteClaimWithoutDuplicateApply(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "bootstrap-separate-coordinators.sqlite")
 	db1, binding := newBootstrapFixtureAt(t, path)
 	db2, err := store.Open(path)
@@ -546,6 +562,7 @@ func TestBootstrapEnsureSeparateCoordinatorsShareSQLiteClaimWithoutDuplicateAppl
 }
 
 func TestBootstrapReconcileMissingCheckpointFailsBeforeProvisioning(t *testing.T) {
+	t.Parallel()
 	db, binding := newBootstrapFixture(t)
 	if _, claimed, err := db.BeginSessionBootstrapStage(context.Background(), binding.ID, binding.Generation, store.SessionBootstrapIsolation); err != nil || !claimed {
 		t.Fatalf("BeginSessionBootstrapStage(isolation) = claimed %t, err %v", claimed, err)
@@ -571,6 +588,7 @@ func TestBootstrapReconcileMissingCheckpointFailsBeforeProvisioning(t *testing.T
 }
 
 func TestBootstrapReconcileObservesExistingIntentWithoutApplying(t *testing.T) {
+	t.Parallel()
 	db, binding := newBootstrapFixture(t)
 	for _, stage := range []store.SessionBootstrapStage{
 		store.SessionBootstrapIsolation,
@@ -609,6 +627,7 @@ func TestBootstrapReconcileObservesExistingIntentWithoutApplying(t *testing.T) {
 }
 
 func TestNewBootstrapCoordinatorRejectsNilDependencies(t *testing.T) {
+	t.Parallel()
 	db, _ := newBootstrapFixture(t)
 	if _, err := NewBootstrapCoordinator(db, nil); err == nil {
 		t.Fatal("NewBootstrapCoordinator(db, nil) succeeded, want fail-closed error")

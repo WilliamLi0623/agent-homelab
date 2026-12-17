@@ -13,6 +13,7 @@ import (
 )
 
 func TestMutationTransportRejectsRedirectWithoutSecondArrival(t *testing.T) {
+	t.Parallel()
 	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
 		for _, code := range []int{301, 302, 303, 307, 308} {
 			t.Run(fmt.Sprintf("%s/%d", method, code), func(t *testing.T) {
@@ -51,6 +52,7 @@ func TestMutationTransportRejectsRedirectWithoutSecondArrival(t *testing.T) {
 }
 
 func TestMutationTransportDoesNotReuseConnectionOrReplayDroppedResponse(t *testing.T) {
+	t.Parallel()
 	var arrivals atomic.Int32
 	var lastRemote string
 	var mu sync.Mutex

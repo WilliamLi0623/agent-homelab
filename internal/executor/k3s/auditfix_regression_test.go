@@ -62,6 +62,7 @@ const (
 func owners(refs ...string) string { return `,"ownerReferences":[` + strings.Join(refs, ",") + `]` }
 
 func TestAuditDrainExemptionRequiresAttributableProof(t *testing.T) {
+	t.Parallel()
 	patchList := []string{"PATCH /api/v1/nodes/node", "GET /api/v1/pods"}
 	for _, tc := range []struct {
 		name       string
@@ -108,6 +109,7 @@ func TestAuditDrainExemptionRequiresAttributableProof(t *testing.T) {
 // ---- Finding 2: mutation receipts must carry the requested API version ----
 
 func TestAuditMutationReceiptsRequireAPIVersion(t *testing.T) {
+	t.Parallel()
 	type receiptCase struct {
 		name  string
 		reply string
@@ -207,6 +209,7 @@ func TestAuditMutationReceiptsRequireAPIVersion(t *testing.T) {
 // ---- Deferred N3: a 404 is absence only with a matching NotFound Status ----
 
 func TestAuditNotFoundRequiresKubernetesStatusForTheResource(t *testing.T) {
+	t.Parallel()
 	bodies := map[string]string{
 		"empty":              ``,
 		"empty-object":       `{}`,
@@ -313,6 +316,7 @@ func slowTransport(delay time.Duration, answer func(*http.Request) *http.Respons
 }
 
 func TestAuditLifecycleDeadlineBoundsRequests(t *testing.T) {
+	t.Parallel()
 	answer := func(r *http.Request) *http.Response {
 		switch {
 		case r.Method == http.MethodPatch:
@@ -365,6 +369,7 @@ func TestAuditLifecycleDeadlineBoundsRequests(t *testing.T) {
 // A reply that arrives after the request deadline from a transport that
 // ignores the context is not success either.
 func TestAuditLateReplyAfterDeadlineIsNotSuccess(t *testing.T) {
+	t.Parallel()
 	runtime := ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
 		select {
 		case <-r.Context().Done():
@@ -379,6 +384,7 @@ func TestAuditLateReplyAfterDeadlineIsNotSuccess(t *testing.T) {
 }
 
 func TestAuditInitialObservationHasRequestDeadline(t *testing.T) {
+	t.Parallel()
 	t.Run("controlled", func(t *testing.T) {
 		f := newReviewControl(t)
 		var undeadlined []string
@@ -418,6 +424,7 @@ func TestAuditInitialObservationHasRequestDeadline(t *testing.T) {
 // ---- Finding 5: Node verification reads are bounded ------------------------
 
 func TestAuditNodeVerificationReadBound(t *testing.T) {
+	t.Parallel()
 	for _, code := range []int{200, 404} {
 		t.Run(http.StatusText(code), func(t *testing.T) {
 			var consumed atomic.Int64
@@ -478,6 +485,7 @@ func countCalls(calls []string, suffix string) int {
 }
 
 func TestAuditControlPreflightDoesNotConsumeUnsubmittedIntent(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	t.Run("initial-turn", func(t *testing.T) {
 		f := newReviewControl(t)
@@ -563,6 +571,7 @@ func TestAuditControlPreflightDoesNotConsumeUnsubmittedIntent(t *testing.T) {
 // ---- Finding 6: a completed continuation invalidates an older result ------
 
 func TestAuditCompletedContinuationInvalidatesOlderResult(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	reading := make(chan struct{})
 	release := make(chan struct{})
@@ -614,6 +623,7 @@ func TestAuditCompletedContinuationInvalidatesOlderResult(t *testing.T) {
 }
 
 func TestAuditCollectionRestoresAdmissionOnDefinitiveFailure(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	runtime := ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
 		switch {

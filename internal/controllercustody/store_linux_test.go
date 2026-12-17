@@ -66,6 +66,7 @@ func bundleFixture(t *testing.T) (string, string, workerprotocol.Artifact, []byt
 	return binary, path, artifact, data
 }
 func TestVerifyRealSelfContainedBundle(t *testing.T) {
+	t.Parallel()
 	binary, path, artifact, _ := bundleFixture(t)
 	if err := VerifyBundle(context.Background(), binary, path, artifact); err != nil {
 		t.Fatal(err)
@@ -99,6 +100,7 @@ func fixtureStore(t *testing.T, binary string, limits ...Limits) *Store {
 	return store
 }
 func TestRetainedObjectsSurviveSourceLossAndFreshController(t *testing.T) {
+	t.Parallel()
 	binary, source, a, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	store := fixtureStore(t, binary)
@@ -165,6 +167,7 @@ func TestRetainedObjectsSurviveSourceLossAndFreshController(t *testing.T) {
 }
 
 func TestEveryPersistenceCutIsLocallyReconciledOrRemainsUnknown(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	probe := fixtureStore(t, binary)
@@ -225,6 +228,7 @@ type countReader struct {
 
 func (r countReader) Read(p []byte) (int, error) { r.reads.Add(1); return r.reader.Read(p) }
 func TestSameSpecRevisionRejectsForeignBindingAndManifestWithoutTransfer(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	store := fixtureStore(t, binary)
@@ -250,6 +254,7 @@ func TestSameSpecRevisionRejectsForeignBindingAndManifestWithoutTransfer(t *test
 }
 
 func TestPartialTransferAndQuotaRemainChargedAcrossRestart(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	limits, _ := limitsFor(nil)
@@ -279,6 +284,7 @@ func TestPartialTransferAndQuotaRemainChargedAcrossRestart(t *testing.T) {
 }
 
 func TestReceiptDoesNotHideMissingOrCorruptObjects(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	for _, mutation := range []string{"missing-pack", "corrupt-pack", "config", "alternate", "extra-ref", "promisor", "ref-lock"} {
@@ -342,6 +348,7 @@ func TestReceiptDoesNotHideMissingOrCorruptObjects(t *testing.T) {
 }
 
 func TestNoFollowHardlinkOwnerAndRootIdentityChecks(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	for _, mutation := range []string{"symlink", "hardlink", "wide-mode", "root-replaced"} {
@@ -401,6 +408,7 @@ type blockedSource struct{ closed chan struct{} }
 func (r *blockedSource) Read([]byte) (int, error) { <-r.closed; return 0, io.EOF }
 func (r *blockedSource) Close() error             { close(r.closed); return nil }
 func TestTransferDeadlineClosesBlockedSource(t *testing.T) {
+	t.Parallel()
 	binary, _, a, _ := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	store := fixtureStore(t, binary, Limits{Timeout: 100 * time.Millisecond})

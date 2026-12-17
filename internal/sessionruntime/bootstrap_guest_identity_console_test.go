@@ -139,6 +139,7 @@ func TestInstallBootstrapGuestIdentityRequiresOwnedRunningGuestAndUnchangedFence
 }
 
 func TestInstallBootstrapGuestIdentityRequiresShellConsoleMode(t *testing.T) {
+	t.Parallel()
 	binding := store.SessionRuntimeBinding{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1", VMID: 4002}
 	owner, err := encodeOwnership(sessionOwnership{Version: 1, SessionID: binding.SessionID, EpochID: binding.EpochID, Generation: binding.Generation})
 	if err != nil {

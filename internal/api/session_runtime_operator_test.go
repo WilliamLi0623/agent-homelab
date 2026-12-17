@@ -468,6 +468,7 @@ func runtimeField(t *testing.T, body map[string]any, field string) any {
 }
 
 func TestSessionRuntimeOperatorRoutesRequireManagerAndDedicatedToken(t *testing.T) {
+	t.Parallel()
 	database, err := store.Open(t.TempDir() + "/operator.sqlite")
 	if err != nil {
 		t.Fatal(err)
@@ -498,6 +499,7 @@ func TestSessionRuntimeOperatorRoutesRequireManagerAndDedicatedToken(t *testing.
 }
 
 func TestSessionRuntimeOperatorRejectsUnauthenticatedRequestsBeforeAnyEffect(t *testing.T) {
+	t.Parallel()
 	runtime := &operatorFakeRuntime{}
 	server, database := newSessionOperatorServer(t, runtime)
 	for _, token := range []string{"", "wrong-token-wrong-token-wrong-token", testRoutingToken} {
@@ -521,6 +523,7 @@ func TestSessionRuntimeOperatorRejectsUnauthenticatedRequestsBeforeAnyEffect(t *
 }
 
 func TestSessionRuntimeOperatorRejectsInvalidCreateBeforeAnyEffect(t *testing.T) {
+	t.Parallel()
 	runtime := &operatorFakeRuntime{}
 	server, _ := newSessionOperatorServer(t, runtime)
 	for name, mutate := range map[string]func(map[string]string){
@@ -552,6 +555,7 @@ func TestSessionRuntimeOperatorRejectsInvalidCreateBeforeAnyEffect(t *testing.T)
 }
 
 func TestSessionRuntimeOperatorDrivesFullLifecycleIdempotently(t *testing.T) {
+	t.Parallel()
 	runtime := &operatorFakeRuntime{}
 	server, database := newSessionOperatorServer(t, runtime)
 	ctx := context.Background()
@@ -617,6 +621,7 @@ func TestSessionRuntimeOperatorDrivesFullLifecycleIdempotently(t *testing.T) {
 }
 
 func TestSessionRuntimeOperatorSurfacesUnknownAndReconcilesReadOnly(t *testing.T) {
+	t.Parallel()
 	runtime := &operatorFakeRuntime{cloneErr: errors.New("lost acknowledgement")}
 	server, _ := newSessionOperatorServer(t, runtime)
 	ctx := context.Background()
@@ -643,6 +648,7 @@ func TestSessionRuntimeOperatorSurfacesUnknownAndReconcilesReadOnly(t *testing.T
 }
 
 func TestSessionRuntimeOperatorDoesNotCancelInfrastructureWhenClientDisconnects(t *testing.T) {
+	t.Parallel()
 	runtime := &operatorFakeRuntime{}
 	server, _ := newSessionOperatorServer(t, runtime)
 	cancelled, cancel := context.WithCancel(context.Background())
@@ -654,6 +660,7 @@ func TestSessionRuntimeOperatorDoesNotCancelInfrastructureWhenClientDisconnects(
 }
 
 func TestSessionRuntimeOperatorDeadlineDuringSideEffectPersistsAndReportsUnknown(t *testing.T) {
+	t.Parallel()
 	// Inject the leaf deadline after Clone has been called. A short global
 	// timer can expire during SQLite reservation on a loaded CI host, testing
 	// preflight interruption instead of the intended side-effect boundary.
@@ -689,6 +696,7 @@ func TestSessionRuntimeOperatorDeadlineDuringSideEffectPersistsAndReportsUnknown
 // side-effect boundary. An attempt whose deadline fired before that signal is
 // retried and never satisfies the test.
 func TestSessionRuntimeOperatorExpiredDeadlineWhileCloneBlockedReportsUnknown(t *testing.T) {
+	t.Parallel()
 	for timeout := time.Second; timeout <= 16*time.Second; timeout *= 2 {
 		if runExpiredDeadlineAttempt(t, timeout) {
 			return
@@ -701,6 +709,7 @@ func TestSessionRuntimeOperatorExpiredDeadlineWhileCloneBlockedReportsUnknown(t 
 // the negative control: a deadline that fires before Clone is entered must not
 // count as reaching the side-effect boundary.
 func TestSessionRuntimeOperatorDeadlineBeforeCloneEntryDoesNotSatisfyBoundaryTest(t *testing.T) {
+	t.Parallel()
 	t.Run("fake clone with an expired context is recorded but not entered", func(t *testing.T) {
 		runtime := &operatorFakeRuntime{blockClone: true}
 		expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
@@ -789,6 +798,7 @@ func runExpiredDeadlineAttempt(t *testing.T, timeout time.Duration) bool {
 }
 
 func TestSessionRuntimeOperatorConcurrentCreatesNeverReturnServerError(t *testing.T) {
+	t.Parallel()
 	runtime := &operatorFakeRuntime{}
 	server, _ := newSessionOperatorServer(t, runtime)
 	var wg sync.WaitGroup
@@ -819,6 +829,7 @@ func TestSessionRuntimeOperatorConcurrentCreatesNeverReturnServerError(t *testin
 }
 
 func TestEnableSessionRuntimeOperatorTwiceIsRejected(t *testing.T) {
+	t.Parallel()
 	server, _ := newSessionOperatorServer(t, &operatorFakeRuntime{})
 	if err := server.EnableSessionRuntimeOperator(testSessionOperatorToken); err == nil {
 		t.Fatal("second EnableSessionRuntimeOperator() succeeded, want rejection")
@@ -901,6 +912,7 @@ func canceledOperatorResult(t *testing.T, server *Server, operation string, acti
 // Explicit cancellation covers expired-context readback without racing a short
 // deadline against SQLite setup; the clone test above retains real timer expiry.
 func TestSessionRuntimeOperatorReadOnlyTimeoutsAreRetryableNotUnknown(t *testing.T) {
+	t.Parallel()
 	t.Run("create preflight before reservation", func(t *testing.T) {
 		runtime := &operatorFakeRuntime{blockAvailable: true}
 		server, database := newSessionOperatorServer(t, runtime)
@@ -959,6 +971,7 @@ func TestSessionRuntimeOperatorReadOnlyTimeoutsAreRetryableNotUnknown(t *testing
 }
 
 func TestOperatorCreateRaceOnlyWrapsConstraintViolations(t *testing.T) {
+	t.Parallel()
 	if !isConstraintViolation(errors.New("insert session: constraint failed: UNIQUE constraint failed: sessions.id (1555)")) {
 		t.Fatal("unique-constraint error not recognised as a lost race")
 	}

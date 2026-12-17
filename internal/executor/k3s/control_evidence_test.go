@@ -22,6 +22,7 @@ func controlEvidenceRoute() modelrouter.ResolvedRoute {
 // request to the cluster: a typed refusal that clears the create intent, never
 // an unknown outcome.
 func TestProtocolLaunchValidationIsATypedRefusal(t *testing.T) {
+	t.Parallel()
 	requests := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
@@ -51,6 +52,7 @@ func TestProtocolLaunchValidationIsATypedRefusal(t *testing.T) {
 // A worker Pod reply that explicitly names another namespace is not the
 // control target, for the initial list and for the pinned single read alike.
 func TestWorkerPodNamingAnotherNamespaceIsNotTheControlTarget(t *testing.T) {
+	t.Parallel()
 	route := controlEvidenceRoute()
 	p := controlLaunch(route)
 	digest, err := p.Spec.Digest()

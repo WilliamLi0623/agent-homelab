@@ -12,6 +12,7 @@ import (
 )
 
 func TestObservationLoopSkipsRunningAndCompletesSucceededOnce(t *testing.T) {
+	t.Parallel()
 	database, task, attempt := resultConsumerFixture(t)
 	if _, _, err := database.EnsureAttemptExecutionSpec(context.Background(), store.AttemptExecutionSpec{TaskID: task.ID, AttemptID: attempt.ID, Branch: "refs/heads/codex/task/attempt", ValidationCommand: []string{"go", "test"}}); err != nil {
 		t.Fatal(err)
@@ -39,6 +40,7 @@ func TestObservationLoopSkipsRunningAndCompletesSucceededOnce(t *testing.T) {
 }
 
 func TestObservationLoopCountsUnknownWithoutAdvancing(t *testing.T) {
+	t.Parallel()
 	database, task, attempt := resultConsumerFixture(t)
 	if _, _, err := database.EnsureAttemptExecutionSpec(context.Background(), store.AttemptExecutionSpec{TaskID: task.ID, AttemptID: attempt.ID, Branch: "refs/heads/codex/task/attempt", ValidationCommand: []string{"go", "test"}}); err != nil {
 		t.Fatal(err)
@@ -52,6 +54,7 @@ func TestObservationLoopCountsUnknownWithoutAdvancing(t *testing.T) {
 }
 
 func TestObservationLoopRejectsInvalidConfiguration(t *testing.T) {
+	t.Parallel()
 	if _, err := (*ObservationLoop)(nil).RunOnce(context.Background()); !errors.Is(err, ErrObservationUnavailable) {
 		t.Fatalf("nil loop error = %v", err)
 	}

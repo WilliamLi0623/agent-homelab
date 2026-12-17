@@ -53,6 +53,7 @@ func (e createEvidence) body(request JobRequest) string {
 // existing Job adopted at the deterministic name. A reply of another kind,
 // another group or without a kind stays UNKNOWN; nothing is submitted again.
 func TestCreateEvidenceMustBeABatchV1Job(t *testing.T) {
+	t.Parallel()
 	runCreateEvidence(t, createEvidenceCases)
 }
 
@@ -60,6 +61,7 @@ func TestCreateEvidenceMustBeABatchV1Job(t *testing.T) {
 // not evidence about the Job that was requested there. An omitted namespace
 // keeps the established behaviour (the request URL names the namespace).
 func TestCreateEvidenceMustNotNameAnotherNamespace(t *testing.T) {
+	t.Parallel()
 	runCreateEvidence(t, map[string]createEvidence{
 		"same_namespace":    {kind: "Job", apiVersion: "batch/v1", namespace: "codex", accepted: true},
 		"omitted_namespace": {kind: "Job", apiVersion: "batch/v1", accepted: true},
@@ -123,6 +125,7 @@ func runCreateEvidence(t *testing.T, cases map[string]createEvidence) {
 // CORDON is complete only when the reply is the Node itself, marked
 // unschedulable; an object of another kind echoing the name is not evidence.
 func TestCordonEvidenceMustBeTheNode(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"Node", "Pod", "Job", ""} {
 		t.Run("kind_"+kind, func(t *testing.T) {
 			runtime := NewKubernetesRuntime(KubernetesConfig{BaseURL: "https://example.invalid", Namespace: "default", Token: "synthetic", WorkerImage: "worker", ServiceAccount: "sa", DrainTimeout: time.Second, DrainPollInterval: time.Millisecond, HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -151,6 +154,7 @@ func TestCordonEvidenceMustBeTheNode(t *testing.T) {
 // The worker Pod a message is sent to, and an object returned for a Job
 // deletion, must not name another namespace either.
 func TestPodAndDeleteEvidenceMustNotNameAnotherNamespace(t *testing.T) {
+	t.Parallel()
 	for _, namespace := range []string{"codex", "", "neighbor"} {
 		t.Run("message_pod_"+namespace, func(t *testing.T) {
 			f := newProtocolFixture(t)

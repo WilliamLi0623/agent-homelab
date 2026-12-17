@@ -153,6 +153,7 @@ func (f *reviewControl) reopenControl(t *testing.T) {
 	}
 }
 func TestPinnedPodBeforeInitialTurnSurvivesColdRestart(t *testing.T) {
+	t.Parallel()
 	for _, change := range []string{"original", "uid", "name"} {
 		t.Run(change, func(t *testing.T) {
 			f := newReviewControl(t)
@@ -217,6 +218,7 @@ func (h *reviewCancelHandles) BeginExecutionOperation(ctx context.Context, id, k
 	return h.Store.BeginExecutionOperation(ctx, id, kind, state)
 }
 func TestCancelRechecksCustodyAfterConcurrentInitialReceipt(t *testing.T) {
+	t.Parallel()
 	for _, start := range []bool{false, true} {
 		t.Run(map[bool]string{false: "idle-control", true: "concurrent-start"}[start], func(t *testing.T) {
 			f := newReviewControl(t)
@@ -285,6 +287,7 @@ func TestCancelRechecksCustodyAfterConcurrentInitialReceipt(t *testing.T) {
 	}
 }
 func TestControlledExternalIDCollisionRefusesMessageAndCollection(t *testing.T) {
+	t.Parallel()
 	for _, operation := range []string{"message", "collect"} {
 		for _, collision := range []bool{false, true} {
 			t.Run(operation+map[bool]string{false: "/unique", true: "/collision"}[collision], func(t *testing.T) {
@@ -336,6 +339,7 @@ func TestControlledExternalIDCollisionRefusesMessageAndCollection(t *testing.T) 
 }
 
 func TestCancelReadFailureDoesNotStrandAdmission(t *testing.T) {
+	t.Parallel()
 	for _, failure := range []string{"job-transport", "pod-transport", "pod-list-null"} {
 		t.Run(failure, func(t *testing.T) {
 			f := newReviewControl(t)
@@ -379,6 +383,7 @@ func (h *reviewCollisionHandles) GetExecutionHandleByExternalID(ctx context.Cont
 	return selected, err
 }
 func TestControlledAdmissionRechecksConcurrentExternalIDCollision(t *testing.T) {
+	t.Parallel()
 	for _, operation := range []string{"message", "seal"} {
 		t.Run(operation, func(t *testing.T) {
 			f := newReviewControl(t)
@@ -426,6 +431,7 @@ func TestControlledAdmissionRechecksConcurrentExternalIDCollision(t *testing.T) 
 }
 
 func TestCancelChecksPinnedPodEvenWhenSelectorHidesReplacement(t *testing.T) {
+	t.Parallel()
 	for _, replacement := range []bool{false, true} {
 		t.Run(map[bool]string{false: "original", true: "hidden-replacement"}[replacement], func(t *testing.T) {
 			f := newReviewControl(t)
@@ -464,6 +470,7 @@ func TestCancelChecksPinnedPodEvenWhenSelectorHidesReplacement(t *testing.T) {
 }
 
 func TestControlledDrainRefusesUnexpectedOrdinaryPod(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{"", "Running", "Succeeded", "Failed"} {
 		present := phase != ""
 		name := phase

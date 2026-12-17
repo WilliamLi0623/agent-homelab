@@ -66,6 +66,7 @@ func twoReleaseSettlements(t *testing.T) (*Server, *store.Store, string, string,
 }
 
 func TestLatestReleaseReceiptFollowsSettlementOrder(t *testing.T) {
+	t.Parallel()
 	for name, times := range receiptTimestampOrders {
 		t.Run(name, func(t *testing.T) {
 			server, _, path, taskID, attemptID, ids := twoReleaseSettlements(t)
@@ -108,6 +109,7 @@ func TestLatestReleaseReceiptFollowsSettlementOrder(t *testing.T) {
 
 // The same answer after SQLite close/reopen and Server reconstruction.
 func TestLatestReleaseReceiptSurvivesRestartWithRolledBackClock(t *testing.T) {
+	t.Parallel()
 	_, database, path, taskID, attemptID, ids := twoReleaseSettlements(t)
 	raw := openCorruptibleRawFixture(t, path)
 	for i, id := range ids {
@@ -140,6 +142,7 @@ func TestLatestReleaseReceiptSurvivesRestartWithRolledBackClock(t *testing.T) {
 // Attempts settle once, so a second attempt.reconciled row only exists as a
 // fixture; the reader must still pick the last appended one.
 func TestLatestAttemptReceiptFollowsAppendOrder(t *testing.T) {
+	t.Parallel()
 	for name, times := range receiptTimestampOrders {
 		t.Run(name, func(t *testing.T) {
 			server, taskID, attemptID, raw := settleAttemptFixture(t, "EXECUTION_FAILED")

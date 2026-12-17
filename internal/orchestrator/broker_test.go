@@ -55,6 +55,7 @@ func normalWorkerRoute() *modelrouter.ResolvedRoute {
 }
 
 func TestDispatchCarriesRepositoryBaseRefAndWorkspaceContract(t *testing.T) {
+	t.Parallel()
 	capacity := &fakeCapacity{}
 	executor := &fakeExecutor{}
 	broker := New(capacity, executor)
@@ -74,6 +75,7 @@ func TestDispatchCarriesRepositoryBaseRefAndWorkspaceContract(t *testing.T) {
 }
 
 func TestDispatchValidatesRouteBeforeCreatingCapacityOrJob(t *testing.T) {
+	t.Parallel()
 	capacity := &fakeCapacity{}
 	executor := &fakeExecutor{}
 	broker := New(capacity, executor)
@@ -107,6 +109,7 @@ func TestDispatchValidatesRouteBeforeCreatingCapacityOrJob(t *testing.T) {
 }
 
 func TestDispatchRejectsMissingFrozenRouteBeforeCapacityClaim(t *testing.T) {
+	t.Parallel()
 	capacity := &fakeCapacity{}
 	executor := &fakeExecutor{}
 	broker := New(capacity, executor)
@@ -124,6 +127,7 @@ func TestDispatchRejectsMissingFrozenRouteBeforeCapacityClaim(t *testing.T) {
 }
 
 func TestDispatchRejectsOrchestratorRouteBeforeCapacityClaim(t *testing.T) {
+	t.Parallel()
 	capacity := &fakeCapacity{}
 	executor := &fakeExecutor{}
 	broker := New(capacity, executor)
@@ -153,6 +157,7 @@ func TestDispatchRejectsOrchestratorRouteBeforeCapacityClaim(t *testing.T) {
 }
 
 func TestDispatchPropagatesTheFrozenRoutePointerToJob(t *testing.T) {
+	t.Parallel()
 	capacity := &fakeCapacity{}
 	executor := &fakeExecutor{}
 	broker := New(capacity, executor)
@@ -197,6 +202,7 @@ func (f *fakeExecutor) CollectResult(context.Context, string) (k3s.Result, error
 }
 
 func TestDispatchKeepsClaimAndReusesJobForFollowUp(t *testing.T) {
+	t.Parallel()
 	c := &fakeCapacity{}
 	e := &fakeExecutor{result: k3s.Result{CommitSHA: "abc"}}
 	b := New(c, e)
@@ -212,6 +218,7 @@ func TestDispatchKeepsClaimAndReusesJobForFollowUp(t *testing.T) {
 	}
 }
 func TestDispatchDoesNotReleaseClaimOnUnknownCreate(t *testing.T) {
+	t.Parallel()
 	c := &fakeCapacity{}
 	e := &fakeExecutor{createErr: k3s.ErrUnknown}
 	b := New(c, e)
@@ -224,6 +231,7 @@ func TestDispatchDoesNotReleaseClaimOnUnknownCreate(t *testing.T) {
 	}
 }
 func TestCancelReleasesClaimAfterExecutorCancellation(t *testing.T) {
+	t.Parallel()
 	c := &fakeCapacity{}
 	e := &fakeExecutor{}
 	b := New(c, e)
@@ -242,6 +250,7 @@ func TestCancelReleasesClaimAfterExecutorCancellation(t *testing.T) {
 // An earlier create or mutation of the attempt is unresolved: a Job may
 // exist, so the worker is not torn down underneath it.
 func TestDispatchDoesNotReleaseClaimWhenAnEarlierOperationIsUnresolved(t *testing.T) {
+	t.Parallel()
 	c := &fakeCapacity{}
 	e := &fakeExecutor{createErr: k3s.ErrUnknownUnresolved}
 	b := New(c, e)

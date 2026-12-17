@@ -263,6 +263,7 @@ func TestExternalHelperLocaleCategories(t *testing.T) {
 }
 
 func TestExternalTransportRejectsImplicitEnvironment(t *testing.T) {
+	t.Parallel()
 	marker := filepath.Join(t.TempDir(), "names")
 	helper := filepath.Join(t.TempDir(), "helper")
 	if err := os.WriteFile(helper, []byte(environmentRecorder(marker)), 0700); err != nil {

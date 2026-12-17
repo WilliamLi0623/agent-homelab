@@ -21,6 +21,7 @@ func (r *countingEvidenceBody) Read(p []byte) (int, error) {
 func (*countingEvidenceBody) Close() error { return nil }
 
 func TestStrictKubernetesReadEvidenceIsBounded(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"job", "pods", "result"} {
 		t.Run(kind, func(t *testing.T) {
 			body := &countingEvidenceBody{Reader: strings.NewReader(strings.Repeat(" ", maxMutationReplyBytes*3) + `{}`)}

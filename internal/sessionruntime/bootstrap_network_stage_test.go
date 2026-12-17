@@ -13,6 +13,7 @@ import (
 )
 
 func TestBootstrapNetworkStageUsesDigestAndReconcilesReadback(t *testing.T) {
+	t.Parallel()
 	binding := consoleTestBinding()
 	binding.ID = "binding-a"
 	owner, err := encodeOwnership(sessionOwnership{Version: 1, SessionID: binding.SessionID, EpochID: binding.EpochID, Generation: binding.Generation})
@@ -71,6 +72,7 @@ func TestBootstrapNetworkStageUsesDigestAndReconcilesReadback(t *testing.T) {
 }
 
 func TestBootstrapNetworkStageNeverRetriesAmbiguousPut(t *testing.T) {
+	t.Parallel()
 	binding := consoleTestBinding()
 	binding.ID = "binding-a"
 	owner, _ := encodeOwnership(sessionOwnership{Version: 1, SessionID: binding.SessionID, EpochID: binding.EpochID, Generation: binding.Generation})
@@ -99,6 +101,7 @@ func TestBootstrapNetworkStageNeverRetriesAmbiguousPut(t *testing.T) {
 }
 
 func TestBootstrapEnabledNetworkProjectionRejectsUnsafeConfig(t *testing.T) {
+	t.Parallel()
 	for name, network := range map[string]string{
 		"still fenced":          "name=eth0,ip=dhcp,link_down=1",
 		"static address":        "name=eth0,ip=192.0.2.10/24,link_down=0",
@@ -131,6 +134,7 @@ func TestBootstrapEnabledNetworkProjectionRejectsUnsafeConfig(t *testing.T) {
 }
 
 func TestBootstrapNetworkCASnapshotRevalidatesOwnershipAndStorage(t *testing.T) {
+	t.Parallel()
 	binding := consoleTestBinding()
 	binding.ID = "binding-a"
 	owner, err := encodeOwnership(sessionOwnership{Version: 1, SessionID: binding.SessionID, EpochID: binding.EpochID, Generation: binding.Generation})

@@ -42,6 +42,7 @@ func (p *changingTasks) ReadDir(name string) ([]fs.DirEntry, error) {
 }
 
 func TestW3ThreadGroupEvidence(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name             string
 		change           func(fstest.MapFS) fs.FS
@@ -91,6 +92,7 @@ func TestW3ThreadGroupEvidence(t *testing.T) {
 }
 
 func TestW3ThreadGroupReusedIdentity(t *testing.T) {
+	t.Parallel()
 	p, _, _, err := processInfo(os.Getpid())
 	if err != nil {
 		t.Fatal(err)

@@ -43,6 +43,7 @@ func (f *protocolFixture) legacyUnknown(t *testing.T) {
 }
 
 func TestLegacyUnknownIsNotSettledByObservingTheJob(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	f.legacyUnknown(t)
 	posts := 0
@@ -68,6 +69,7 @@ func TestLegacyUnknownIsNotSettledByObservingTheJob(t *testing.T) {
 }
 
 func TestUnknownOperationKindIsNeverSettledByObservation(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	if _, err := f.db.BeginExecutionOperation(context.Background(), "job", "SOMETHING_ELSE", string(HandleRunning)); err != nil {
 		t.Fatal(err)
@@ -84,6 +86,7 @@ func TestUnknownOperationKindIsNeverSettledByObservation(t *testing.T) {
 }
 
 func TestAMalformedMessageAcknowledgmentKeepsTheFence(t *testing.T) {
+	t.Parallel()
 	for name, body := range map[string]string{
 		"empty": "", "invalid_json": "broken", "null": `null`, "empty_object": `{}`,
 		"missing_events": `{"thread_id":"t"}`, "missing_thread": `{"events":[{}]}`,
@@ -117,6 +120,7 @@ func TestAMalformedMessageAcknowledgmentKeepsTheFence(t *testing.T) {
 }
 
 func TestAMeaningfulMessageAcknowledgmentReleasesTheFence(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	posts := 0
 	runtime := ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
@@ -141,6 +145,7 @@ func TestAMeaningfulMessageAcknowledgmentReleasesTheFence(t *testing.T) {
 }
 
 func TestAnIdentityFreeCreationReplyKeepsTheIntentUnknown(t *testing.T) {
+	t.Parallel()
 	for name, body := range map[string]string{
 		"empty": "", "empty_object": `{}`, "null": `null`,
 		"foreign_name": `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"unrelated-job","uid":"uid-1"}}`,
@@ -167,6 +172,7 @@ func TestAnIdentityFreeCreationReplyKeepsTheIntentUnknown(t *testing.T) {
 }
 
 func TestACompleteCreationReplyResolvesTheIntent(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	request := f.createFixture(t)
 	runtime := productionRuntime(func(r *http.Request) (*http.Response, error) {
@@ -188,6 +194,7 @@ func TestACompleteCreationReplyResolvesTheIntent(t *testing.T) {
 }
 
 func TestVerifyNodeRemovedOnlyObserves(t *testing.T) {
+	t.Parallel()
 	gets, deletes := 0, 0
 	runtime := ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
 		if r.Method == http.MethodGet {
@@ -211,6 +218,7 @@ func TestVerifyNodeRemovedOnlyObserves(t *testing.T) {
 }
 
 func TestVerifyNodeRemovedTimesOutWithoutDeleting(t *testing.T) {
+	t.Parallel()
 	deletes := 0
 	runtime := ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
 		if r.Method == http.MethodGet {

@@ -91,6 +91,7 @@ func imageSanitationMarkersFromCommand(t *testing.T, command string) [6]string {
 }
 
 func TestBootstrapImageSanitizeCommandDeletesOnlyV2RootsAfterPreflight(t *testing.T) {
+	t.Parallel()
 	binding := store.SessionRuntimeBinding{ID: "binding", SessionID: "session", EpochID: "epoch", Generation: "generation", VMID: 4002}
 	markers, command, err := makeBootstrapImageSanitizeCommand(binding, bootstrapArchivePolicySessionImageCredentialsV2)
 	if err != nil {
@@ -140,6 +141,7 @@ func TestBootstrapImageSanitizeCommandDeletesOnlyV2RootsAfterPreflight(t *testin
 }
 
 func TestBootstrapImageSanitationObserverIsReadOnlyAndRequiresAllV2RootsAbsent(t *testing.T) {
+	t.Parallel()
 	binding := store.SessionRuntimeBinding{ID: "binding", SessionID: "session", EpochID: "epoch", Generation: "generation", VMID: 4002}
 	markers, command, err := makeBootstrapImageSanitationObserverCommand(binding, bootstrapArchivePolicySessionImageCredentialsV2)
 	if err != nil {

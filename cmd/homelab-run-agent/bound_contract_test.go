@@ -39,6 +39,7 @@ func wireCommand(t *testing.T, request map[string]any) Command {
 	return c
 }
 func TestW1OldPeerZeroLaunch(t *testing.T) {
+	t.Parallel()
 	s, c := startFixture(t, "exit 0\n")
 	old := "start --run-id " + c.RunID + " --worktree " + shellQuote(c.Worktree) + " --harness codex"
 	if parsed, err := ParseCommand(old); err == nil {
@@ -56,6 +57,7 @@ func TestW1OldPeerZeroLaunch(t *testing.T) {
 	}
 }
 func TestW1BoundStartAndConflicts(t *testing.T) {
+	t.Parallel()
 	s, c := startFixture(t, "exit 0\n")
 	request := boundWire(t, c)
 	c = wireCommand(t, request)
@@ -90,6 +92,7 @@ func mustVersionedRead(t *testing.T, action, id string) Command {
 	return c
 }
 func TestW1WrongInputsBeforeIntent(t *testing.T) {
+	t.Parallel()
 	for _, field := range []string{"base", "objective_sha256", "worktree"} {
 		t.Run(field, func(t *testing.T) {
 			s, c := startFixture(t, "exit 0\n")
@@ -117,6 +120,7 @@ func TestW1WrongInputsBeforeIntent(t *testing.T) {
 	}
 }
 func TestW1TerminalRequiresQuiescence(t *testing.T) {
+	t.Parallel()
 	s, c := startFixture(t, "exit 0\n")
 	c = wireCommand(t, boundWire(t, c))
 	if _, err := s.Start(c); err != nil {
@@ -192,6 +196,7 @@ func TestW1WorkerHonorsObjectiveAndRechecksInputs(t *testing.T) {
 	}
 }
 func TestW1HostWorkerAndMalformedRequests(t *testing.T) {
+	t.Parallel()
 	s, c := startFixture(t, "exit 0\n")
 	for _, field := range []string{"host", "worker_id"} {
 		t.Run(field, func(t *testing.T) {

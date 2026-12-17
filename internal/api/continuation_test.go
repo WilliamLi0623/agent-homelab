@@ -24,6 +24,7 @@ func (f *fakeAttemptMessageSender) SendMessageForAttempt(_ context.Context, atte
 }
 
 func TestContinueTaskIsIdempotentAndDeliversOnce(t *testing.T) {
+	t.Parallel()
 	database, taskID, attemptID := continuationFixture(t)
 	sender := &fakeAttemptMessageSender{}
 	server := NewServerWithDispatcherCompletionReleaseAndMessageSender(database, nil, nil, nil, sender)
@@ -57,6 +58,7 @@ func TestContinueTaskIsIdempotentAndDeliversOnce(t *testing.T) {
 }
 
 func TestContinueTaskRejectsIdempotencyConflict(t *testing.T) {
+	t.Parallel()
 	database, taskID, attemptID := continuationFixture(t)
 	sender := &fakeAttemptMessageSender{}
 	server := NewServerWithDispatcherCompletionReleaseAndMessageSender(database, nil, nil, nil, sender)
@@ -77,6 +79,7 @@ func TestContinueTaskRejectsIdempotencyConflict(t *testing.T) {
 }
 
 func TestContinueTaskPersistsUnknownDeliveryWithoutReplay(t *testing.T) {
+	t.Parallel()
 	database, taskID, attemptID := continuationFixture(t)
 	sender := &fakeAttemptMessageSender{err: errors.New("transport timeout")}
 	server := NewServerWithDispatcherCompletionReleaseAndMessageSender(database, nil, nil, nil, sender)
@@ -103,6 +106,7 @@ func TestContinueTaskPersistsUnknownDeliveryWithoutReplay(t *testing.T) {
 }
 
 func TestContinueTaskRejectsMissingExecutionHandle(t *testing.T) {
+	t.Parallel()
 	database, taskID, attemptID := continuationFixture(t)
 	sender := &fakeAttemptMessageSender{err: store.ErrExecutionHandleNotFound}
 	server := NewServerWithDispatcherCompletionReleaseAndMessageSender(database, nil, nil, nil, sender)
@@ -123,6 +127,7 @@ func TestContinueTaskRejectsMissingExecutionHandle(t *testing.T) {
 }
 
 func TestContinueTaskRequiresSender(t *testing.T) {
+	t.Parallel()
 	database, taskID, _ := continuationFixture(t)
 	server := NewServer(database)
 	recorder := httptest.NewRecorder()

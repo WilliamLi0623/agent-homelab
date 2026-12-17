@@ -15,6 +15,7 @@ import (
 )
 
 func TestW3BudgetRefusalBeforeIntent(t *testing.T) {
+	t.Parallel()
 	for _, field := range []string{"runtime_seconds", "file_size_bytes"} {
 		for _, value := range []int64{0, -1, 1 << 40} {
 			s, c := startFixture(t, "exit 0\n")
@@ -124,6 +125,7 @@ func TestW3HardFileBudgetInherited(t *testing.T) {
 
 // The helper exits at a precise crash boundary, without unwinding the worker.
 func TestW3SpawnCrashHelper(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("W3_CRASH_HELPER") != "1" {
 		return
 	}
@@ -302,6 +304,7 @@ func TestW3DetachedPipeCancellationAndSupervisorLoss(t *testing.T) {
 }
 
 func TestW3BudgetBoundToRequest(t *testing.T) {
+	t.Parallel()
 	s, c := startFixture(t, "exit 0\n")
 	wire := boundWire(t, c)
 	wire["runtime_seconds"], wire["file_size_bytes"] = 60, 1<<20

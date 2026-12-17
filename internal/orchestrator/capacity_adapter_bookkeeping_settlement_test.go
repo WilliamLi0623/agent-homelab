@@ -13,6 +13,7 @@ import (
 // An operator's DONE assertion must never let the real adapter delete a
 // durable claim without running any release operation.
 func TestBookkeepingDoneObservationCannotReleaseClaim(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{store.ReleaseStepDone, store.ReleaseStepNone} {
 		for _, resolution := range []string{store.ReleaseResolutionObserved, store.ReleaseResolutionAbsent} {
 			t.Run(step+"/"+resolution, func(t *testing.T) {

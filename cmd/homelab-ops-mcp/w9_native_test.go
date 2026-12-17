@@ -103,6 +103,7 @@ func w9Journal(t *testing.T, path string) w9JournalValue {
 type w9Audit struct{ raw, timestampNormalized bytes.Buffer }
 
 func TestW9AuditTimestampOnly(t *testing.T) {
+	t.Parallel()
 	// Keep field order, whitespace, string escapes, and even a nested time
 	// unchanged. Re-marshalling a map would conceal unrelated byte changes.
 	input := []byte("{ \"tool\":\"collect_run\", \"time\" : \"2026-10-21T01:02:03.456Z\", \"card\":\"\\u00779\", \"extra\":{\"time\":\"preserve\"} }\n")

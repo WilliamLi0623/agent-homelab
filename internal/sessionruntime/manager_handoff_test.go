@@ -14,6 +14,7 @@ import (
 // settled, the successor stays provably unsent, and explicit continuation
 // finishes the replacement without resending anything.
 func TestHandoffConfigSuccessSurvivesMovePrepareFailure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "sessions.sqlite")
 	runtime := &fakeRuntime{available: true}
@@ -60,6 +61,7 @@ func TestHandoffConfigSuccessSurvivesMovePrepareFailure(t *testing.T) {
 // Cancellation during successor preparation still persists the predecessor
 // receipt, and a restarted manager continues explicitly.
 func TestHandoffConfigSuccessSurvivesCancelledPrepare(t *testing.T) {
+	t.Parallel()
 	bg := context.Background()
 	path := filepath.Join(t.TempDir(), "sessions.sqlite")
 	runtime := &fakeRuntime{available: true}
@@ -107,6 +109,7 @@ func TestHandoffConfigSuccessSurvivesCancelledPrepare(t *testing.T) {
 }
 
 func TestHandoffAttachSuccessSurvivesDestroyPrepareFailure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "sessions.sqlite")
 	runtime := &fakeRuntime{available: true}
@@ -150,6 +153,7 @@ func TestHandoffAttachSuccessSurvivesDestroyPrepareFailure(t *testing.T) {
 // receipt: config stays durably settled, move stays unsent, and explicit
 // continuation finishes without resending config.
 func TestHandoffConfigReceiptSurvivesReadbackFailure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "sessions.sqlite")
 	runtime := &fakeRuntime{available: true}
@@ -189,6 +193,7 @@ func TestHandoffConfigReceiptSurvivesReadbackFailure(t *testing.T) {
 // A transient readback failure after attach S0 success keeps the attach
 // receipt settled and destroy unsent until explicit continuation.
 func TestHandoffAttachReceiptSurvivesReadbackFailure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "sessions.sqlite")
 	runtime := &fakeRuntime{available: true}
@@ -230,6 +235,7 @@ func TestHandoffAttachReceiptSurvivesReadbackFailure(t *testing.T) {
 // continuation keeps the attach receipt settled and destroy unsent until a
 // further retry finishes without resending attach.
 func TestContinueAttachReceiptSurvivesReadbackFailure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "sessions.sqlite")
 	runtime := &fakeRuntime{available: true}
@@ -292,6 +298,7 @@ func TestContinueAttachReceiptSurvivesReadbackFailure(t *testing.T) {
 // config receipt settled and start unsent until explicit Create retry
 // re-verifies and opens the never-sent start without resending config.
 func TestCreateConfigReceiptSurvivesVerifyFailure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)

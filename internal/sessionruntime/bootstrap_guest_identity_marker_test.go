@@ -9,6 +9,7 @@ import (
 )
 
 func TestBootstrapGuestIdentityMarkerBindsExactGenerationAndPublicKey(t *testing.T) {
+	t.Parallel()
 	binding := store.SessionRuntimeBinding{ID: "binding", SessionID: "session", EpochID: "epoch", Generation: "generation", VMID: 4002}
 	key := publicMaterialFixture(t)
 	data, err := bootstrapGuestIdentityMarkerData(binding, key)
@@ -50,6 +51,7 @@ func TestBootstrapGuestIdentityMarkerBindsExactGenerationAndPublicKey(t *testing
 }
 
 func TestBootstrapGuestIdentityMarkerRejectsUntrustedPayloads(t *testing.T) {
+	t.Parallel()
 	binding := store.SessionRuntimeBinding{ID: "binding", SessionID: "session", EpochID: "epoch", Generation: "generation", VMID: 4002}
 	key := publicMaterialFixture(t)
 	data, err := bootstrapGuestIdentityMarkerData(binding, key)

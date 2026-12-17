@@ -56,6 +56,7 @@ func materialRegistryFixture(t *testing.T) (*SSHMaterialRegistry, store.SessionR
 }
 
 func TestSSHMaterialPreparePinAndReopen(t *testing.T) {
+	t.Parallel()
 	registry, binding := materialRegistryFixture(t)
 	material, err := registry.Prepare(context.Background(), binding)
 	if err != nil {
@@ -94,6 +95,7 @@ func TestSSHMaterialPreparePinAndReopen(t *testing.T) {
 }
 
 func TestSSHMaterialRejectsTamperingAndSymlinks(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"private replaced", "public replaced", "manifest changed", "pin replaced", "pin insecure", "pin symlink"} {
 		t.Run(kind, func(t *testing.T) {
 			registry, binding := materialRegistryFixture(t)
@@ -133,6 +135,7 @@ func TestSSHMaterialRejectsTamperingAndSymlinks(t *testing.T) {
 }
 
 func TestSSHMaterialRejectsInvalidPublicKeys(t *testing.T) {
+	t.Parallel()
 	registry, binding := materialRegistryFixture(t)
 	material, err := registry.Prepare(context.Background(), binding)
 	if err != nil {
@@ -146,6 +149,7 @@ func TestSSHMaterialRejectsInvalidPublicKeys(t *testing.T) {
 }
 
 func TestSSHMaterialRejectsRootSymlink(t *testing.T) {
+	t.Parallel()
 	registry, _ := materialRegistryFixture(t)
 	link := filepath.Join(t.TempDir(), "alias")
 	if err := os.Symlink(registry.root, link); err != nil {
@@ -157,6 +161,7 @@ func TestSSHMaterialRejectsRootSymlink(t *testing.T) {
 }
 
 func TestSSHMaterialRejectsWritableAncestor(t *testing.T) {
+	t.Parallel()
 	registry, _ := materialRegistryFixture(t)
 	parent := t.TempDir()
 	root := filepath.Join(parent, "private")
@@ -172,6 +177,7 @@ func TestSSHMaterialRejectsWritableAncestor(t *testing.T) {
 }
 
 func TestSSHMaterialPrepareFailureNeverRetries(t *testing.T) {
+	t.Parallel()
 	for _, layout := range []string{"regular", "symlinked"} {
 		t.Run(layout, func(t *testing.T) {
 			registry, binding := materialRegistryFixture(t)
@@ -225,6 +231,7 @@ func TestSSHMaterialPrepareFailureNeverRetries(t *testing.T) {
 }
 
 func TestSSHMaterialPartialPinNeverBecomesUsable(t *testing.T) {
+	t.Parallel()
 	registry, binding := materialRegistryFixture(t)
 	material, err := registry.Prepare(context.Background(), binding)
 	if err != nil {

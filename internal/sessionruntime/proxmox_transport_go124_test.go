@@ -12,6 +12,7 @@ import (
 )
 
 func TestMutationTransportOverridesExplicitHTTP2(t *testing.T) {
+	t.Parallel()
 	var mutationProtocol, readProtocol atomic.Int32
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {

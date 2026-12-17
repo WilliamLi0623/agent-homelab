@@ -20,6 +20,7 @@ import (
 // A cancellation receipt is proof for this request only when it carries the
 // caller's idempotency key: task/attempt equality alone cannot attribute it.
 func TestCancellationReceiptBindsCallerKey(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		state    string
@@ -64,6 +65,7 @@ func TestCancellationReceiptBindsCallerKey(t *testing.T) {
 
 // End to end with the real store: the replayed receipt carries the key.
 func TestCancellationReceiptCarriesStoredKey(t *testing.T) {
+	t.Parallel()
 	s := newTestServer(t)
 	id := createTestTask(t, s)
 	if err := s.EnableTaskCancellation(apiCancellationStore{s.store}); err != nil {
@@ -94,6 +96,7 @@ func stoppedOperatorRuntime(t *testing.T) (*Server, *operatorFakeRuntime, string
 
 // Destruction needs one unambiguous, explicitly typed opt-in.
 func TestSessionDeleteRequiresUnambiguousConfirmation(t *testing.T) {
+	t.Parallel()
 	for _, body := range []string{
 		`{"discard_workspace":true,"discard_workspace":null}`,
 		`{"discard_workspace":false,"Discard_Workspace":true}`,
@@ -127,6 +130,7 @@ func TestSessionDeleteRequiresUnambiguousConfirmation(t *testing.T) {
 
 // The operator create body is held to the same exact-name rule.
 func TestSessionCreateRejectsCaseVariantFields(t *testing.T) {
+	t.Parallel()
 	runtime := &operatorFakeRuntime{}
 	server, _ := newSessionOperatorServer(t, runtime)
 	body := `{"session_id":"session-a","Session_ID":"session-b","epoch_id":"epoch-a","binding_id":"binding-a","generation":"gen-1","title":"t","backend":"codex-a","identity_id":"identity-a"}`
@@ -206,6 +210,7 @@ func taskCount(t *testing.T, s *Server) int {
 // Every ordinary mutation consumes exactly one bounded JSON object with exact,
 // unique field names before it changes anything.
 func TestCreateRejectsTrailingAmbiguousAndOversizedBodiesBeforeMutation(t *testing.T) {
+	t.Parallel()
 	valid := `{"repository":"owner/repository","base_ref":"main","objective":"Fix","idempotency_key":"k-1"}`
 	for name, body := range map[string]string{
 		"second document":  valid + ` {"repository":"x"}`,
@@ -235,6 +240,7 @@ func TestCreateRejectsTrailingAmbiguousAndOversizedBodiesBeforeMutation(t *testi
 }
 
 func TestOtherMutationsRejectTrailingDocumentsBeforeMutation(t *testing.T) {
+	t.Parallel()
 	s := newTestServer(t)
 	id := createTestTask(t, s)
 	post := func(path, body string) int {

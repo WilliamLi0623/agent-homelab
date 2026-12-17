@@ -25,6 +25,7 @@ func bootstrapHelperTestDir(t *testing.T) string {
 // These tests catch accepting changed bytes or unsafe cache paths before the
 // Controller sends a trusted root helper to a generation-pinned guest.
 func TestBootstrapHelperArtifactVerifiesExactBytesBeforeTransfer(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("helper filesystem trust is Linux-specific")
 	}
@@ -49,6 +50,7 @@ func TestBootstrapHelperArtifactVerifiesExactBytesBeforeTransfer(t *testing.T) {
 }
 
 func TestBootstrapHelperDigestBindsRuntimeGenerationAndVerifiedBytes(t *testing.T) {
+	t.Parallel()
 	binding := store.SessionRuntimeBinding{ID: "binding", SessionID: "session", EpochID: "epoch", VMID: 4002, Generation: "first"}
 	data := []byte("verified helper fixture")
 	hash := sha256.Sum256(data)
@@ -77,6 +79,7 @@ func TestBootstrapHelperDigestBindsRuntimeGenerationAndVerifiedBytes(t *testing.
 }
 
 func TestBootstrapHelperArtifactRejectsUnsafeModesLinksAndCancellation(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("helper filesystem trust is Linux-specific")
 	}
@@ -129,6 +132,7 @@ func TestBootstrapHelperArtifactRejectsUnsafeModesLinksAndCancellation(t *testin
 }
 
 func TestBootstrapHelperArtifactLiveCacheWhenProvided(t *testing.T) {
+	t.Parallel()
 	file, pin := os.Getenv("P28_HELPER_ARTIFACT_PATH"), os.Getenv("P28_HELPER_ARTIFACT_SHA256")
 	if file == "" && pin == "" {
 		t.Skip("opt-in trusted helper cache verification")

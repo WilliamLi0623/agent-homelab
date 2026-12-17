@@ -23,6 +23,7 @@ func (f *fakeCompleter) Complete(_ context.Context, input orchestrator.Completio
 }
 
 func TestCompleteAttemptOverHTTPUsesExplicitValidationContract(t *testing.T) {
+	t.Parallel()
 	base := newTestServer(t)
 	taskID := createTestTask(t, base)
 	started := httptest.NewRecorder()
@@ -45,6 +46,7 @@ func TestCompleteAttemptOverHTTPUsesExplicitValidationContract(t *testing.T) {
 }
 
 func TestCompleteAttemptRejectsNonDeterministicBranch(t *testing.T) {
+	t.Parallel()
 	base := newTestServer(t)
 	taskID := createTestTask(t, base)
 	started := httptest.NewRecorder()

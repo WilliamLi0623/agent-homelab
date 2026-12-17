@@ -32,6 +32,7 @@ func unicodeReplyPairs(t *testing.T, normal, alias, a, b string, run func(*testi
 }
 
 func TestUnicodeMessageReceiptKeepsExactIntentAcrossReopen(t *testing.T) {
+	t.Parallel()
 	unicodeReplyPairs(t, "events", "eventſ", "null", "[]", func(t *testing.T, fields string) {
 		f := newProtocolFixture(t)
 		posts := 0
@@ -57,6 +58,7 @@ func TestUnicodeMessageReceiptKeepsExactIntentAcrossReopen(t *testing.T) {
 }
 
 func TestUnicodeCancelReceiptKeepsExactIntentAcrossReopen(t *testing.T) {
+	t.Parallel()
 	unicodeReplyPairs(t, "status", "ſtatus", `"Failure"`, `"Success"`, func(t *testing.T, fields string) {
 		f := newProtocolFixture(t)
 		deletes := 0
@@ -79,6 +81,7 @@ func TestUnicodeCancelReceiptKeepsExactIntentAcrossReopen(t *testing.T) {
 }
 
 func TestUnicodeResultReceiptCannotCompleteAcrossReopen(t *testing.T) {
+	t.Parallel()
 	unicodeReplyPairs(t, "events", "eventſ", "null", "[]", func(t *testing.T, fields string) {
 		f := newProtocolFixture(t)
 		mutations := 0

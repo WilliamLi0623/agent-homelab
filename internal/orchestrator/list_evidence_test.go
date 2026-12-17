@@ -12,6 +12,7 @@ import (
 )
 
 func TestUnprovenInventoryKeepsCapacityReservationAcrossReopen(t *testing.T) {
+	t.Parallel()
 	for _, body := range []string{`{"data":[{}]}`, `{"data":[null]}`, `{"data":[{"vmid":3000,"VMID":3001}]}`} {
 		t.Run(body, func(t *testing.T) {
 			db, path, task, attempt := p18Fixture(t)
@@ -53,6 +54,7 @@ func TestUnprovenInventoryKeepsCapacityReservationAcrossReopen(t *testing.T) {
 // An incomplete/ambiguous Pod list must not complete DRAIN and authorize the
 // subsequent STOP/DESTROY. Recovery must retain the same unresolved occurrence.
 func TestUnprovenPodListKeepsReleaseIntentAndClaimAcrossReopen(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, body string }{
 		{"empty", ""}, {"null", "null"}, {"missing_items", `{}`}, {"null_items", `{"kind":"PodList","apiVersion":"v1","items":null}`},
 		{"duplicate", `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","namespace":"default","uid":"uid"},"status":{"phase":"Running"}}],"items":[]}`},

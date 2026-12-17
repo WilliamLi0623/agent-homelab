@@ -15,6 +15,7 @@ import (
 // Harness JSON is deliberately opaque. Even plausible lifecycle fields must
 // not become authoritative metadata or survive as strings in a public record.
 func TestHostileHarnessStreams(t *testing.T) {
+	t.Parallel()
 	for _, wire := range []string{
 		`{"type":"unknown","content":"private-neighbour"}`,
 		`{"type":"exit","exit_code":0,"extra":"private-neighbour"}`,
@@ -105,6 +106,7 @@ func TestHostileHarnessStreams(t *testing.T) {
 }
 
 func TestStructuredStringBoundary(t *testing.T) {
+	t.Parallel()
 	for _, value := range []any{
 		map[string]string{"text": "arbitrary harness output"},
 		map[string]string{"kind": "unexpected"},
@@ -129,6 +131,7 @@ func TestStructuredStringBoundary(t *testing.T) {
 }
 
 func TestOutputCountsSurviveEventCap(t *testing.T) {
+	t.Parallel()
 	work := t.TempDir()
 	gitFixture(t, work)
 	head, err := fixtureGit("-C", work, "rev-parse", "HEAD").Output()
@@ -230,6 +233,7 @@ func TestOutputCountsSurviveEventCap(t *testing.T) {
 }
 
 func TestAllVerbRepliesUsePublicProjection(t *testing.T) {
+	t.Parallel()
 	s, c := startFixture(t, "exit 0\n")
 	if _, err := s.Start(c); err != nil {
 		t.Fatal(err)
@@ -346,6 +350,7 @@ sys.exit(7)
 }
 
 func TestStructuredCommandProcess(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("P3_COMMAND_HELPER") == "1" {
 		main()
 		os.Exit(0)
@@ -365,6 +370,7 @@ func TestStructuredCommandProcess(t *testing.T) {
 }
 
 func TestStructuredEventStringsRejectedBeforePersistence(t *testing.T) {
+	t.Parallel()
 	s := NewStore(t.TempDir(), nil, "", "")
 	if err := os.Mkdir(s.runDir("probe"), 0700); err != nil {
 		t.Fatal(err)
@@ -381,6 +387,7 @@ func TestStructuredEventStringsRejectedBeforePersistence(t *testing.T) {
 }
 
 func TestTailRejectsLegacyOrHostileStoredEvents(t *testing.T) {
+	t.Parallel()
 	work := t.TempDir()
 	gitFixture(t, work)
 	head, err := fixtureGit("-C", work, "rev-parse", "HEAD").Output()

@@ -158,6 +158,7 @@ func settleAttemptFixture(t *testing.T, outcome string) (*Server, string, string
 }
 
 func TestAttemptReceiptLegitimateControls(t *testing.T) {
+	t.Parallel()
 	for _, outcome := range []string{"EXECUTION_FAILED", "COMPLETED", "PROVIDER_FAILED", "VALIDATION_FAILED", "CANCELLED"} {
 		t.Run(outcome, func(t *testing.T) {
 			server, taskID, attemptID, raw := settleAttemptFixture(t, outcome)
@@ -181,6 +182,7 @@ func TestAttemptReceiptLegitimateControls(t *testing.T) {
 }
 
 func TestAttemptReceiptAbsentIsNotAnError(t *testing.T) {
+	t.Parallel()
 	server, _, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createTaskAndAttempt(t, server)
 	markAttemptUnknown(t, dbPath, taskID, attemptID)
@@ -203,6 +205,7 @@ func TestAttemptReceiptAbsentIsNotAnError(t *testing.T) {
 }
 
 func TestAttemptReceiptInvalidRecordsFailClosed(t *testing.T) {
+	t.Parallel()
 	type mutation struct {
 		payload map[string]any
 		event   string // raw SQL assignment on task_events, empty for none
@@ -282,6 +285,7 @@ func settleReleaseFixture(t *testing.T, step, resolution, nonce string) (*Server
 }
 
 func TestReleaseReceiptLegitimateControls(t *testing.T) {
+	t.Parallel()
 	cases := map[string]struct{ step, resolution, state string }{
 		"effect_step_observed":       {store.ReleaseStepCordon, "effect_observed", store.ReleaseStateCompleted},
 		"destroy_step_observed":      {store.ReleaseStepDestroy, "effect_observed", store.ReleaseStateCompleted},
@@ -313,6 +317,7 @@ func TestReleaseReceiptLegitimateControls(t *testing.T) {
 // Later legitimate progress changes the progress row's step, state and marker
 // away from the historical receipt; the receipt must stay readable.
 func TestReleaseReceiptStaysReadableAfterLaterProgress(t *testing.T) {
+	t.Parallel()
 	server, database, taskID, attemptID, raw := settleReleaseFixture(t, store.ReleaseStepCordon, "effect_observed", "later-progress-nonce")
 	ctx := context.Background()
 	for _, step := range []string{store.ReleaseStepDrain, store.ReleaseStepDone} {
@@ -341,6 +346,7 @@ func TestReleaseReceiptStaysReadableAfterLaterProgress(t *testing.T) {
 }
 
 func TestReleaseReceiptAbsentIsNotAnError(t *testing.T) {
+	t.Parallel()
 	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createTaskAndAttempt(t, server)
 	createReleaseFixtureFor(t, database, taskID, attemptID)
@@ -363,6 +369,7 @@ func TestReleaseReceiptAbsentIsNotAnError(t *testing.T) {
 }
 
 func TestReleaseReceiptInvalidRecordsFailClosed(t *testing.T) {
+	t.Parallel()
 	type mutation struct {
 		payload map[string]any // applied to a CORDON/effect_observed settlement
 		event   string
@@ -480,6 +487,7 @@ func TestReleaseReceiptInvalidRecordsFailClosed(t *testing.T) {
 // An unauthenticated or wrong-scope reader never reaches receipt data, even
 // when a receipt is malformed.
 func TestInvalidReceiptNeverReachesUnauthorizedReader(t *testing.T) {
+	t.Parallel()
 	server, _, taskID, attemptID, raw := settleReleaseFixture(t, store.ReleaseStepCordon, "effect_observed", "unauthorized-nonce")
 	dropReleaseRecoveryGuards(t, raw)
 	corruptEventPayload(t, raw, "release.reconciled", map[string]any{"vmid": "not-a-vmid"})

@@ -229,6 +229,7 @@ func TestBranchIdentityCollectionRechecksImmutableResult(t *testing.T) {
 }
 
 func TestBranchIdentityCollectionRejectsUnrelatedRecordedBase(t *testing.T) {
+	t.Parallel()
 	s, c := startFixture(t, "exit 0\n")
 	branchGit(t, c.Worktree, "checkout", "-q", "--orphan", "unrelated")
 	branchGit(t, c.Worktree, "commit", "-q", "-m", "unrelated base")

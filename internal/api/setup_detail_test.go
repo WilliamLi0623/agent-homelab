@@ -54,6 +54,7 @@ func failedSetupAttempt(t *testing.T, detail string) (*store.Store, string, stri
 }
 
 func TestListAttemptsExposesSetupFailureDetail(t *testing.T) {
+	t.Parallel()
 	for _, detail := range []string{"source.budget/tool_unsupported:git", ""} {
 		db, taskID, attemptID := failedSetupAttempt(t, detail)
 		server := NewServer(db)

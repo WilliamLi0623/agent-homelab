@@ -15,6 +15,7 @@ import (
 )
 
 func TestKubernetesReplyDiagnosticsAreRedacted(t *testing.T) {
+	t.Parallel()
 	for _, request := range []struct {
 		method string
 		strict bool
@@ -62,6 +63,7 @@ func TestKubernetesReplyDiagnosticsAreRedacted(t *testing.T) {
 }
 
 func TestPodDeletionDiagnosticDoesNotEchoListName(t *testing.T) {
+	t.Parallel()
 	const marker = "synthetic-private-pod-name"
 	for _, kind := range []string{"Node", "Pod"} {
 		t.Run(kind, func(t *testing.T) {

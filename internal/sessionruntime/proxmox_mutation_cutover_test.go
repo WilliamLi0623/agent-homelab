@@ -10,6 +10,7 @@ import (
 )
 
 func TestMutationKindsHaveExactlyOneLeafWithoutPolling(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"clone", "config", "start", "stop", "destroy", "move", "attach"} {
 		t.Run(kind, func(t *testing.T) {
 			var methods, paths []string
@@ -84,6 +85,7 @@ func TestMutationKindsHaveExactlyOneLeafWithoutPolling(t *testing.T) {
 }
 
 func TestMutationPreflight4xxNeverBecomesLeafRejection(t *testing.T) {
+	t.Parallel()
 	calls := 0
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
@@ -102,6 +104,7 @@ func TestMutationPreflight4xxNeverBecomesLeafRejection(t *testing.T) {
 }
 
 func TestMutationSubmitOneRequestAndStrictEvidence(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		body    string
 		code    int
@@ -141,6 +144,7 @@ func TestMutationSubmitOneRequestAndStrictEvidence(t *testing.T) {
 }
 
 func TestMutationObservationRequiresExplicitExitStatus(t *testing.T) {
+	t.Parallel()
 	upid := "UPID:pve-node:001:002:003:vzstart:4001:test@pve!unit:"
 	for _, tc := range []struct {
 		body     string

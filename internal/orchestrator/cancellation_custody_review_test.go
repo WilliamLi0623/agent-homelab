@@ -37,6 +37,7 @@ func (g reviewerRealCustodyCancelGate) MayRelease(ctx context.Context, task, att
 
 // The setup below is copied unchanged from the exact candidate composed fixture.
 func TestReviewerRealCustodyReleaseMustRecheckCancellationAtAcquire(t *testing.T) {
+	t.Parallel()
 	const dropCreate = false
 
 	ctx := context.Background()
@@ -287,6 +288,7 @@ func preparationReviewFixture(t *testing.T) (*store.Store, string, *k3s.WorkerCo
 	return db, path, coordinator, wrapped, req
 }
 func TestPreparationReviewConflictCannotTerminalizeCanonicalDispatch(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"prompt", "ref", "repository", "command", "workspace", "canonical-failure", "canonical-replay"} {
 		t.Run(mode, func(t *testing.T) {
 			db, _, control, resolver, req := preparationReviewFixture(t)

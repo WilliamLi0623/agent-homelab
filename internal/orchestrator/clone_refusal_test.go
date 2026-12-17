@@ -14,6 +14,7 @@ import (
 )
 
 func TestUnprovenCloneDiagnosticsPreserveReservationAcrossRestart(t *testing.T) {
+	t.Parallel()
 	for _, code := range []int{301, 302, 307, 308, 500, 502, 503, 504} {
 		for _, diagnostic := range []string{"", "CT is locked (disk)", "CT 3000 already exists", "VMID 3000 already exists"} {
 			t.Run(fmt.Sprintf("%d/%s", code, diagnostic), func(t *testing.T) {
