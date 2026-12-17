@@ -3,7 +3,7 @@ galaxy_info:
   role_name: homelab_common
   author: agent-homelab contributors
   description: Shared defaults of the agent-homelab roles.
-  license: MIT
+  license: Apache-2.0 OR MIT
   min_ansible_version: "2.17"
   platforms:
     - name: Ubuntu

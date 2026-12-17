@@ -126,4 +126,4 @@ npm --prefix ui run dev
 
 ## ライセンス
 
-[MIT](LICENSE)
+[Apache-2.0](LICENSE) または [MIT](LICENSE-MIT) のデュアルライセンスで提供されており、いずれかを選択できます。

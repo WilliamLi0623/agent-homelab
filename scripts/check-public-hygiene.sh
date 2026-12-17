@@ -206,7 +206,7 @@ public_hosts = {
     "github.com", "api.github.com", "docs.github.com", "raw.githubusercontent.com",
     "api.openai.com", "auth.openai.com", "help.openai.com", "developers.openai.com",
     "learn.chatgpt.com", "pve.proxmox.com", "forum.proxmox.com", "lore.proxmox.com",
-    "lists.proxmox.com", "proxmox.com", "registry.npmjs.org",
+    "lists.proxmox.com", "proxmox.com", "registry.npmjs.org", "www.apache.org",
     "golang.org", "modernc.org", "rsc.io", "k8s.io", "kubernetes.io", "kueue.x-k8s.io",
     "rbac.authorization.k8s.io", "node.kubernetes.io", "batch.kubernetes.io",
     "wrangler.cattle.io",
