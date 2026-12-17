@@ -933,6 +933,22 @@ assert "identity fails when the address extractor errors" '[ "$rc" -ne 0 ]'
 out=$(bash scripts/check-commit-identity.sh no-such-ref..HEAD 2>&1); rc=$?
 assert "identity fails on an unknown range" '[ "$rc" -ne 0 ]'
 
+dep_bot="49699333+dependabot[bot]@users.noreply.github.com"
+dep_dco="Signed-off-by: dependabot[bot] <support@""github.com>"
+echo dep1 > dep1.txt
+setup git add dep1.txt
+GIT_AUTHOR_EMAIL="$dep_bot" GIT_COMMITTER_EMAIL="noreply@github.com" \
+  commit "$(printf 'chore(deps): bump vite\n\n%s' "$dep_dco")"
+out=$(bash scripts/check-commit-identity.sh HEAD~1..HEAD 2>&1); rc=$?
+assert "identity passes on Dependabot noreply and DCO trailer" '[ "$rc" -eq 0 ]'
+
+echo dep2 > dep2.txt
+setup git add dep2.txt
+GIT_AUTHOR_EMAIL="123+someone@users.noreply.github.com" GIT_COMMITTER_EMAIL="noreply@github.com" \
+  commit "$(printf 'spoofed trailer\n\n%s' "$dep_dco")"
+out=$(bash scripts/check-commit-identity.sh HEAD~1..HEAD 2>&1); rc=$?
+assert "identity rejects Dependabot DCO trailer on non-Dependabot commits" '[ "$rc" -ne 0 ]'
+
 # Static fallback only: the behavioral suite still requires PowerShell and bash.
 # Check executable guard text and call ordering, not just a matching comment.
 inject="$here/../deploy/proxmox/Inject-AuthorizedKey.ps1"
