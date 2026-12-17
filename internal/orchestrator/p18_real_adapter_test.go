@@ -35,6 +35,7 @@ func (r *startUnknown) Start(context.Context, int) error {
 // release operations, so they were refused before the state guard and stayed
 // green with the guard removed (mutation M25 in the matrix).
 func TestP18UnknownCapacityClaimIsRefusedByReleaseGuardAndNeverReplayed(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{"create", "start"} {
 		t.Run(phase, func(t *testing.T) {
 			database, path, task, attempt := p18Fixture(t)
@@ -90,6 +91,7 @@ func TestP18UnknownCapacityClaimIsRefusedByReleaseGuardAndNeverReplayed(t *testi
 // Regression P18-D9: the real release removes the capacity claim; completion
 // retries must use durable finalized completion and release evidence.
 func TestP18DuplicateCompleteAfterRealReleaseReturnsTheDurableCompletion(t *testing.T) {
+	t.Parallel()
 	for _, restart := range []bool{false, true} {
 		name := "same process"
 		if restart {

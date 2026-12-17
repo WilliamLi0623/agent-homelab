@@ -9,6 +9,7 @@ import (
 )
 
 func TestStartAttemptOverHTTPPersistsInitialAttempt(t *testing.T) {
+	t.Parallel()
 	server := newTestServer(t)
 	task := createTestTask(t, server)
 	payload := []byte(`{"profile":"openai-primary"}`)

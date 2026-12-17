@@ -31,6 +31,7 @@ func backupStoreFixture(t *testing.T) (*bootstrapBackupStore, store.SessionRunti
 }
 
 func TestBootstrapBackupStorePersistsReopensAndNeverReplays(t *testing.T) {
+	t.Parallel()
 	registry, binding := backupStoreFixture(t)
 	archive := bootstrapSanitationArchive(t, nil)
 	calls := 0
@@ -73,6 +74,7 @@ func TestBootstrapBackupStorePersistsReopensAndNeverReplays(t *testing.T) {
 }
 
 func TestBootstrapBackupStorePersistsCombinedSessionImageCredentialArchive(t *testing.T) {
+	t.Parallel()
 	registry, binding := backupStoreFixture(t)
 	if !strings.HasPrefix(filepath.Base(registry.directory(binding)), "tls-") {
 		t.Fatal("existing backup storage namespace changed")
@@ -115,6 +117,7 @@ func TestBootstrapBackupStorePersistsCombinedSessionImageCredentialArchive(t *te
 }
 
 func TestBootstrapBackupStoreFailuresRemainAmbiguousAndUnrepaired(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"export error", "wrong hash", "malformed archive"} {
 		t.Run(kind, func(t *testing.T) {
 			registry, binding := backupStoreFixture(t)
@@ -152,6 +155,7 @@ func TestBootstrapBackupStoreFailuresRemainAmbiguousAndUnrepaired(t *testing.T) 
 }
 
 func TestBootstrapBackupStoreObserveRejectsTamperingWithoutRepair(t *testing.T) {
+	t.Parallel()
 	registry, binding := backupStoreFixture(t)
 	archive := bootstrapSanitationArchive(t, nil)
 	export := func(ctx context.Context, b store.SessionRuntimeBinding, w io.Writer) (bootstrapTLSArchiveEvidence, error) {
@@ -175,6 +179,7 @@ func TestBootstrapBackupStoreObserveRejectsTamperingWithoutRepair(t *testing.T) 
 }
 
 func TestBootstrapBackupStoreRejectsChangedContentsAndCanceledSave(t *testing.T) {
+	t.Parallel()
 	registry, binding := backupStoreFixture(t)
 	archive := bootstrapSanitationArchive(t, nil)
 	called := false
@@ -210,6 +215,7 @@ func TestBootstrapBackupStoreRejectsChangedContentsAndCanceledSave(t *testing.T)
 }
 
 func TestBootstrapBackupStoreRejectsSymlinkRootAndArchive(t *testing.T) {
+	t.Parallel()
 	registry, binding := backupStoreFixture(t)
 	alias := filepath.Join(t.TempDir(), "root-link")
 	if err := os.Symlink(registry.root, alias); err != nil {

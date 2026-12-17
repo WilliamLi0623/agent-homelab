@@ -21,6 +21,7 @@ func (refusingStateHandles) BeginExecutionOperation(context.Context, string, str
 }
 
 func TestCancelIsNotSubmittedWhenUnresolvedIntentCannotBePersisted(t *testing.T) {
+	t.Parallel()
 	deletes := 0
 	handles := runningHandle()
 	e := New(ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
@@ -40,6 +41,7 @@ func TestCancelIsNotSubmittedWhenUnresolvedIntentCannotBePersisted(t *testing.T)
 }
 
 func TestContinuationIsNotSubmittedWhenUnresolvedIntentCannotBePersisted(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{jobs: map[string]Job{}}
 	handles := &fakeHandles{handles: map[string]store.ExecutionHandle{"attempt-1": {TaskID: "task-1", AttemptID: "attempt-1", Executor: "k3s", ExternalID: "job-1", State: string(HandleRunning)}}}
 	e := New(runtime, withoutFrozenRoute{refusingStateHandles{handles}})
@@ -79,6 +81,7 @@ func (r orderedRuntime) Cancel(ctx context.Context, id, taskID, attemptID string
 }
 
 func TestCancelPersistsUnresolvedIntentBeforeSubmissionAndRestoresStateAfterDefinitiveResult(t *testing.T) {
+	t.Parallel()
 	var log []string
 	runtime := orderedRuntime{&fakeRuntime{jobs: map[string]Job{"job-1": {ID: "job-1", TaskID: "task-1", AttemptID: "attempt-1", State: JobRunning}}}, &log}
 	handles := &fakeHandles{handles: map[string]store.ExecutionHandle{"attempt-1": {TaskID: "task-1", AttemptID: "attempt-1", Executor: "k3s", ExternalID: "job-1", State: string(HandleRunning)}}}
@@ -101,6 +104,7 @@ func TestCancelPersistsUnresolvedIntentBeforeSubmissionAndRestoresStateAfterDefi
 }
 
 func TestCancelLostBetweenSubmissionAndOutcomeIsNotReplayedAfterRestart(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "handles.sqlite")
 	db, err := store.Open(path)
 	if err != nil {
@@ -180,6 +184,7 @@ func (h *restoreFailingHandles) ResolveExecutionOperation(context.Context, strin
 }
 
 func TestCancelReportsUnknownWhenTheFenceCannotBeReleasedAfterADefinitiveResult(t *testing.T) {
+	t.Parallel()
 	deletes := 0
 	handles := &restoreFailingHandles{fakeHandles: runningHandle()}
 	e := New(ambiguousRuntime(func(r *http.Request) (*http.Response, error) {

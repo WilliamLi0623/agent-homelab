@@ -48,6 +48,7 @@ func checkKubernetesPublicDiagnostic(t *testing.T, err error, marker string) {
 }
 
 func TestKubernetesPrivateDiagnosticsNeverReachReleaseLedger(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{store.ReleaseStepCordon, store.ReleaseStepDrain} {
 		for _, malformed := range []string{"duplicate", "decode"} {
 			t.Run(step+"/"+malformed, func(t *testing.T) {
@@ -163,6 +164,7 @@ func (p listEvidencePlatform) Observe(context.Context, int) (capacity.Node, erro
 }
 
 func TestPodListEvidenceAndDeleteDiagnosticsAtReleaseBoundary(t *testing.T) {
+	t.Parallel()
 	const complete = `{"kind":"PodList","apiVersion":"v1","items":[]}`
 	const marker = "synthetic-private-pod-name"
 	for _, phase := range []string{"cleanup", "drain", "post-delete"} {

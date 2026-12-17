@@ -63,6 +63,7 @@ func startFixture(t *testing.T, tmuxScript string) (*Store, Command) {
 	return store, boundCommand(t, Command{ProtocolVersion: 1, Action: "start", RunID: "one", Harness: "codex", Worktree: work})
 }
 func TestReviewWorktreeSingleWriter(t *testing.T) {
+	t.Parallel()
 	s, c := startFixture(t, "exit 0\n")
 	if _, err := s.Start(c); err != nil {
 		t.Fatal(err)
@@ -76,6 +77,7 @@ func TestReviewWorktreeSingleWriter(t *testing.T) {
 	}
 }
 func TestReviewRejectDotDot(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	work := filepath.Join(root, "repo")
 	os.Mkdir(work, 0700)
@@ -105,6 +107,7 @@ func TestReviewInjectedCredentialNotInLog(t *testing.T) {
 	}
 }
 func TestReviewLaunchFailureIsUncertain(t *testing.T) {
+	t.Parallel()
 	s, c := startFixture(t, "exit 1\n")
 	r, err := s.Start(c)
 	if err == nil || r.State != "outcome_uncertain" {
@@ -131,6 +134,7 @@ func TestReviewWorkerExecFailureSettles(t *testing.T) {
 	}
 }
 func TestReviewIndependentWriters(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	s := NewStore(root, []string{root}, "", "")
 	os.Mkdir(s.runDir("one"), 0700)
@@ -167,6 +171,7 @@ func TestReviewIndependentWriters(t *testing.T) {
 	}
 }
 func TestReviewStatusDoesNotEchoUnprovenRunning(t *testing.T) {
+	t.Parallel()
 	s, c := startFixture(t, "exit 0\n")
 	os.MkdirAll(s.runDir(c.RunID), 0700)
 	s.write(boundRecord(record{ID: c.RunID, Worktree: c.Worktree, Harness: c.Harness, Base: c.Request.Base, State: "running"}))
@@ -183,6 +188,7 @@ func TestReviewStatusDoesNotEchoUnprovenRunning(t *testing.T) {
 	}
 }
 func TestReviewCollectPinsBranchAndIncludesMetadata(t *testing.T) {
+	t.Parallel()
 	s, c := startFixture(t, "exit 0\n")
 	r, err := s.Start(c)
 	if err != nil {
@@ -311,6 +317,7 @@ func TestReviewFinishedCancelStillKillsGroup(t *testing.T) {
 	}
 }
 func TestReviewReusedPIDIsNeverSignalled(t *testing.T) {
+	t.Parallel()
 	s, c := startFixture(t, "exit 0\n")
 	cmd := exec.Command("/bin/sleep", "30")
 	cmd.Env = []string{}
@@ -368,6 +375,7 @@ func TestReviewOutputPipeDoesNotHangAfterParentExit(t *testing.T) {
 	}
 }
 func TestReviewCancelBeforeWorkerCannotLaunch(t *testing.T) {
+	t.Parallel()
 	s, c := startFixture(t, "exit 0\n")
 	r, err := s.Start(c)
 	if err != nil {
@@ -390,6 +398,7 @@ func TestReviewCancelBeforeWorkerCannotLaunch(t *testing.T) {
 	}
 }
 func TestReviewDuplicateParametersConflict(t *testing.T) {
+	t.Parallel()
 	s, c := startFixture(t, "exit 0\n")
 	if _, err := s.Start(c); err != nil {
 		t.Fatal(err)
@@ -401,6 +410,7 @@ func TestReviewDuplicateParametersConflict(t *testing.T) {
 	}
 }
 func TestReviewStoreProcessHelper(t *testing.T) {
+	t.Parallel()
 	root := os.Getenv("P3_TEST_STORE")
 	if root == "" {
 		return
@@ -414,6 +424,7 @@ func TestReviewStoreProcessHelper(t *testing.T) {
 	os.Exit(0)
 }
 func TestReviewIndependentProcessLease(t *testing.T) {
+	t.Parallel()
 	s, c := startFixture(t, "exit 0\n")
 	start := func(id string) *exec.Cmd {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestReviewStoreProcessHelper$")
@@ -434,6 +445,7 @@ func TestReviewIndependentProcessLease(t *testing.T) {
 }
 
 func TestReviewUnexpectedSupervisorDeathRemainsUncertain(t *testing.T) {
+	t.Parallel()
 	s, c := startFixture(t, "exit 0\n")
 	r, err := s.Start(c)
 	if err != nil {
@@ -492,6 +504,7 @@ func TestReviewTruncationCannotExposeCredential(t *testing.T) {
 	}
 }
 func TestReviewExternalOutputIsBounded(t *testing.T) {
+	t.Parallel()
 	bin := filepath.Join(t.TempDir(), "fake")
 	if err := os.WriteFile(bin, []byte("#!/usr/bin/python3\nprint('x'*1048576)\n"), 0700); err != nil {
 		t.Fatal(err)

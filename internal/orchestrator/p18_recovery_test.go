@@ -35,6 +35,7 @@ func p18RealBroker(database *store.Store, proxmox *adapterRuntime, kubernetes *p
 // The earlier checkpoint (restart right after the durable reservation, before
 // any worker create) is C14b, TestP18RestartAfterReservationBeforeWorkerCreate...
 func TestP18RestartBetweenCapacityIntentAndJobSubmitCompletesWithoutSecondCreate(t *testing.T) {
+	t.Parallel()
 	database, path, task, attempt := p18Fixture(t)
 	proxmox := &adapterRuntime{}
 	adapter := NewCapacityAdapter(database, capacity.NewManager(proxmox, capacity.VMIDRange{Min: 3000, Max: 3899}), 3900)
@@ -60,6 +61,7 @@ func TestP18RestartBetweenCapacityIntentAndJobSubmitCompletesWithoutSecondCreate
 // P18 cell (c) restart after submit: both side effects are durable. A
 // re-dispatch after restart reuses them and submits nothing.
 func TestP18RestartAfterSubmitReusesClaimAndJobWithoutResubmitting(t *testing.T) {
+	t.Parallel()
 	database, path, task, attempt := p18Fixture(t)
 	proxmox := &adapterRuntime{}
 	kubernetes := &p18Runtime{}
@@ -81,6 +83,7 @@ func TestP18RestartAfterSubmitReusesClaimAndJobWithoutResubmitting(t *testing.T)
 // durable, so after restart the create is neither replayed nor resolved by
 // guessing, and the observation loop reports it instead of advancing.
 func TestP18RestartWithUnknownCreateNeverReplaysAndObservationReportsUnknown(t *testing.T) {
+	t.Parallel()
 	database, path, task, attempt := p18Fixture(t)
 	proxmox := &adapterRuntime{}
 	kubernetes := &p18Runtime{createErr: k3s.ErrUnknown}
@@ -113,6 +116,7 @@ func TestP18RestartWithUnknownCreateNeverReplaysAndObservationReportsUnknown(t *
 // answers UNKNOWN. The handle turns UNKNOWN, completion is refused, the runtime
 // is not asked again, capacity is not released, and no result is collected.
 func TestP18ExecutorLossBecomesUnknownWithoutReplayCompletionOrRelease(t *testing.T) {
+	t.Parallel()
 	database, _, task, attempt := p18Fixture(t)
 	ctx := context.Background()
 	kubernetes := &p18Runtime{}
@@ -154,6 +158,7 @@ func TestP18ExecutorLossBecomesUnknownWithoutReplayCompletionOrRelease(t *testin
 // after full success collects nothing again and records no second completion
 // event; the task stays SUCCEEDED.
 func TestP18DuplicateCompleteCollectsOnceAndRecordsOneCompletion(t *testing.T) {
+	t.Parallel()
 	database, task, attempt := resultConsumerFixture(t)
 	ctx := context.Background()
 	collector := &resultCollector{result: k3s.Result{CommitSHA: resultTestCommitSHA}}
@@ -189,6 +194,7 @@ func TestP18DuplicateCompleteCollectsOnceAndRecordsOneCompletion(t *testing.T) {
 // P18 cell (c) conflicting duplicate complete: a second Complete for the same
 // attempt with a different validation command must not overwrite the first.
 func TestP18DuplicateCompleteWithDifferentCommandConflicts(t *testing.T) {
+	t.Parallel()
 	database, task, attempt := resultConsumerFixture(t)
 	ctx := context.Background()
 	consumer := NewLegacyResultConsumer(database, &resultCollector{result: k3s.Result{CommitSHA: resultTestCommitSHA}}, &releaseCapacity{})
@@ -215,6 +221,7 @@ func TestP18DuplicateCompleteWithDifferentCommandConflicts(t *testing.T) {
 // claim stays held, the loop re-reports it forever and retry returns
 // ErrAttemptStillActive.
 func TestP18FailedWorkerJobIsRecordedOnTheAttempt(t *testing.T) {
+	t.Parallel()
 	p18KnownDefect(t, "P18-D3")
 	database, _, task, attempt := p18Fixture(t)
 	ctx := context.Background()
@@ -248,6 +255,7 @@ func TestP18FailedWorkerJobIsRecordedOnTheAttempt(t *testing.T) {
 // (CLAIMED) as a completed one, so CapacityAdapter.claim returns it as done
 // ("!created" branch) and Dispatch submits the Job with zero worker creates.
 func TestP18RestartAfterReservationBeforeWorkerCreateDoesNotSubmitToAbsentWorker(t *testing.T) {
+	t.Parallel()
 	p18KnownDefect(t, "P18-D7")
 	database, path, task, attempt := p18Fixture(t)
 	if _, _, err := database.ClaimCapacity(context.Background(), store.CapacityClaimRequest{TaskID: task.ID, AttemptID: attempt.ID, Generation: deterministicGeneration(task.ID, attempt.ID), Priority: 1}); err != nil {
@@ -290,6 +298,7 @@ func (f *lostHandleRecord) ResolveExecutionOperation(context.Context, string, st
 // follows the current durable outcome writer so it still exercises lost
 // persistence after acceptance, rather than an unused legacy writer.
 func TestP18AcceptedJobWithLostHandleRecordKeepsTheHostingClaim(t *testing.T) {
+	t.Parallel()
 	database, path, task, attempt := p18Fixture(t)
 	runtime := &p18Runtime{}
 	capacity := &fakeCapacity{}

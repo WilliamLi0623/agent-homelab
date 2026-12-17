@@ -8,6 +8,7 @@ import (
 )
 
 func TestW3ProcessEnvironmentExitRace(t *testing.T) {
+	t.Parallel()
 	p := processIdentity{PID: 42, Start: "123"}
 	for _, tc := range []struct {
 		name         string

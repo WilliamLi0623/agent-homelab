@@ -24,6 +24,7 @@ func (f *fakeDispatcher) Dispatch(_ context.Context, r orchestrator.Request) (or
 }
 
 func TestDispatchTaskOverHTTPUsesPersistedAttempt(t *testing.T) {
+	t.Parallel()
 	base := newTestServer(t)
 	dispatcher := &fakeDispatcher{}
 	server := NewServerWithRoutingStateAndRoutes(base.store, dispatcher, nil, nil, nil, testRoutingToken, testAPIroutes(), true)

@@ -10,6 +10,7 @@ import (
 )
 
 func TestProductionReadsRejectForeignFrozenRoute(t *testing.T) {
+	t.Parallel()
 	for _, method := range []string{"observe", "collect"} {
 		for _, variant := range []string{"valid", "foreign", "missing"} {
 			t.Run(method+"/"+variant, func(t *testing.T) {

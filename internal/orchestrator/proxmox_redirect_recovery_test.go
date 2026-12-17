@@ -12,6 +12,7 @@ import (
 )
 
 func TestProxmoxRedirectRetainsDestroyIntentAcrossReopen(t *testing.T) {
+	t.Parallel()
 	for _, code := range []int{301, 302, 307, 308} {
 		t.Run(http.StatusText(code), func(t *testing.T) {
 			// Native ledger + actual destroy/task-status client; preceding lifecycle

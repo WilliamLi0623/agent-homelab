@@ -267,6 +267,7 @@ func (g *interleavingReleaseGate) MayRelease(ctx context.Context, task, attempt 
 	return err
 }
 func TestReleaseRejectsStaleIdleProofAcrossIndependentStores(t *testing.T) {
+	t.Parallel()
 	for _, start := range []bool{false, true} {
 		t.Run(map[bool]string{false: "idle-control", true: "concurrent-start"}[start], func(t *testing.T) {
 			f := newReviewFixture(t)
@@ -320,6 +321,7 @@ func TestReleaseRejectsStaleIdleProofAcrossIndependentStores(t *testing.T) {
 }
 
 func TestCompletionRestartDrainPreservesOriginalResourcePins(t *testing.T) {
+	t.Parallel()
 	for _, change := range []string{"original", "job-uid", "pod-uid", "pod-name", "absent-job-original", "absent-job-replacement", "hidden-pod-uid"} {
 		t.Run(change, func(t *testing.T) {
 			f := newReviewFixture(t)

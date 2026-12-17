@@ -10,6 +10,7 @@ import (
 )
 
 func TestW3SupervisorCensusRequiresExhaustion(t *testing.T) {
+	t.Parallel()
 	// An empty /proc scan may miss a replacing child. Even a later ECHILD
 	// observation cannot make a previous incomplete scan into a stable census.
 	observations := []bool{false, true, false, true, true}
@@ -49,6 +50,7 @@ func TestW3SupervisorCensusRequiresExhaustion(t *testing.T) {
 
 // Isolate wait4 from any subprocesses owned by the surrounding test suite.
 func TestW3SubreaperExhaustion(t *testing.T) {
+	t.Parallel()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestW3SubreaperExhaustionHelper$", "-test.v")
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=" + os.Getenv("TMPDIR"), "W3_REAP_HELPER=1"}
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -57,6 +59,7 @@ func TestW3SubreaperExhaustion(t *testing.T) {
 }
 
 func TestW3SubreaperExhaustionHelper(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("W3_REAP_HELPER") != "1" {
 		return
 	}

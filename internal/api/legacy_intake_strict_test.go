@@ -63,6 +63,7 @@ func getLegacy(t *testing.T, server *Server, url string) *httptest.ResponseRecor
 // open Controller and none of them creates a task, an attempt or an execution
 // spec; work-creating routes stay refused afterwards.
 func TestIntakePausedKeepsLegacyUnknownSettlementAndClosureRoutes(t *testing.T) {
+	t.Parallel()
 	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createTaskAndAttempt(t, server)
 	handle := seedLegacyHandle(t, dbPath, attemptID)
@@ -137,6 +138,7 @@ func TestIntakePausedKeepsLegacyUnknownSettlementAndClosureRoutes(t *testing.T) 
 // field and a non-object are refused with 400; an oversized body with 413.
 // None of the refusals changes the row.
 func TestLegacyRoutesUseTheStrictRequestDecoder(t *testing.T) {
+	t.Parallel()
 	server, _, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	_, attemptID := createTaskAndAttempt(t, server)
 	handle := seedLegacyHandle(t, dbPath, attemptID)

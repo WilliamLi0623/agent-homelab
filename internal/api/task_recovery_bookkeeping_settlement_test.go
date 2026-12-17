@@ -17,6 +17,7 @@ import (
 // settling DONE would let the adapter delete the claim without releasing.
 
 func TestBookkeepingMarkersCannotBeSettledOverHTTP(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{store.ReleaseStepNone, store.ReleaseStepDone} {
 		for _, resolution := range []string{store.ReleaseResolutionObserved, store.ReleaseResolutionAbsent} {
 			t.Run(step+"/"+resolution, func(t *testing.T) {
@@ -44,6 +45,7 @@ func TestBookkeepingMarkersCannotBeSettledOverHTTP(t *testing.T) {
 }
 
 func TestBookkeepingMarkersCannotBeSettledInStore(t *testing.T) {
+	t.Parallel()
 	audit := store.ReconcileAudit{Operator: "task-recovery-operator", Confirmation: testRecoveryConfirm, EvidenceRef: testRecoveryEvidence}
 	for _, step := range []string{store.ReleaseStepNone, store.ReleaseStepDone} {
 		for _, resolution := range []string{store.ReleaseResolutionObserved, store.ReleaseResolutionAbsent} {
@@ -72,6 +74,7 @@ func TestBookkeepingMarkersCannotBeSettledInStore(t *testing.T) {
 // Every legitimate external-effect step still settles over HTTP and reads
 // back with its receipt; verification steps reopen on an absent observation.
 func TestEveryEffectStepSettlesAndReadsBack(t *testing.T) {
+	t.Parallel()
 	cases := []struct{ step, resolution, state string }{
 		{store.ReleaseStepCordon, "effect_observed", store.ReleaseStateCompleted},
 		{store.ReleaseStepDrain, "effect_observed", store.ReleaseStateCompleted},

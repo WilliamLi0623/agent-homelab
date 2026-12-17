@@ -12,6 +12,7 @@ import (
 )
 
 func TestBootstrapArchiveStream(t *testing.T) {
+	t.Parallel()
 	payload := []byte{0, 1, 2, 255}
 	var output bytes.Buffer
 	result, err := decodeBootstrapArchiveStream(strings.NewReader("prompt\r\nBEGIN_TEST\r\nAAEC/w==\r\nEND_TEST\r\n"), &output, "BEGIN_TEST", "END_TEST", 4)
@@ -22,6 +23,7 @@ func TestBootstrapArchiveStream(t *testing.T) {
 }
 
 func TestBootstrapArchiveStreamRejects(t *testing.T) {
+	t.Parallel()
 	for name, input := range map[string]string{
 		"missing begin": "AAEC/w==\nEND_TEST\n",
 		"missing end":   "BEGIN_TEST\nAAEC/w==\n",
@@ -52,6 +54,7 @@ func (bootstrapArchiveFailWriter) Write(p []byte) (int, error) {
 	return 0, errors.New("secret writer error")
 }
 func TestBootstrapArchiveStreamWriterFailure(t *testing.T) {
+	t.Parallel()
 	for _, writer := range []io.Writer{bootstrapArchiveFailWriter{}, bootstrapArchiveShortWriter{}} {
 		result, err := decodeBootstrapArchiveStream(strings.NewReader("BEGIN_TEST\nAAEC/w==\nEND_TEST\n"), writer, "BEGIN_TEST", "END_TEST", 4)
 		if err == nil || result.SHA256 != "" || strings.Contains(err.Error(), "secret") {
@@ -73,6 +76,7 @@ func (r bootstrapArchiveFragmentReader) Read(p []byte) (int, error) {
 	return r.Reader.Read(p)
 }
 func TestBootstrapArchiveStreamFragmented(t *testing.T) {
+	t.Parallel()
 	var out bytes.Buffer
 	result, err := decodeBootstrapArchiveStream(bootstrapArchiveFragmentReader{strings.NewReader("BEGIN_TEST\nAAEC\n/w==\nEND_TEST\n")}, &out, "BEGIN_TEST", "END_TEST", 4)
 	if err != nil || result.Bytes != 4 || !bytes.Equal(out.Bytes(), []byte{0, 1, 2, 255}) {
@@ -80,6 +84,7 @@ func TestBootstrapArchiveStreamFragmented(t *testing.T) {
 	}
 }
 func TestBootstrapArchiveStreamBounds(t *testing.T) {
+	t.Parallel()
 	for _, input := range []string{strings.Repeat("prompt\n", 1400) + "BEGIN_TEST\nAA==\nEND_TEST\n", "BEGIN_TEST\nAA==\nEND_TEST"} {
 		var out bytes.Buffer
 		if _, err := decodeBootstrapArchiveStream(strings.NewReader(input), &out, "BEGIN_TEST", "END_TEST", 4); err == nil {
@@ -95,6 +100,7 @@ func TestBootstrapArchiveStreamBounds(t *testing.T) {
 }
 
 func TestBootstrapArchiveStreamRejectsBase64MarkerCollision(t *testing.T) {
+	t.Parallel()
 	var out bytes.Buffer
 	result, err := decodeBootstrapArchiveStream(strings.NewReader("BEGIN_TEST\nAAEC\nAAAAAAAA\n/w==\nAAAAAAAA\n"), &out, "BEGIN_TEST", "AAAAAAAA", 32)
 	if err == nil || result.SHA256 != "" || out.Len() != 0 {
@@ -104,6 +110,7 @@ func TestBootstrapArchiveStreamRejectsBase64MarkerCollision(t *testing.T) {
 
 // Console output arrives through stacked PTYs ("\r\r\n" line endings).
 func TestDecodeBootstrapArchiveStreamAcceptsStackedPTYLineEndings(t *testing.T) {
+	t.Parallel()
 	payload := []byte("archive-bytes-for-the-stacked-pty-test")
 	encoded := base64.StdEncoding.EncodeToString(payload)
 	input := "\x1b[?2004l\rnoise\r\r\n__ARCHIVE_BEGIN__\r\r\n" + encoded + "\r\r\n__ARCHIVE_END__\r\r\n"

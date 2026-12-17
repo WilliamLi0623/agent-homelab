@@ -41,6 +41,7 @@ func (r *readinessRuntime) VerifyIdentity(_ context.Context, expected capacity.N
 // A durable reservation alone must never authorize a Job, a clone replay, or
 // a start replay. Only an owned RUNNING observation may reuse an existing claim.
 func TestExistingCapacityClaimRequiresOwnedRunningWorkerAcrossReopen(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"absent", "stopped", "unknown", "foreign_vmid", "missing_vmid", "foreign_name", "missing_name", "foreign_owner", "uncertain_owner", "unreadable", "no_verifier", "owned_running", "owned_running_reserved"} {
 		t.Run(name, func(t *testing.T) {
 			db, path, task, attempt := p18Fixture(t)

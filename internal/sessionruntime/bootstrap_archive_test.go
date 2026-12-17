@@ -11,6 +11,7 @@ import (
 )
 
 func TestBootstrapK3sCredentialArchivePolicyMatchesAuditedExactPaths(t *testing.T) {
+	t.Parallel()
 	policy := bootstrapArchivePolicy(2)
 	roots, ok := bootstrapArchivePolicyRoots(policy)
 	want := []string{
@@ -43,6 +44,7 @@ func TestBootstrapK3sCredentialArchivePolicyMatchesAuditedExactPaths(t *testing.
 }
 
 func TestBootstrapSessionImageArchivePolicyV2AddsAuditedSSHHostKeysWithoutChangingV1(t *testing.T) {
+	t.Parallel()
 	v1, ok := bootstrapArchivePolicyRoots(bootstrapArchivePolicySessionImageCredentials)
 	if !ok || len(v1) != 17 {
 		t.Fatalf("v1 roots = %d, valid=%v; want stable 17-root policy", len(v1), ok)
@@ -89,6 +91,7 @@ func bootstrapArchiveFromRoots(t *testing.T, roots []string) []byte {
 }
 
 func TestValidateBootstrapSanitationArchivePoliciesAreIndependent(t *testing.T) {
+	t.Parallel()
 	archive := bootstrapSanitationArchive(t, nil)
 	if err := validateBootstrapSanitationArchive(bytes.NewReader(archive), bootstrapArchivePolicyTLS); err != nil {
 		t.Fatalf("valid TLS sanitation archive rejected: %v", err)
@@ -96,6 +99,7 @@ func TestValidateBootstrapSanitationArchivePoliciesAreIndependent(t *testing.T) 
 }
 
 func TestValidateBootstrapSanitationArchiveRejectsUnsafeMembers(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name     string
 		entries  []tarEntryFixture
@@ -146,6 +150,7 @@ func hasTarMember(archive []byte, want string, typeflag byte) bool {
 }
 
 func TestValidateBootstrapSanitationArchiveAllowsZeroPadding(t *testing.T) {
+	t.Parallel()
 	archive := bootstrapSanitationArchive(t, nil)
 	archive = append(archive, make([]byte, 1024)...)
 	if err := validateBootstrapSanitationArchive(bytes.NewReader(archive), bootstrapArchivePolicyTLS); err != nil {
@@ -154,6 +159,7 @@ func TestValidateBootstrapSanitationArchiveAllowsZeroPadding(t *testing.T) {
 }
 
 func TestValidateBootstrapSanitationArchiveRequiresTwoEndBlocks(t *testing.T) {
+	t.Parallel()
 	archive := bootstrapSanitationArchive(t, nil)
 	for _, test := range []struct {
 		name string
@@ -169,6 +175,7 @@ func TestValidateBootstrapSanitationArchiveRequiresTwoEndBlocks(t *testing.T) {
 }
 
 func TestValidateBootstrapSanitationArchiveRejectsPendingTarMetadata(t *testing.T) {
+	t.Parallel()
 	base := bootstrapSanitationArchive(t, nil)
 	base = base[:len(base)-1024]
 	for _, test := range []struct {
@@ -201,6 +208,7 @@ func pendingTarMetadata(t *testing.T, format tar.Format) []byte {
 }
 
 func TestValidateBootstrapSanitationArchiveEnforcesLimits(t *testing.T) {
+	t.Parallel()
 	archive := bootstrapSanitationArchive(t, nil)
 	for _, limits := range []bootstrapArchiveLimits{
 		{maxBytes: int64(len(archive) - 1), maxEntries: 100, maxPathBytes: 4096},
@@ -214,6 +222,7 @@ func TestValidateBootstrapSanitationArchiveEnforcesLimits(t *testing.T) {
 }
 
 func TestValidateBootstrapSanitationArchiveRejectsUnknownPolicy(t *testing.T) {
+	t.Parallel()
 	archive := bootstrapSanitationArchive(t, nil)
 	if err := validateBootstrapSanitationArchive(bytes.NewReader(archive), bootstrapArchivePolicy(255)); err == nil {
 		t.Fatal("unknown archive policy accepted")

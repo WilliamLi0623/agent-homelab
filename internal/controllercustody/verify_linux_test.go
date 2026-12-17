@@ -29,6 +29,7 @@ func alteredBundle(t *testing.T, data []byte, a workerprotocol.Artifact) (string
 	return path, a
 }
 func TestRejectMalformedIdentityHeadersAndPackBounds(t *testing.T) {
+	t.Parallel()
 	binary, path, a, data := bundleFixture(t)
 	repo := filepath.Dir(path)
 	for _, name := range []string{"wrong-base", "wrong-ref", "wrong-hash", "missing-object", "prerequisite", "multiple-ref", "truncated", "trailing-bytes", "large-object-count", "expanded-limit", "object-count-limit", "size-limit"} {
@@ -94,6 +95,7 @@ func fixturePack(t *testing.T, dir string, input []byte, args ...string) []byte 
 	return out
 }
 func TestRejectCompleteButUnrelatedBase(t *testing.T) {
+	t.Parallel()
 	binary, path, a, _ := bundleFixture(t)
 	repo := filepath.Dir(path)
 	tree := fixtureGit(t, repo, nil, "mktree")
@@ -107,6 +109,7 @@ func TestRejectCompleteButUnrelatedBase(t *testing.T) {
 	}
 }
 func TestConcurrentRetainHasOneTransferAndDurableWinner(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	first := fixtureStore(t, binary)
@@ -154,6 +157,7 @@ func (r *transferCounter) Read(p []byte) (int, error) {
 	return r.reader.Read(p)
 }
 func TestLostReceiptAndDatabaseAcknowledgementDoNotNeedWorker(t *testing.T) {
+	t.Parallel()
 	binary, _, a, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	store := fixtureStore(t, binary)
@@ -218,6 +222,7 @@ exec `+quote(realGit)+` "$@"`)
 }
 
 func TestSHA256BundleAndPackChecksum(t *testing.T) {
+	t.Parallel()
 	binary, err := exec.LookPath("git")
 	if err != nil {
 		t.Fatal(err)
@@ -254,6 +259,7 @@ func TestSHA256BundleAndPackChecksum(t *testing.T) {
 }
 
 func TestGitDeadlineKillsDescendants(t *testing.T) {
+	t.Parallel()
 	_, path, a, _ := bundleFixture(t)
 	pidFile := filepath.Join(t.TempDir(), "child.pid")
 	quote := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "'\\''") + "'" }
@@ -279,6 +285,7 @@ func TestGitDeadlineKillsDescendants(t *testing.T) {
 }
 
 func TestCompressedExpansionBoundAndRealDeltaImport(t *testing.T) {
+	t.Parallel()
 	for _, compressible := range []bool{true, false} {
 		t.Run(map[bool]string{true: "expansion-bound", false: "real-delta-import"}[compressible], func(t *testing.T) {
 			binary, err := exec.LookPath("git")
@@ -356,6 +363,7 @@ type uncooperativeSource struct{ release chan struct{} }
 func (r *uncooperativeSource) Read([]byte) (int, error) { <-r.release; return 0, io.EOF }
 func (r *uncooperativeSource) Close() error             { <-r.release; return nil }
 func TestTransferDeadlineDoesNotBlockInSourceClose(t *testing.T) {
+	t.Parallel()
 	binary, _, a, _ := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, a)
 	store := fixtureStore(t, binary, Limits{Timeout: 100 * time.Millisecond})

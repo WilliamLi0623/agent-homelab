@@ -52,6 +52,7 @@ func framingRoute(t *testing.T, route string) (*Server, string, string, any, fun
 }
 
 func TestRecoveryRequestsRejectTrailingData(t *testing.T) {
+	t.Parallel()
 	for _, route := range []string{"attempt", "release"} {
 		for name, trailing := range trailingData {
 			t.Run(route+"/"+name, func(t *testing.T) {
@@ -83,6 +84,7 @@ func TestRecoveryRequestsRejectTrailingData(t *testing.T) {
 }
 
 func TestRecoveryRequestsAllowTrailingWhitespace(t *testing.T) {
+	t.Parallel()
 	for _, route := range []string{"attempt", "release"} {
 		t.Run(route, func(t *testing.T) {
 			server, url, _, body, snapshot := framingRoute(t, route)

@@ -9,6 +9,7 @@ import (
 )
 
 func TestNewBootstrapDriverRejectsIncompleteConfiguration(t *testing.T) {
+	t.Parallel()
 	validPaths := BootstrapDriverConfig{
 		SSHMaterialRoot:    "/var/lib/codex-session/ssh",
 		SSHKeygen:          "/usr/bin/ssh-keygen",
@@ -45,6 +46,7 @@ func TestNewBootstrapDriverRejectsIncompleteConfiguration(t *testing.T) {
 }
 
 func TestBootstrapArtifactStageUsesExplicitCodexVersion(t *testing.T) {
+	t.Parallel()
 	material := &SSHMaterialRegistry{}
 	root := t.TempDir()
 	resolve := func(context.Context, store.SessionRuntimeBinding, SSHMaterial) (codexsession.SSHAppServerConfig, error) {

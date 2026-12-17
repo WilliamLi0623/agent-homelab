@@ -16,6 +16,7 @@ import (
 // retried: closing is record-only and final. Covers a C-shaped task (claim
 // settled away, no handle left) and an E-shaped one (RELEASED handle).
 func TestLegacyTaskClosureIsNeverDispatchedOrRetried(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{store.LegacySettleCapacity, store.LegacySettleExecution} {
 		t.Run(kind, func(t *testing.T) {
 			db, path, task, attempt := p18Fixture(t)

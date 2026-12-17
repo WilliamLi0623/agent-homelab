@@ -22,6 +22,7 @@ func (r *legacyReleaseEffects) SendMessage(context.Context, string, string, stri
 }
 
 func TestLegacyCompletedReleaseFencesExecutionAfterRestart(t *testing.T) {
+	t.Parallel()
 	for _, hadJob := range []bool{false, true} {
 		for _, hadClaim := range []bool{false, true} {
 			name := "missing-handle"
@@ -109,6 +110,7 @@ func seedLegacyCompletedRelease(t *testing.T, db *store.Store, claim Claim) {
 }
 
 func TestLegacyCompletedProgressRefusesEffectsBeforeFenceRepair(t *testing.T) {
+	t.Parallel()
 	for _, hadJob := range []bool{false, true} {
 		t.Run(map[bool]string{false: "create", true: "message"}[hadJob], func(t *testing.T) {
 			db, path, task, attempt := p18Fixture(t)
@@ -151,6 +153,7 @@ func (s releaseNamedOutcomeFailure) ResolveExecutionOperation(context.Context, s
 }
 
 func TestLegacyReleaseNamedPostSubmissionFailureRemainsUnknown(t *testing.T) {
+	t.Parallel()
 	db, _, task, attempt := p18Fixture(t)
 	ctx := context.Background()
 	if _, _, err := db.RecordExecutionHandle(ctx, task.ID, attempt.ID, "k3s", "legacy-job", string(k3s.HandleRunning)); err != nil {
@@ -168,6 +171,7 @@ func TestLegacyReleaseNamedPostSubmissionFailureRemainsUnknown(t *testing.T) {
 }
 
 func TestLegacyCompletedReleasePreservesUnresolvedExecution(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"pending-message", "legacy-unknown"} {
 		t.Run(state, func(t *testing.T) {
 			db, _, task, attempt := p18Fixture(t)
@@ -210,6 +214,7 @@ func TestLegacyCompletedReleasePreservesUnresolvedExecution(t *testing.T) {
 }
 
 func TestLegacyCompletedReleaseDoesNotFenceANewRetryAttempt(t *testing.T) {
+	t.Parallel()
 	db, path, task, attempt := p18Fixture(t)
 	ctx := context.Background()
 	seedLegacyCompletedRelease(t, db, Claim{TaskID: task.ID, AttemptID: attempt.ID, VMID: 3001, Generation: "legacy-generation", KubeNode: "legacy-node"})
@@ -245,6 +250,7 @@ func TestLegacyCompletedReleaseDoesNotFenceANewRetryAttempt(t *testing.T) {
 }
 
 func TestLegacyCompletedReleaseAdmissionAcrossIndependentStores(t *testing.T) {
+	t.Parallel()
 	for _, hadJob := range []bool{false, true} {
 		t.Run(map[bool]string{false: "create", true: "message"}[hadJob], func(t *testing.T) {
 			db, path, task, attempt := p18Fixture(t)

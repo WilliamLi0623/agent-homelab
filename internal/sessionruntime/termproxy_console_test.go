@@ -305,6 +305,7 @@ func (f roundTripperFunc) RoundTrip(request *http.Request) (*http.Response, erro
 }
 
 func TestProbeConsoleRejectsUntrustedWebSocketCertificate(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		websocket.Server{Config: websocket.Config{Protocol: []string{"binary"}}, Handshake: func(*websocket.Config, *http.Request) error { return nil }, Handler: websocket.Handler(func(*websocket.Conn) {})}.ServeHTTP(w, r)
 	}))
@@ -481,6 +482,7 @@ func decodeConsoleScriptCommandForTest(command string) (string, string, error) {
 }
 
 func TestParseConsoleProbeOutputAllowsUTF8RuneSplitAcrossMessages(t *testing.T) {
+	t.Parallel()
 	markers := [4]string{"BEGIN", "OS", "HOST", "END"}
 	first := []byte("BEGIN\n0\nOS\nLin")
 	first = append(first, 0xc3)
@@ -496,6 +498,7 @@ func TestParseConsoleProbeOutputAllowsUTF8RuneSplitAcrossMessages(t *testing.T) 
 }
 
 func TestParseConsoleProbeOutputNormalizesRepeatedCROnly(t *testing.T) {
+	t.Parallel()
 	markers := [4]string{"BEGIN", "OS", "HOST", "END"}
 	output := []byte("shell banner\r\nBEGIN\r\r\n0\r\nOS\r\nLinux\r\nHOST\r\nsession\r\nEND\r\r\r\n")
 	result, complete, err := parseConsoleProbeOutput(output, markers)
@@ -511,6 +514,7 @@ func TestParseConsoleProbeOutputNormalizesRepeatedCROnly(t *testing.T) {
 }
 
 func TestConsoleScriptCommandKeepsEveryLineShortAndRoundTrips(t *testing.T) {
+	t.Parallel()
 	script := strings.Repeat("printf '%s\\n' 'long fixed console script line'\n", 400)
 	command := consoleScriptCommandEncoded(base64.StdEncoding.EncodeToString([]byte(script)), "sh")
 	for _, line := range strings.Split(command, "\n") {

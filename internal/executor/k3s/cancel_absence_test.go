@@ -12,6 +12,7 @@ import (
 )
 
 func TestCancelMalformedReplyCannotMasqueradeAsNotFound(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{"cancel-reply", "reconcile-read", "actual-404-control"} {
 		t.Run(phase, func(t *testing.T) {
 			f := newProtocolFixture(t)

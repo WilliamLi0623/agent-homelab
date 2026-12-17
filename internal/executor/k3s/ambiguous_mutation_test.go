@@ -26,6 +26,7 @@ func runningHandle() *fakeHandles {
 }
 
 func TestCancelAmbiguousServerErrorFencesHandleAndIsNotReplayed(t *testing.T) {
+	t.Parallel()
 	deletes := 0
 	handles := runningHandle()
 	e := New(ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
@@ -49,6 +50,7 @@ func TestCancelAmbiguousServerErrorFencesHandleAndIsNotReplayed(t *testing.T) {
 }
 
 func TestCancelDefinitiveRejectionDoesNotFenceHandle(t *testing.T) {
+	t.Parallel()
 	handles := runningHandle()
 	e := New(ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
 		if r.Method == http.MethodGet {
@@ -66,6 +68,7 @@ func TestCancelDefinitiveRejectionDoesNotFenceHandle(t *testing.T) {
 }
 
 func TestCreateJobMalformedSuccessBodyFencesAttemptAndIsNotReplayed(t *testing.T) {
+	t.Parallel()
 	posts := 0
 	handles := &fakeHandles{}
 	e := New(ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
@@ -108,6 +111,7 @@ func (h ctxHandles) ResolveExecutionOperation(ctx context.Context, attempt, oper
 }
 
 func TestCancelFencesHandleEvenWhenCallerContextIsCancelled(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	deletes := 0

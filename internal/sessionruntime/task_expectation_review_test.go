@@ -9,6 +9,7 @@ import (
 )
 
 func TestTaskContractCloneUsesDurableSourceTemplate(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "task-contract.sqlite")
 	runtime := &fakeRuntime{available: true}
@@ -38,6 +39,7 @@ func TestTaskContractCloneUsesDurableSourceTemplate(t *testing.T) {
 }
 
 func TestTaskContractCloneRecoveryUsesRecordedExpectation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)

@@ -125,6 +125,7 @@ func echoedReconcileBody(taskID, attemptID, outcome string) map[string]string {
 }
 
 func TestTaskRecoveryUnconfiguredFailsClosed(t *testing.T) {
+	t.Parallel()
 	server, database, dbPath := newTaskRecoveryServer(t, "")
 	taskID, attemptID := createTaskAndAttempt(t, server)
 	markAttemptUnknown(t, dbPath, taskID, attemptID)
@@ -150,6 +151,7 @@ func TestTaskRecoveryUnconfiguredFailsClosed(t *testing.T) {
 }
 
 func TestTaskRecoveryRejectsBadCredentials(t *testing.T) {
+	t.Parallel()
 	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createTaskAndAttempt(t, server)
 	markAttemptUnknown(t, dbPath, taskID, attemptID)
@@ -178,6 +180,7 @@ func TestTaskRecoveryRejectsBadCredentials(t *testing.T) {
 }
 
 func TestTaskRecoveryRejectsMissingConfirmation(t *testing.T) {
+	t.Parallel()
 	server, _, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createTaskAndAttempt(t, server)
 	markAttemptUnknown(t, dbPath, taskID, attemptID)
@@ -197,6 +200,7 @@ func TestTaskRecoveryRejectsMissingConfirmation(t *testing.T) {
 }
 
 func TestTaskRecoveryRejectsMismatchedEcho(t *testing.T) {
+	t.Parallel()
 	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createTaskAndAttempt(t, server)
 	markAttemptUnknown(t, dbPath, taskID, attemptID)
@@ -237,6 +241,7 @@ func TestTaskRecoveryRejectsMismatchedEcho(t *testing.T) {
 }
 
 func TestTaskRecoverySettlesUnknownWithAudit(t *testing.T) {
+	t.Parallel()
 	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createTaskAndAttempt(t, server)
 	markAttemptUnknown(t, dbPath, taskID, attemptID)
@@ -295,6 +300,7 @@ func TestTaskRecoverySettlesUnknownWithAudit(t *testing.T) {
 }
 
 func TestTaskRecoveryRetryBlockedWhileUnknown(t *testing.T) {
+	t.Parallel()
 	server, _, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createTaskAndAttempt(t, server)
 	markAttemptUnknown(t, dbPath, taskID, attemptID)
@@ -349,6 +355,7 @@ func confirmedReleaseBody() map[string]any {
 }
 
 func TestTaskReleaseRecoveryFailsClosedUnconfigured(t *testing.T) {
+	t.Parallel()
 	server, database, _ := newTaskRecoveryServer(t, "")
 	taskID := createTestTask(t, server)
 	createReleaseFixture(t, database, taskID)
@@ -365,6 +372,7 @@ func TestTaskReleaseRecoveryFailsClosedUnconfigured(t *testing.T) {
 }
 
 func TestTaskReleaseRecoveryRejectsBadCredentials(t *testing.T) {
+	t.Parallel()
 	server, _, _ := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID := createTestTask(t, server)
 	url := "/v1/tasks/" + taskID + "/attempts/attempt-release/release/reconcile"
@@ -385,6 +393,7 @@ func TestTaskReleaseRecoveryRejectsBadCredentials(t *testing.T) {
 }
 
 func TestTaskReleaseRecoveryRejectsMissingConfirmation(t *testing.T) {
+	t.Parallel()
 	server, database, _ := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID := createTestTask(t, server)
 	createReleaseFixture(t, database, taskID)
@@ -408,6 +417,7 @@ func TestTaskReleaseRecoveryRejectsMissingConfirmation(t *testing.T) {
 }
 
 func TestTaskReleaseRecoverySettlesWithAudit(t *testing.T) {
+	t.Parallel()
 	server, database, _ := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createKeyedTaskAndAttempt(t, server, "request-release-1")
 	createReleaseFixtureFor(t, database, taskID, attemptID)
@@ -456,6 +466,7 @@ func TestTaskReleaseRecoverySettlesWithAudit(t *testing.T) {
 }
 
 func TestTaskReleaseRecoveryRefusesAbsentEffect(t *testing.T) {
+	t.Parallel()
 	server, database, _ := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createKeyedTaskAndAttempt(t, server, "request-release-absent")
 	createReleaseFixtureFor(t, database, taskID, attemptID)
@@ -473,6 +484,7 @@ func TestTaskReleaseRecoveryRefusesAbsentEffect(t *testing.T) {
 }
 
 func TestTaskReleaseRecoveryRejectsAmbiguousResolution(t *testing.T) {
+	t.Parallel()
 	server, database, _ := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID := createTestTask(t, server)
 	createReleaseFixture(t, database, taskID)
@@ -493,6 +505,7 @@ func TestTaskReleaseRecoveryRejectsAmbiguousResolution(t *testing.T) {
 }
 
 func TestTaskReleaseRecoveryRejectsStaleStep(t *testing.T) {
+	t.Parallel()
 	server, database, _ := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID := createTestTask(t, server)
 	createReleaseFixture(t, database, taskID)
@@ -511,6 +524,7 @@ func TestTaskReleaseRecoveryRejectsStaleStep(t *testing.T) {
 }
 
 func TestTaskReleaseRecoveryConsumesNonceOnce(t *testing.T) {
+	t.Parallel()
 	server, database, _ := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createKeyedTaskAndAttempt(t, server, "request-release-nonce")
 	createReleaseFixtureAtStep(t, database, taskID, attemptID, store.ReleaseStepVerifyIdentity)
@@ -545,6 +559,7 @@ func TestTaskReleaseRecoveryConsumesNonceOnce(t *testing.T) {
 }
 
 func TestTaskRecoveryObservationReadback(t *testing.T) {
+	t.Parallel()
 	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createTaskAndAttempt(t, server)
 	markAttemptUnknown(t, dbPath, taskID, attemptID)
@@ -600,6 +615,7 @@ func TestTaskRecoveryObservationReadback(t *testing.T) {
 }
 
 func TestTaskRecoveryAuditIsBoundToAttempt(t *testing.T) {
+	t.Parallel()
 	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attempt1 := createKeyedTaskAndAttempt(t, server, "request-bind-1")
 	markAttemptUnknown(t, dbPath, taskID, attempt1)
@@ -673,6 +689,7 @@ func TestTaskRecoveryAuditIsBoundToAttempt(t *testing.T) {
 }
 
 func TestTaskRecoveryObservationOmitsOnlyAbsentRows(t *testing.T) {
+	t.Parallel()
 	server, _, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createTaskAndAttempt(t, server)
 	_ = dbPath
@@ -694,6 +711,7 @@ func TestTaskRecoveryObservationOmitsOnlyAbsentRows(t *testing.T) {
 }
 
 func TestTaskRecoveryObservationRejectsUnreadableRows(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"malformed_progress", "malformed_claim", "release_read_failure", "claim_read_failure"} {
 		t.Run(scenario, func(t *testing.T) {
 			server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
@@ -741,6 +759,7 @@ func TestTaskRecoveryObservationRejectsUnreadableRows(t *testing.T) {
 }
 
 func TestTaskRecoveryObservationExposesProgressTuple(t *testing.T) {
+	t.Parallel()
 	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createTaskAndAttempt(t, server)
 	createReleaseFixtureFor(t, database, taskID, attemptID)
@@ -777,6 +796,7 @@ func TestTaskRecoveryObservationExposesProgressTuple(t *testing.T) {
 }
 
 func TestTaskReleaseReceiptSurvivesProgressionAndRestart(t *testing.T) {
+	t.Parallel()
 	for _, withClaimRemoval := range []bool{false, true} {
 		name := "checkpoint"
 		if withClaimRemoval {
@@ -831,6 +851,7 @@ func TestTaskReleaseReceiptSurvivesProgressionAndRestart(t *testing.T) {
 }
 
 func TestTaskRecoveryObservationMissingAttempt(t *testing.T) {
+	t.Parallel()
 	server, _, _ := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	recorder := httptest.NewRecorder()
 	server.ServeHTTP(recorder, recoveryRequest(t, http.MethodGet, "/v1/tasks/nope/attempts/nope/recovery", testTaskRecoveryToken, nil))
@@ -840,6 +861,7 @@ func TestTaskRecoveryObservationMissingAttempt(t *testing.T) {
 }
 
 func TestTaskReleaseRecoveryConsumedNonceSurvivesRestart(t *testing.T) {
+	t.Parallel()
 	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createKeyedTaskAndAttempt(t, server, "request-release-restart")
 	createReleaseFixtureFor(t, database, taskID, attemptID)
@@ -874,6 +896,7 @@ func TestTaskReleaseRecoveryConsumedNonceSurvivesRestart(t *testing.T) {
 }
 
 func TestTaskReleaseReceiptIsolatedByAttempt(t *testing.T) {
+	t.Parallel()
 	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attempt1 := createKeyedTaskAndAttempt(t, server, "request-iso-1")
 	createReleaseFixtureFor(t, database, taskID, attempt1)
@@ -926,6 +949,7 @@ func TestTaskReleaseReceiptIsolatedByAttempt(t *testing.T) {
 }
 
 func TestTaskReleaseReceiptFailsClosedWhenAuditMalformed(t *testing.T) {
+	t.Parallel()
 	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createKeyedTaskAndAttempt(t, server, "request-malformed-1")
 	createReleaseFixtureFor(t, database, taskID, attemptID)
@@ -960,6 +984,7 @@ func TestTaskReleaseReceiptFailsClosedWhenAuditMalformed(t *testing.T) {
 }
 
 func TestTaskReleaseReceiptPreservesOccurrenceAndEvent(t *testing.T) {
+	t.Parallel()
 	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createKeyedTaskAndAttempt(t, server, "request-receipt-1")
 	createReleaseFixtureFor(t, database, taskID, attemptID)
@@ -1029,6 +1054,7 @@ func TestTaskReleaseReceiptPreservesOccurrenceAndEvent(t *testing.T) {
 // is the one that fails: a shared fixture would let the attempt reader reject
 // first and never exercise the release reader's checks.
 func TestTaskRecoveryMalformedSemanticReceiptFailsClosed(t *testing.T) {
+	t.Parallel()
 	t.Run("attempt_receipt_only", func(t *testing.T) {
 		server, _, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 		taskID, attemptID := createKeyedTaskAndAttempt(t, server, "request-semantic-attempt")
@@ -1067,6 +1093,7 @@ func TestTaskRecoveryMalformedSemanticReceiptFailsClosed(t *testing.T) {
 }
 
 func TestTaskRecoveryOperatorEnableValidation(t *testing.T) {
+	t.Parallel()
 	server, _, _ := newTaskRecoveryServer(t, "")
 	if err := server.EnableTaskRecoveryOperator("short"); err == nil {
 		t.Fatal("short recovery token accepted")
@@ -1083,6 +1110,7 @@ func TestTaskRecoveryOperatorEnableValidation(t *testing.T) {
 }
 
 func TestOperatorTokenScopesStaySeparatedBothOrders(t *testing.T) {
+	t.Parallel()
 	newScopedServer := func(t *testing.T) *Server {
 		t.Helper()
 		database, err := store.Open(filepath.Join(t.TempDir(), "scoped.sqlite"))
@@ -1121,6 +1149,7 @@ func TestOperatorTokenScopesStaySeparatedBothOrders(t *testing.T) {
 }
 
 func TestTaskRecoveryRestartPersistsSettlement(t *testing.T) {
+	t.Parallel()
 	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createTaskAndAttempt(t, server)
 	markAttemptUnknown(t, dbPath, taskID, attemptID)
@@ -1153,6 +1182,7 @@ func TestTaskRecoveryRestartPersistsSettlement(t *testing.T) {
 }
 
 func TestTaskRecoveryCancelledRequestNeverReportsSuccess(t *testing.T) {
+	t.Parallel()
 	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createTaskAndAttempt(t, server)
 	markAttemptUnknown(t, dbPath, taskID, attemptID)
@@ -1172,6 +1202,7 @@ func TestTaskRecoveryCancelledRequestNeverReportsSuccess(t *testing.T) {
 }
 
 func TestTaskRecoveryRejectsNormalServiceCredentials(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "recovery.sqlite")
 	database, err := store.Open(path)
 	if err != nil {

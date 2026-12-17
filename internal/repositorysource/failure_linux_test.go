@@ -54,6 +54,7 @@ func requireFailure(t *testing.T, err error, stage, class string, code int) {
 // The S9 incident: a Git without --attr-source fails mid-setup. The failure is
 // still a resource refusal (no weaker check), and it is now classified.
 func TestOldGitAttrSourceIsClassifiedToolUnsupported(t *testing.T) {
+	t.Parallel()
 	_, policy, repo, _ := setupSource(t)
 	commit := attributesFixture(t, repo)
 	policy.GitBinary = oldGit(t, policy.GitBinary, "2.39.5")
@@ -77,6 +78,7 @@ func TestOldGitAttrSourceIsClassifiedToolUnsupported(t *testing.T) {
 }
 
 func TestSetupFailuresAreClassifiedByStage(t *testing.T) {
+	t.Parallel()
 	resolver, policy, _, sha := setupSource(t)
 	pin := Pin{Repository: "example/repository", RepositoryIdentity: identity(policy.Repositories["example/repository"]), CanonicalRef: "refs/heads/main", CommitSHA: sha, ObjectFormat: "sha1"}
 
@@ -110,6 +112,7 @@ func TestSetupFailuresAreClassifiedByStage(t *testing.T) {
 }
 
 func TestCheckToolsAcceptsCapableGit(t *testing.T) {
+	t.Parallel()
 	_, policy, _, _ := setupSource(t)
 	if !gitSupportsAttrSource(t, policy.GitBinary) {
 		t.Skip("host Git is older than " + MinimumGitVersion + "; --attr-source capability cannot be proven here")
@@ -120,6 +123,7 @@ func TestCheckToolsAcceptsCapableGit(t *testing.T) {
 }
 
 func TestCheckToolsRejectsUnsupportedGit(t *testing.T) {
+	t.Parallel()
 	_, policy, _, _ := setupSource(t)
 	realGit := policy.GitBinary
 	for _, tc := range []struct{ name, git string }{
@@ -154,6 +158,7 @@ exec '`+strings.ReplaceAll(realGit, "'", "'\\''")+`' "$@"`)},
 }
 
 func TestParseGitVersion(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[string]bool{
 		"git version 2.41.0\n":                    true,
 		"git version 2.53.0":                      true,

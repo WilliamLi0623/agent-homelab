@@ -7,6 +7,7 @@ import (
 )
 
 func TestBootstrapGuestIdentityEvidenceBindsGenerationKeyAndFence(t *testing.T) {
+	t.Parallel()
 	binding := store.SessionRuntimeBinding{ID: "binding", SessionID: "session", EpochID: "epoch", Generation: "generation", VMID: 4002}
 	key := publicMaterialFixture(t)
 	fence := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

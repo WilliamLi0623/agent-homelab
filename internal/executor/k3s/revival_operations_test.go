@@ -72,6 +72,7 @@ func revivalFixture(t *testing.T) (string, *store.Store, JobRequest) {
 	return path, db, JobRequest{TaskID: task.ID, AttemptID: attempt.ID}
 }
 func TestRevivalTwoStoresAdmitOnlyOneCreateEffect(t *testing.T) {
+	t.Parallel()
 	path, one, req := revivalFixture(t)
 	two, err := store.Open(path)
 	if err != nil {
@@ -105,6 +106,7 @@ func (revivalFailedCheckpoint) ResolveExecutionOperation(context.Context, string
 	return errors.New("synthetic checkpoint refusal")
 }
 func TestRevivalEffectCheckpointFailureCannotReplayAfterRestart(t *testing.T) {
+	t.Parallel()
 	path, db, req := revivalFixture(t)
 	r := &revivalRuntime{}
 	_, first := New(r, revivalFailedCheckpoint{db}).CreateJob(context.Background(), req)
@@ -122,6 +124,7 @@ func TestRevivalEffectCheckpointFailureCannotReplayAfterRestart(t *testing.T) {
 	}
 }
 func TestRevivalStaleObservationCannotClearNewCancelIntent(t *testing.T) {
+	t.Parallel()
 	_, db, req := revivalFixture(t)
 	id := "job-" + req.AttemptID
 	if _, _, err := db.RecordExecutionHandle(context.Background(), req.TaskID, req.AttemptID, "k3s", id, string(HandleRunning)); err != nil {
@@ -149,6 +152,7 @@ func TestRevivalStaleObservationCannotClearNewCancelIntent(t *testing.T) {
 	}
 }
 func TestRevivalLegacyUnknownCannotBeGuessedFromJobExistence(t *testing.T) {
+	t.Parallel()
 	path, db, req := revivalFixture(t)
 	id := "job-" + req.AttemptID
 	if _, _, err := db.RecordExecutionHandle(context.Background(), req.TaskID, req.AttemptID, "k3s", id, string(HandleUnknown)); err != nil {
@@ -193,6 +197,7 @@ func (b revivalCreateBarrier) GetExecutionHandle(ctx context.Context, id string)
 	return h, err
 }
 func TestRevivalTwoStoresSimultaneousCreateCAS(t *testing.T) {
+	t.Parallel()
 	path, one, req := revivalFixture(t)
 	two, err := store.Open(path)
 	if err != nil {

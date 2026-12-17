@@ -12,6 +12,7 @@ import (
 // stop reply remains pending; only a bound quiescent receipt allows terminal
 // cancellation and release, and late success cannot overwrite it.
 func TestP18CancelDuringExecutionThenWorkerFinishesReleasesCapacity(t *testing.T) {
+	t.Parallel()
 	runQuiescentCancellationRecovery(t)
 }
 
@@ -19,6 +20,7 @@ func TestP18CancelDuringExecutionThenWorkerFinishesReleasesCapacity(t *testing.T
 // capacity, a late completion must not move a cancelled task or its attempt
 // into success. This half passes today and pins the guard.
 func TestP18LateCompletionNeverPromotesCancelledTask(t *testing.T) {
+	t.Parallel()
 	database, task, attempt := resultConsumerFixture(t)
 	ctx := context.Background()
 	p18Spec(t, database, task, attempt)

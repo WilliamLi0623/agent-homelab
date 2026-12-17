@@ -27,6 +27,7 @@ func (p *bootstrapTransportProcessFake) Close(context.Context) error {
 }
 
 func TestBootstrapTransportStageInitializesPinnedAppServerAndClosesProcess(t *testing.T) {
+	t.Parallel()
 	registry, binding := materialRegistryFixture(t)
 	if _, err := registry.Prepare(context.Background(), binding); err != nil {
 		t.Fatal(err)
@@ -67,6 +68,7 @@ func TestBootstrapTransportStageInitializesPinnedAppServerAndClosesProcess(t *te
 }
 
 func TestBootstrapTransportStageDoesNotReportEvidenceWhenInitializeFails(t *testing.T) {
+	t.Parallel()
 	registry, binding := materialRegistryFixture(t)
 	if _, err := registry.Prepare(context.Background(), binding); err != nil {
 		t.Fatal(err)

@@ -208,6 +208,7 @@ func TestW3ZombieLeaderLifecycle(t *testing.T) {
 }
 
 func TestW3ZombieLeaderSignalIdentity(t *testing.T) {
+	t.Parallel()
 	binary := buildZombieLeader(t)
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "ready")

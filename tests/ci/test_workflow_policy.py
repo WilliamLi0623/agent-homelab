@@ -1640,7 +1640,7 @@ class HostedWorkflow(unittest.TestCase):
         self.assertEqual(step['env'], {'SHARD': '${{ matrix.shard }}'})
         self.assertEqual(self.workflow['jobs']['go-unit']['strategy']['matrix'], {'shard': ['1', '2', '3', '4']})
         module = 'example.invalid/synthetic'
-        listed = ['internal/store', 'internal/orchestrator', 'internal/sessionruntime']
+        listed = ['internal/store', 'cmd/homelab-run-agent', 'internal/orchestrator', 'internal/sessionruntime']
         packages = [module + '/' + name for name in listed + ['cmd/a', 'internal/b', 'internal/store/sub']]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1668,11 +1668,11 @@ class HostedWorkflow(unittest.TestCase):
                 patterns.append(lines[6])
                 self.assertEqual(lines[7:9], ['-count=1', '-timeout=25m'])
                 selected.append(lines[9:])
-            self.assertEqual(selected[0], [module + '/internal/store'])
-            self.assertEqual(selected[1], [module + '/internal/store'])
+            self.assertEqual(selected[0], [module + '/internal/store', module + '/cmd/homelab-run-agent'])
+            self.assertEqual(selected[1], [module + '/internal/store', module + '/cmd/homelab-run-agent'])
             self.assertEqual(patterns[:2], ['^.*[A-Ma-m0-4_]$', '^.*[^A-Ma-m0-4_]$'])
             self.assertEqual(patterns[2:], ['.', '.'])
-            flat = [selected[0][0]] + [p for group in selected[2:] for p in group]
+            flat = selected[0] + [p for group in selected[2:] for p in group]
             self.assertEqual(sorted(flat), sorted(packages), 'every package covered across shards')
             self.assertEqual(len(flat), len(set(flat)))
             # A renamed listed package fails instead of silently dropping tests.

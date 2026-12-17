@@ -50,6 +50,7 @@ func cancellationIdentity(t *testing.T, body map[string]json.RawMessage) store.E
 }
 
 func TestCancellationAPIColdReplayRemainsBoundAcrossRetry(t *testing.T) {
+	t.Parallel()
 	s := newTestServer(t)
 	id := createTestTask(t, s)
 	if err := s.EnableTaskCancellation(apiCancellationStore{s.store}); err != nil {
@@ -89,6 +90,7 @@ func TestCancellationAPIColdReplayRemainsBoundAcrossRetry(t *testing.T) {
 	}
 }
 func TestCancellationAPICompletionAndPendingAreDifferent(t *testing.T) {
+	t.Parallel()
 	s := newTestServer(t)
 	id := createTestTask(t, s)
 	spy := &apiCancellationSpy{result: store.ExecutionMaintenance{ID: "cancel-one", TaskID: id, AttemptID: "attempt-one", RequestKey: "stable-key", Outcome: "CANCELLED", State: "REQUESTED", CleanupState: "PENDING"}}
@@ -127,6 +129,7 @@ func TestCancellationAPICompletionAndPendingAreDifferent(t *testing.T) {
 	}
 }
 func TestCancellationAPIRejectsAmbiguousBodyBeforeCoordinator(t *testing.T) {
+	t.Parallel()
 	s := newTestServer(t)
 	id := createTestTask(t, s)
 	spy := &apiCancellationSpy{}
@@ -144,6 +147,7 @@ func TestCancellationAPIRejectsAmbiguousBodyBeforeCoordinator(t *testing.T) {
 	}
 }
 func TestCancellationAPIRequiresTaskCancelScopeBeforeBodyAndEffects(t *testing.T) {
+	t.Parallel()
 	s := newTestServer(t)
 	spy := &apiCancellationSpy{}
 	if err := s.EnableTaskCancellation(spy); err != nil {
@@ -175,6 +179,7 @@ func TestCancellationAPIRequiresTaskCancelScopeBeforeBodyAndEffects(t *testing.T
 }
 
 func TestCancellationAPIRejectsCleanupWinnerWithoutCreatingNewIntent(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{store.ExecutionOperationCancel, store.ExecutionOperationRelease} {
 		t.Run(kind, func(t *testing.T) {
 			s := newTestServer(t)

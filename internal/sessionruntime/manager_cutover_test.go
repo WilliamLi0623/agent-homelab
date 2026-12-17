@@ -16,6 +16,7 @@ type tailCheckingBootstrapDriver struct {
 }
 
 func TestMutationCutoverDestroyRetainsTailUntilDiscardedVolumeIsGone(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
@@ -53,6 +54,7 @@ func TestMutationCutoverDestroyRetainsTailUntilDiscardedVolumeIsGone(t *testing.
 }
 
 func TestMutationCutoverCloneRecoveryClaimsOnlyNeverSentConfig(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	_, manager := setupManager(t, runtime)
@@ -78,6 +80,7 @@ func TestMutationCutoverCloneRecoveryClaimsOnlyNeverSentConfig(t *testing.T) {
 }
 
 func TestMutationCutoverPersistsTaskBeforePollAndCancelledReceipt(t *testing.T) {
+	t.Parallel()
 	for _, cancelled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cancelled=%t", cancelled), func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -131,6 +134,7 @@ func TestMutationCutoverPersistsTaskBeforePollAndCancelledReceipt(t *testing.T) 
 }
 
 func TestMutationCutoverRejectedStopDoesNotReportSuccess(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
 	createReadyRuntime(t, manager)
@@ -147,6 +151,7 @@ func TestMutationCutoverRejectedStopDoesNotReportSuccess(t *testing.T) {
 }
 
 func TestMutationCutoverRecordedMoveContinuesWithNeverSentAttach(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
@@ -191,6 +196,7 @@ func (d *tailCheckingBootstrapDriver) Apply(ctx context.Context, b store.Session
 }
 
 func TestMutationCutoverBootstrapHasSettledStartTail(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
 	driver := &tailCheckingBootstrapDriver{managerBootstrapDriver: managerBootstrapDriver{observeReady: true}, t: t, db: db}
@@ -214,6 +220,7 @@ func TestMutationCutoverBootstrapHasSettledStartTail(t *testing.T) {
 }
 
 func TestMutationCutoverReplacementConfigCannotBeSentAgain(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{available: true}
 	_, manager := setupManager(t, runtime)
 	createReadyRuntime(t, manager)
@@ -238,6 +245,7 @@ func TestMutationCutoverReplacementConfigCannotBeSentAgain(t *testing.T) {
 }
 
 func TestMutationCutoverConfigGateFailureRetainsOpenConfig(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{available: true, isolatedErr: errors.New("network is live")}
 	db, manager := setupManager(t, runtime)
 	_, err := manager.Create(context.Background(), CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})

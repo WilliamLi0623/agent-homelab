@@ -17,6 +17,7 @@ import (
 const testRoutingToken = "0123456789abcdef0123456789abcdef"
 
 func TestRoutingStateEndpointRequiresDedicatedToken(t *testing.T) {
+	t.Parallel()
 	database, err := store.Open(t.TempDir() + "/routing.sqlite")
 	if err != nil {
 		t.Fatal(err)
@@ -42,6 +43,7 @@ func TestRoutingStateEndpointRequiresDedicatedToken(t *testing.T) {
 }
 
 func TestRoutingStateEndpointDisabledWithoutServerToken(t *testing.T) {
+	t.Parallel()
 	server := newTestServer(t)
 	recorder := httptest.NewRecorder()
 	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/internal/v1/routing-state", strings.NewReader(`{}`)))
@@ -51,6 +53,7 @@ func TestRoutingStateEndpointDisabledWithoutServerToken(t *testing.T) {
 }
 
 func TestRoutingStateEndpointAcceptsOnlyAuthenticatedValidTransitions(t *testing.T) {
+	t.Parallel()
 	database, err := store.Open(t.TempDir() + "/routing.sqlite")
 	if err != nil {
 		t.Fatal(err)
@@ -97,6 +100,7 @@ func TestRoutingStateEndpointAcceptsOnlyAuthenticatedValidTransitions(t *testing
 }
 
 func TestRoutingStateEndpointRejectsMalformedAndStaleRequests(t *testing.T) {
+	t.Parallel()
 	database, err := store.Open(t.TempDir() + "/routing.sqlite")
 	if err != nil {
 		t.Fatal(err)

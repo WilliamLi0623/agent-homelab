@@ -11,6 +11,7 @@ import (
 )
 
 func TestBootstrapImageBackupStageAppliesOnceAndObservesWithoutReplay(t *testing.T) {
+	t.Parallel()
 	backups, binding := backupStoreFixture(t)
 	roots, ok := bootstrapArchivePolicyRoots(bootstrapArchivePolicySessionImageCredentialsV2)
 	if !ok {
@@ -40,6 +41,7 @@ func TestBootstrapImageBackupStageAppliesOnceAndObservesWithoutReplay(t *testing
 }
 
 func TestBootstrapImageSanitizedStageRequiresExactBackupBeforeMutation(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("private backup store requires Linux ownership checks")
 	}

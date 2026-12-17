@@ -67,6 +67,7 @@ func taskState(t *testing.T, server *Server, taskID string) string {
 }
 
 func TestLegacyTaskClosureRoutesRequireTaskRecoveryOperator(t *testing.T) {
+	t.Parallel()
 	routes := []struct{ method, url string }{{http.MethodGet, legacyTasksURL}, {http.MethodPost, legacyClosureURL}}
 	unconfigured, _, _ := newTaskRecoveryServer(t, "")
 	for _, route := range routes {
@@ -98,6 +99,7 @@ func TestLegacyTaskClosureRoutesRequireTaskRecoveryOperator(t *testing.T) {
 }
 
 func TestLegacyTaskClosureAPIDryRunSubmitReadBackAndNoRetry(t *testing.T) {
+	t.Parallel()
 	server, _, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, _ := settledLegacyTask(t, server, dbPath)
 	tasks := listLegacyTasks(t, server)
@@ -161,6 +163,7 @@ func TestLegacyTaskClosureAPIDryRunSubmitReadBackAndNoRetry(t *testing.T) {
 }
 
 func TestLegacyTaskClosureAPIRefusals(t *testing.T) {
+	t.Parallel()
 	server, _, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, _ := settledLegacyTask(t, server, dbPath)
 	row := listLegacyTasks(t, server)[0].Task

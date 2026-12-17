@@ -17,6 +17,7 @@ import (
 )
 
 func TestProxmoxRuntimeCannotClaimCodexReadinessWithoutBootstrap(t *testing.T) {
+	t.Parallel()
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
@@ -35,6 +36,7 @@ func TestProxmoxRuntimeCannotClaimCodexReadinessWithoutBootstrap(t *testing.T) {
 }
 
 func TestTermproxyClientFramesUseByteLengthsAndExactControlFormat(t *testing.T) {
+	t.Parallel()
 	text, err := encodeTermproxyInput("pwd\n")
 	if err != nil || string(text) != "0:4:pwd\n" {
 		t.Fatalf("encodeTermproxyInput(ASCII) = %q, %v", text, err)
@@ -55,6 +57,7 @@ func TestTermproxyClientFramesUseByteLengthsAndExactControlFormat(t *testing.T) 
 }
 
 func TestTermproxyResizeRejectsNonPositiveDimensions(t *testing.T) {
+	t.Parallel()
 	for _, dimensions := range [][2]int{{0, 24}, {80, 0}, {-1, 24}, {80, -1}} {
 		if _, err := encodeTermproxyResize(dimensions[0], dimensions[1]); err == nil {
 			t.Errorf("encodeTermproxyResize(%d,%d) unexpectedly succeeded", dimensions[0], dimensions[1])
@@ -63,6 +66,7 @@ func TestTermproxyResizeRejectsNonPositiveDimensions(t *testing.T) {
 }
 
 func TestProxmoxCloneUsesSessionRangeSSDAndDHCP(t *testing.T) {
+	t.Parallel()
 	var cloneForm url.Values
 	var dhcpForm url.Values
 	workspaceAttached := false
@@ -132,6 +136,7 @@ func TestProxmoxCloneUsesSessionRangeSSDAndDHCP(t *testing.T) {
 }
 
 func TestSessionOwnershipAcceptsOnlyOneTerminalPVELineEnding(t *testing.T) {
+	t.Parallel()
 	encoded, err := encodeOwnership(sessionOwnership{Version: 1, SessionID: "s", EpochID: "e", Generation: "g"})
 	if err != nil {
 		t.Fatal(err)
@@ -151,6 +156,7 @@ func TestSessionOwnershipAcceptsOnlyOneTerminalPVELineEnding(t *testing.T) {
 }
 
 func TestDHCPBootstrapFencesExistingAndAdditionalInterfaces(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct{ input, want string }{
 		{"name=eth0,ip=10.0.0.1/24,link_down=0,tag=20", "name=eth0,ip=dhcp,link_down=1,tag=20"}, // hygiene:allow-synthetic: private guest address response
 		{"name=eth1,bridge=vmbr0", "name=eth1,bridge=vmbr0,ip=dhcp,link_down=1"},
@@ -162,6 +168,7 @@ func TestDHCPBootstrapFencesExistingAndAdditionalInterfaces(t *testing.T) {
 }
 
 func TestBootstrapIsolationReadbackFailureIsUnknownAndNeverReplayed(t *testing.T) {
+	t.Parallel()
 	for _, fault := range []string{"net0", "cmode", "onboot", "unobserved-interface", "read-error"} {
 		t.Run(fault, func(t *testing.T) {
 			puts := 0
@@ -215,6 +222,7 @@ func TestBootstrapIsolationReadbackFailureIsUnknownAndNeverReplayed(t *testing.T
 }
 
 func TestProxmoxTargetAvailabilityAndRuntimeRangeAreIsolated(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api2/json/cluster/nextid" || r.URL.Query().Get("vmid") != "4000" {
 			t.Errorf("unexpected request %s", r.URL.Path)
@@ -236,12 +244,14 @@ func TestProxmoxTargetAvailabilityAndRuntimeRangeAreIsolated(t *testing.T) {
 }
 
 func TestProxmoxRuntimeRejectsInsecureRemoteHTTP(t *testing.T) {
+	t.Parallel()
 	if _, err := NewProxmoxRuntime(ProxmoxConfig{BaseURL: "http://pve.example.invalid:8006", Node: "pve-node", Token: "secret"}); err == nil {
 		t.Fatal("Proxmox API token would be sent to a non-loopback HTTP endpoint")
 	}
 }
 
 func TestProxmoxCloneRequiresConfiguredSourceToBeATemplate(t *testing.T) {
+	t.Parallel()
 	cloneCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/api2/json/nodes/pve-node/lxc/3900/config" {
@@ -273,6 +283,7 @@ func TestProxmoxCloneRequiresConfiguredSourceToBeATemplate(t *testing.T) {
 // Authorization failure alone never implies absence; only the global nextid
 // check proving the VMID free does.
 func TestObserveTreatsAuthorizationFailureAsMissingOnlyWhenVMIDIsGloballyFree(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		nextid    func(http.ResponseWriter)
@@ -311,6 +322,7 @@ func TestObserveTreatsAuthorizationFailureAsMissingOnlyWhenVMIDIsGloballyFree(t 
 }
 
 func TestProxmoxDeleteUsesDELETEAndIdentityRequiresExactOwnership(t *testing.T) {
+	t.Parallel()
 	deleteMethod := ""
 	unprivileged := 0
 	const vmid = 4001
@@ -359,6 +371,7 @@ func TestProxmoxDeleteUsesDELETEAndIdentityRequiresExactOwnership(t *testing.T) 
 }
 
 func TestProxmoxIdentityRejectsRootDiskOutsideSSDStorage(t *testing.T) {
+	t.Parallel()
 	for _, rootfs := range []string{"", "pool:subvol-4001-disk-0,size=8G", "/pool/session-rootfs", "local-other:disk"} {
 		t.Run(rootfs, func(t *testing.T) {
 			owner, err := encodeOwnership(sessionOwnership{Version: 1, SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})
@@ -384,6 +397,7 @@ func TestProxmoxIdentityRejectsRootDiskOutsideSSDStorage(t *testing.T) {
 }
 
 func TestProxmoxIdentityRejectsEachMismatchedEpochOwnershipField(t *testing.T) {
+	t.Parallel()
 	for _, owner := range []sessionOwnership{
 		{Version: 2, SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"},
 		{Version: 1, SessionID: "other-session", EpochID: "epoch-a", Generation: "gen-1"},
@@ -411,6 +425,7 @@ func TestProxmoxIdentityRejectsEachMismatchedEpochOwnershipField(t *testing.T) {
 }
 
 func TestProxmoxCloneReadbackComparesNetworkOptionsNotOrder(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		readback func(string) string
@@ -475,6 +490,7 @@ func TestProxmoxCloneReadbackComparesNetworkOptionsNotOrder(t *testing.T) {
 // Delete must refuse while any pool volume is still referenced, and must send
 // its options as a query string (PVE rejects a DELETE request body with 501).
 func TestProxmoxDeleteRefusesWhileAnyWorkspaceVolumeIsReferenced(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		config  map[string]any
@@ -619,6 +635,7 @@ func newFakePVEGuests(t *testing.T, configs map[int]map[string]any) (*fakePVEGue
 }
 
 func TestProxmoxMoveWorkspaceReassignsExactVolumeWithDigestGuards(t *testing.T) {
+	t.Parallel()
 	for _, sourceKey := range []string{"mp0", "unused0"} {
 		t.Run(sourceKey, func(t *testing.T) {
 			sourceMount := "pool:subvol-4002-disk-0,mp=/workspace,backup=1,size=32G"
@@ -660,6 +677,7 @@ func TestProxmoxMoveWorkspaceReassignsExactVolumeWithDigestGuards(t *testing.T) 
 }
 
 func TestProxmoxMoveWorkspaceRefusesBeforeRequestWhenPreconditionsFail(t *testing.T) {
+	t.Parallel()
 	for name, configs := range map[string]map[int]map[string]any{
 		"volume not on source":   {4002: {"digest": "a", "mp0": "pool:subvol-4002-disk-9,mp=/workspace"}, 4003: {"digest": "b"}},
 		"target already has mp0": {4002: {"digest": "a", "mp0": "pool:subvol-4002-disk-0,mp=/workspace"}, 4003: {"digest": "b", "mp0": "pool:subvol-4003-disk-0,mp=/workspace"}},
@@ -682,6 +700,7 @@ func TestProxmoxMoveWorkspaceRefusesBeforeRequestWhenPreconditionsFail(t *testin
 }
 
 func TestProxmoxDeleteDiscardsOnlyTheNamedWorkspace(t *testing.T) {
+	t.Parallel()
 	fake, runtime := newFakePVEGuests(t, map[int]map[string]any{
 		4002: {"rootfs": "local:4002/vm-4002-disk-0.raw", "mp0": "pool:subvol-4002-disk-0,mp=/workspace", "unused0": "pool:subvol-4002-disk-1"},
 	})
@@ -695,6 +714,7 @@ func TestProxmoxDeleteDiscardsOnlyTheNamedWorkspace(t *testing.T) {
 }
 
 func TestProxmoxCloneWithoutWorkspaceLeavesNoMountPoint(t *testing.T) {
+	t.Parallel()
 	var putForm url.Values
 	attached := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -735,6 +755,7 @@ func TestProxmoxCloneWithoutWorkspaceLeavesNoMountPoint(t *testing.T) {
 }
 
 func TestProxmoxActiveTasksQueriesOnlyRunningTasksForTheGuest(t *testing.T) {
+	t.Parallel()
 	var query url.Values
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api2/json/nodes/pve-node/tasks" || r.Method != http.MethodGet {

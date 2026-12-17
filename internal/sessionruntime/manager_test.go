@@ -485,6 +485,7 @@ func setupManagerAtWithEpochState(t *testing.T, path string, runtime Runtime, ep
 }
 
 func TestCreateStopResumeDeleteSessionRuntimeLifecycle(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
 	ctx := context.Background()
@@ -534,6 +535,7 @@ func TestCreateStopResumeDeleteSessionRuntimeLifecycle(t *testing.T) {
 }
 
 func TestManagerMutationCutoverPersistsIssuanceBeforeEverySubmission(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
 	runtime.onMutationSubmit = func(request MutationRequest) (MutationSubmission, error) {
@@ -569,6 +571,7 @@ func TestManagerMutationCutoverPersistsIssuanceBeforeEverySubmission(t *testing.
 }
 
 func TestCreateSkipsGloballyOccupiedSessionVMIDsWithoutPersistingBindings(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{availableVMIDs: map[int]bool{4002: true}}
 	db, manager := setupManager(t, runtime)
 
@@ -593,6 +596,7 @@ func TestCreateSkipsGloballyOccupiedSessionVMIDsWithoutPersistingBindings(t *tes
 }
 
 func TestCreateStopsOnUnknownVMIDAvailabilityWithoutTryingAnotherCandidate(t *testing.T) {
+	t.Parallel()
 	preflightErr := errors.New("Proxmox preflight unavailable")
 	runtime := &fakeRuntime{availableErr: preflightErr}
 	db, manager := setupManager(t, runtime)
@@ -610,6 +614,7 @@ func TestCreateStopsOnUnknownVMIDAvailabilityWithoutTryingAnotherCandidate(t *te
 }
 
 func TestCreateRetryReturnsExistingReadyBindingWithoutRescanningOrCloning(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
 	request := CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"}
@@ -633,6 +638,7 @@ func TestCreateRetryReturnsExistingReadyBindingWithoutRescanningOrCloning(t *tes
 }
 
 func TestCreateRejectsInvalidRequestBeforeProbingVMIDs(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{available: false}
 	_, manager := setupManager(t, runtime)
 	_, err := manager.Create(context.Background(), CreateRequest{SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})
@@ -645,6 +651,7 @@ func TestCreateRejectsInvalidRequestBeforeProbingVMIDs(t *testing.T) {
 }
 
 func TestCreateRetryRejectsMismatchedImmutableRequestIdentity(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		request CreateRequest
@@ -671,6 +678,7 @@ func TestCreateRetryRejectsMismatchedImmutableRequestIdentity(t *testing.T) {
 }
 
 func TestCreateRetryFailsClosedForExistingAllocatingOrUnknownBinding(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"ALLOCATING", "UNKNOWN"} {
 		t.Run(state, func(t *testing.T) {
 			runtime := &fakeRuntime{available: true}
@@ -697,6 +705,7 @@ func TestCreateRetryFailsClosedForExistingAllocatingOrUnknownBinding(t *testing.
 }
 
 func TestConcurrentSameEpochCreatesObserveExistingBindingInsteadOfScanningAnotherVMID(t *testing.T) {
+	t.Parallel()
 	baseRuntime := &fakeRuntime{available: true}
 	runtime := &gatedTargetRuntime{fakeRuntime: baseRuntime, arrived: make(chan struct{}, 2), release: make(chan struct{})}
 	db, manager := setupManager(t, runtime)
@@ -740,6 +749,7 @@ func TestConcurrentSameEpochCreatesObserveExistingBindingInsteadOfScanningAnothe
 // Removing the runtime-readiness check must never promote a merely running
 // container to READY. Persist uncertainty without replaying its start request.
 func TestCreateRunningSessionWaitsForRuntimeReadiness(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{available: true, readyErr: ErrRuntimeNotReady}
 	db, manager := setupManager(t, runtime)
 	ctx := context.Background()
@@ -762,6 +772,7 @@ func TestCreateRunningSessionWaitsForRuntimeReadiness(t *testing.T) {
 }
 
 func TestResumeRunningSessionWaitsForRuntimeReadiness(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
 	ctx := context.Background()
@@ -782,6 +793,7 @@ func TestResumeRunningSessionWaitsForRuntimeReadiness(t *testing.T) {
 }
 
 func TestReconcileRunningSessionRequiresReadinessForEveryPendingOperation(t *testing.T) {
+	t.Parallel()
 
 	for _, pending := range []string{"create", "start", "stop"} {
 		t.Run(pending, func(t *testing.T) {
@@ -819,6 +831,7 @@ func TestReconcileRunningSessionRequiresReadinessForEveryPendingOperation(t *tes
 }
 
 func TestUnknownCreateIsReconciledByObservationWithoutRetry(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{available: true, cloneErr: ErrOutcomeUnknown}
 	db, manager := setupManager(t, runtime)
 	ctx := context.Background()
@@ -839,6 +852,7 @@ func TestUnknownCreateIsReconciledByObservationWithoutRetry(t *testing.T) {
 }
 
 func TestUnknownCreateWithMatchingStoppedLXCKeepsUnrecordedIssuanceOpen(t *testing.T) {
+	t.Parallel()
 
 	runtime := &fakeRuntime{available: true, cloneErr: ErrOutcomeUnknown, cloneTakesEffect: true}
 	db, manager := setupManager(t, runtime)
@@ -858,6 +872,7 @@ func TestUnknownCreateWithMatchingStoppedLXCKeepsUnrecordedIssuanceOpen(t *testi
 }
 
 func TestExhaustedOccupiedSessionVMIDRangeDoesNotPersistBinding(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{available: false}
 	db, manager := setupManager(t, runtime)
 	_, err := manager.Create(context.Background(), CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})
@@ -873,6 +888,7 @@ func TestExhaustedOccupiedSessionVMIDRangeDoesNotPersistBinding(t *testing.T) {
 }
 
 func TestStopRefusesRuntimeWhenOwnershipIdentityDoesNotMatch(t *testing.T) {
+	t.Parallel()
 
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
@@ -889,6 +905,7 @@ func TestStopRefusesRuntimeWhenOwnershipIdentityDoesNotMatch(t *testing.T) {
 }
 
 func TestNewManagerRejectsNonSessionTemplateOrMissingSSDStorage(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{}
 	db, _ := setupManager(t, runtime)
 	if _, err := NewManager(db, runtime, Config{TemplateVMID: 3004, SystemStorage: "local"}); !errors.Is(err, ErrInvalidConfig) {
@@ -937,6 +954,7 @@ func (r *fakeRuntime) calls() runtimeCalls {
 }
 
 func TestReplaceMovesWorkspaceToNewVMIDBeforeDestroyingSource(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
@@ -972,6 +990,7 @@ func TestReplaceMovesWorkspaceToNewVMIDBeforeDestroyingSource(t *testing.T) {
 }
 
 func TestReplacePersistsEachPhaseBeforeItsSideEffect(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "sessions.sqlite")
 	runtime := &fakeRuntime{available: true}
@@ -1008,6 +1027,7 @@ func TestReplacePersistsEachPhaseBeforeItsSideEffect(t *testing.T) {
 // Lost acknowledgements without a durable UPID remain unresolved across
 // restart. Neither observation nor an explicit retry resends the step.
 func TestReplaceAmbiguousStepSurvivesRestartWithoutReplay(t *testing.T) {
+	t.Parallel()
 
 	for _, step := range []string{"clone", "move", "delete"} {
 		t.Run(step, func(t *testing.T) {
@@ -1058,6 +1078,7 @@ func TestReplaceAmbiguousStepSurvivesRestartWithoutReplay(t *testing.T) {
 // A clone or destroy that was lost before it took effect is never re-issued;
 // the replacement holds for an operator decision with the workspace intact.
 func TestReplaceLostStepIsNeverReissued(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"clone", "delete"} {
 		t.Run(step, func(t *testing.T) {
 			ctx := context.Background()
@@ -1098,6 +1119,7 @@ func TestReplaceLostStepIsNeverReissued(t *testing.T) {
 }
 
 func TestReplaceNeverAdvancesWithoutProof(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		inject func(*fakeRuntime)
@@ -1137,6 +1159,7 @@ func TestReplaceNeverAdvancesWithoutProof(t *testing.T) {
 }
 
 func TestReplaceTargetPreflightFailureChangesNothingAndRetryContinues(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
@@ -1162,6 +1185,7 @@ func TestReplaceTargetPreflightFailureChangesNothingAndRetryContinues(t *testing
 }
 
 func TestReplaceRetryAfterReadyIsIdempotentAndArchivedGenerationsAreNotReused(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
@@ -1190,6 +1214,7 @@ func TestReplaceRetryAfterReadyIsIdempotentAndArchivedGenerationsAreNotReused(t 
 }
 
 func TestReplaceRejectsDifferentTargetWhileIntentIsPending(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
@@ -1211,6 +1236,7 @@ func TestReplaceRejectsDifferentTargetWhileIntentIsPending(t *testing.T) {
 }
 
 func TestReplaceInterruptedDuringStoreCompletionResumesWithoutSideEffectReplay(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "sessions.sqlite")
 	runtime := &fakeRuntime{available: true}
@@ -1240,6 +1266,7 @@ func TestReplaceInterruptedDuringStoreCompletionResumesWithoutSideEffectReplay(t
 }
 
 func TestConcurrentReconcileDuringInFlightReplaceCompletesOnce(t *testing.T) {
+	t.Parallel()
 
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
@@ -1282,6 +1309,7 @@ func TestConcurrentReconcileDuringInFlightReplaceCompletesOnce(t *testing.T) {
 }
 
 func TestDeleteRequiresExplicitWorkspaceDiscard(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
@@ -1315,6 +1343,7 @@ func TestDeleteRequiresExplicitWorkspaceDiscard(t *testing.T) {
 }
 
 func TestAmbiguousDiscardDeleteWithoutUPIDKeepsWorkspaceRecord(t *testing.T) {
+	t.Parallel()
 
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
@@ -1340,6 +1369,7 @@ func TestAmbiguousDiscardDeleteWithoutUPIDKeepsWorkspaceRecord(t *testing.T) {
 }
 
 func TestReconcileUnknownCreateAfterCloneRequestStillRefusesCloneRetry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true, cloneErr: ErrOutcomeUnknown}
 	db, manager := setupManager(t, runtime)
@@ -1358,6 +1388,7 @@ func TestReconcileUnknownCreateAfterCloneRequestStillRefusesCloneRetry(t *testin
 // An operation deadline that expires after a side effect has been observed to
 // succeed must not leave the binding in a transient, unreconcilable state.
 func TestDeadlineAfterObservedSideEffectStillPersistsTransition(t *testing.T) {
+	t.Parallel()
 	t.Run("create readiness", func(t *testing.T) {
 		runtime := &fakeRuntime{available: true}
 		db, manager := setupManager(t, runtime)
@@ -1390,6 +1421,7 @@ func TestDeadlineAfterObservedSideEffectStillPersistsTransition(t *testing.T) {
 // state-entering write: nothing reached Proxmox, so it must not manufacture an
 // UNKNOWN that observation alone can never resolve.
 func TestExpiredContextRefusesBeforeFirstStateChange(t *testing.T) {
+	t.Parallel()
 	expired, cancel := context.WithCancel(context.Background())
 	cancel()
 	for _, tc := range []struct {
@@ -1434,6 +1466,7 @@ func TestExpiredContextRefusesBeforeFirstStateChange(t *testing.T) {
 }
 
 func TestExpiredContextRefusesBeforeCreatingReservedRuntime(t *testing.T) {
+	t.Parallel()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
 	now := time.Now().UTC()
@@ -1453,6 +1486,7 @@ func TestExpiredContextRefusesBeforeCreatingReservedRuntime(t *testing.T) {
 }
 
 func TestDeleteRefusesBeforeAnyStateChangeWhenGuestHoldsAnotherVolume(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
@@ -1470,6 +1504,7 @@ func TestDeleteRefusesBeforeAnyStateChangeWhenGuestHoldsAnotherVolume(t *testing
 }
 
 func TestProvisionRefusesToStartAGuestThatIsNotIsolated(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true, isolatedErr: errors.New("net0 link up")}
 	db, manager := setupManager(t, runtime)
@@ -1482,6 +1517,7 @@ func TestProvisionRefusesToStartAGuestThatIsNotIsolated(t *testing.T) {
 }
 
 func TestReplaceRefusesToMoveFromASourceThatIsNotStopped(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
@@ -1503,6 +1539,7 @@ func TestReplaceRefusesToMoveFromASourceThatIsNotStopped(t *testing.T) {
 }
 
 func TestReplaceReservedPhaseProvesSourceAndWorkspaceBeforeCloning(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
@@ -1534,6 +1571,7 @@ func TestReplaceReservedPhaseProvesSourceAndWorkspaceBeforeCloning(t *testing.T)
 // Guest state, retained source volumes and absence of locks cannot prove that
 // an ambiguous move was never submitted. The open issuance prohibits replay.
 func TestReplaceNeverRetriesAmbiguousMoveFromGuestObservation(t *testing.T) {
+	t.Parallel()
 
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
@@ -1560,6 +1598,7 @@ func TestReplaceNeverRetriesAmbiguousMoveFromGuestObservation(t *testing.T) {
 }
 
 func TestReplaceHoldsWhenWorkspaceVanishedFromSourceWithoutArriving(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
@@ -1585,6 +1624,7 @@ func TestReplaceHoldsWhenWorkspaceVanishedFromSourceWithoutArriving(t *testing.T
 // unused volume to an unused key, so the move lands as unused and is then
 // attached as mp0; an interrupted attach is completed from observation.
 func TestReplaceMovesLegacyUnusedWorkspaceAndAttachesIt(t *testing.T) {
+	t.Parallel()
 	for _, interrupted := range []bool{false, true} {
 		t.Run(fmt.Sprintf("attach interrupted=%t", interrupted), func(t *testing.T) {
 			ctx := context.Background()
@@ -1624,6 +1664,7 @@ func TestReplaceMovesLegacyUnusedWorkspaceAndAttachesIt(t *testing.T) {
 }
 
 func TestReplaceNeverReissuesMoveWhileAProxmoxTaskIsActive(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
@@ -1650,6 +1691,7 @@ func TestReplaceNeverReissuesMoveWhileAProxmoxTaskIsActive(t *testing.T) {
 }
 
 func TestReplaceAttachRequiresTheMovedVolumeOnAStoppedTarget(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	_, manager := setupManager(t, runtime)

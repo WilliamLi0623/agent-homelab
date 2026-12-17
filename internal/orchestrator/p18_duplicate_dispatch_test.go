@@ -13,6 +13,7 @@ import (
 // P18 cell (c) duplicate dispatch / lost dispatch response: the same attempt
 // dispatched twice must reach the K3s runtime once and keep one capacity claim.
 func TestP18DuplicateDispatchSubmitsOneJobAndKeepsTheClaim(t *testing.T) {
+	t.Parallel()
 	database, _, task, attempt := p18Fixture(t)
 	capacity := &fakeCapacity{}
 	runtime := &p18Runtime{}
@@ -38,6 +39,7 @@ func TestP18DuplicateDispatchSubmitsOneJobAndKeepsTheClaim(t *testing.T) {
 // executor answers the repeated dispatch with k3s.ErrUnknownUnresolved, which
 // falls into the generic-error branch and releases the claim.
 func TestP18RedispatchWhileCreateIsUnknownNeitherResubmitsNorReleasesClaim(t *testing.T) {
+	t.Parallel()
 	p18KnownDefect(t, "P18-D2")
 	database, _, task, attempt := p18Fixture(t)
 	capacity := &fakeCapacity{}
@@ -61,6 +63,7 @@ func TestP18RedispatchWhileCreateIsUnknownNeitherResubmitsNorReleasesClaim(t *te
 // releases the claim exactly once and records no handle, so a later dispatch
 // is a fresh submission rather than a replay of a known-failed one.
 func TestP18DefiniteCreateFailureReleasesClaimOnceAndAllowsFreshDispatch(t *testing.T) {
+	t.Parallel()
 	database, _, task, attempt := p18Fixture(t)
 	capacity := &fakeCapacity{}
 	runtime := &p18Runtime{createErr: k3s.ErrRejected}
@@ -89,6 +92,7 @@ func TestP18DefiniteCreateFailureReleasesClaimOnceAndAllowsFreshDispatch(t *test
 // teardown). Re-dispatching a released attempt is therefore refused before any
 // second worker is claimed or created; a new attempt is required.
 func TestP18RedispatchAfterRejectedCreateClaimsNoSecondWorker(t *testing.T) {
+	t.Parallel()
 	database, _, task, attempt := p18Fixture(t)
 	proxmox := &adapterRuntime{}
 	teardown := &adapterReleaseOps{}

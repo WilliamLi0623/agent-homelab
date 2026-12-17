@@ -227,6 +227,7 @@ func (f *createRecoveryFixture) cancel(t *testing.T) store.ExecutionMaintenance 
 }
 
 func TestProductionObservationRecoversOriginalCreateWithoutResubmission(t *testing.T) {
+	t.Parallel()
 	for _, drop := range []bool{false, true} {
 		t.Run(map[bool]string{false: "normal-control", true: "lost-ack"}[drop], func(t *testing.T) {
 			f := newCreateRecoveryFixture(t)
@@ -260,6 +261,7 @@ func TestProductionObservationRecoversOriginalCreateWithoutResubmission(t *testi
 	}
 }
 func TestProductionCancellationRecoversCreateWithoutStartingWorker(t *testing.T) {
+	t.Parallel()
 	f := newCreateRecoveryFixture(t)
 	f.dispatch(t, true)
 	f.restart(t)
@@ -285,6 +287,7 @@ func TestProductionCancellationRecoversCreateWithoutStartingWorker(t *testing.T)
 	}
 }
 func TestCancellationDuringCreateReadbackCannotStartWorker(t *testing.T) {
+	t.Parallel()
 	f := newCreateRecoveryFixture(t)
 	f.dispatch(t, true)
 	f.restart(t)
@@ -311,6 +314,7 @@ func TestCancellationDuringCreateReadbackCannotStartWorker(t *testing.T) {
 	}
 }
 func TestProductionCreateRecoveryRefusesUnattributedEvidence(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"absent", "malformed", "missing-operation", "foreign-operation", "foreign-spec", "foreign-route", "legacy-unknown"} {
 		for _, cancelled := range []bool{false, true} {
 			t.Run(mode+map[bool]string{false: "/observe", true: "/cancel"}[cancelled], func(t *testing.T) {

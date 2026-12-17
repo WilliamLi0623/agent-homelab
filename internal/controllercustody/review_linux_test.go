@@ -30,6 +30,7 @@ exec ` + quote(binary) + ` "$@"`
 }
 
 func TestRecoverInterruptedLocalImportPreservesEvidence(t *testing.T) {
+	t.Parallel()
 	binary, _, artifact, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, artifact)
 	for _, cut := range []string{"verify", "unbundle", "update-ref"} {
@@ -131,6 +132,7 @@ func snapshotFiles(t *testing.T, root string) map[string]string {
 // Audit finding 3: a key keeps at most one preserved interrupted import. The
 // first is charged in its own archive slot; later ones never take another.
 func TestInterruptedRecoveryReservesOnePreservedImportPerKey(t *testing.T) {
+	t.Parallel()
 	binary, _, artifact, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, artifact)
 	for _, slots := range []int64{1, 3} {
@@ -193,6 +195,7 @@ func TestInterruptedRecoveryReservesOnePreservedImportPerKey(t *testing.T) {
 }
 
 func TestCustodyUsesProtocolBranchGrammar(t *testing.T) {
+	t.Parallel()
 	binary, path, artifact, _ := bundleFixture(t)
 	for _, task := range []string{"task-1", "task."} {
 		t.Run(task, func(t *testing.T) {
@@ -237,6 +240,7 @@ func TestCustodyUsesProtocolBranchGrammar(t *testing.T) {
 }
 
 func TestRecoveryArchivePersistenceCuts(t *testing.T) {
+	t.Parallel()
 	binary, _, artifact, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, artifact)
 	for _, cut := range []string{"key:dir_synced", "recover:reservation_dir_synced", "recover:archive_dir_synced", "recover:source_dir_synced"} {
@@ -277,6 +281,7 @@ func TestRecoveryArchivePersistenceCuts(t *testing.T) {
 }
 
 func TestRecoverDoesNotRebuildCorruptPublishedRepository(t *testing.T) {
+	t.Parallel()
 	binary, _, artifact, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, artifact)
 	s := fixtureStore(t, binary)

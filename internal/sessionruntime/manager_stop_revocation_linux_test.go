@@ -14,6 +14,7 @@ import (
 )
 
 func TestManagerGenuineInstanceAdmissionStopResumeAuthorizesE5(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "manager-stop-proof.sqlite")
 	lock, err := sessionadmission.AcquireInstanceLock(path)

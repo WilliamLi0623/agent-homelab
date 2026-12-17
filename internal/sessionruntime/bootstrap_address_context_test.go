@@ -8,6 +8,7 @@ import (
 )
 
 func TestGuestAddressSettlePreservesCanceledCause(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	_, err := probeBootstrapGuestAddressUntilSettled(ctx, func(context.Context) (BootstrapGuestIPv4ProbeResult, error) {
@@ -20,6 +21,7 @@ func TestGuestAddressSettlePreservesCanceledCause(t *testing.T) {
 }
 
 func TestGuestAddressSettleBoundsSlowProbeContext(t *testing.T) {
+	t.Parallel()
 	restore := bootstrapGuestAddressSettleForTest(20*time.Millisecond, time.Millisecond)
 	defer restore()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -42,6 +44,7 @@ func TestGuestAddressSettleBoundsSlowProbeContext(t *testing.T) {
 }
 
 func TestGuestAddressSettleDoesNotProbeAlreadyCanceledContext(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	calls := 0

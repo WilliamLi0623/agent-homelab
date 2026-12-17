@@ -212,6 +212,7 @@ func TestLiveRepositorySelection(t *testing.T) {
 }
 
 func TestStartDoesNotDiscoverParentRepository(t *testing.T) {
+	t.Parallel()
 	s, c := startFixture(t, "exit 0\n")
 	c.Worktree = filepath.Join(c.Worktree, "ordinary-directory")
 	c.Request.Worktree = c.Worktree

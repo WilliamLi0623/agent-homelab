@@ -46,6 +46,7 @@ func setupSource(t *testing.T) (*Resolver, SourcePolicy, string, string) {
 }
 
 func TestResolveCanonicalRefAndCommit(t *testing.T) {
+	t.Parallel()
 	resolver, _, _, sha := setupSource(t)
 	for _, ref := range []string{"main", "refs/heads/main", "HEAD", sha} {
 		t.Run(ref, func(t *testing.T) {
@@ -65,6 +66,7 @@ func TestResolveCanonicalRefAndCommit(t *testing.T) {
 }
 
 func TestCheckoutUsesPinAfterBranchMoves(t *testing.T) {
+	t.Parallel()
 	resolver, _, repo, sha := setupSource(t)
 	pin, err := resolver.Resolve(context.Background(), "example/repository", "main")
 	if err != nil {
@@ -83,6 +85,7 @@ func TestCheckoutUsesPinAfterBranchMoves(t *testing.T) {
 }
 
 func TestDenyUnlistedRepositoryAndUnsafeSourcePolicy(t *testing.T) {
+	t.Parallel()
 	resolver, policy, _, _ := setupSource(t)
 	if _, err := resolver.Resolve(context.Background(), "not/allowed", "main"); err == nil {
 		t.Fatal("unlisted repository accepted")
@@ -109,6 +112,7 @@ func TestDenyUnlistedRepositoryAndUnsafeSourcePolicy(t *testing.T) {
 }
 
 func TestPinRejectsSourceDriftMissingObjectsAndNonCommits(t *testing.T) {
+	t.Parallel()
 	resolver, policy, repo, _ := setupSource(t)
 	pin, err := resolver.Resolve(context.Background(), "example/repository", "main")
 	if err != nil {
@@ -160,6 +164,7 @@ func TestResolveRejectsUnsafeRefsAndIgnoresAmbientGitConfiguration(t *testing.T)
 }
 
 func TestCheckoutRejectsExistingAndSymlinkPaths(t *testing.T) {
+	t.Parallel()
 	resolver, _, _, _ := setupSource(t)
 	pin, err := resolver.Resolve(context.Background(), "example/repository", "main")
 	if err != nil {
@@ -180,6 +185,7 @@ func TestCheckoutRejectsExistingAndSymlinkPaths(t *testing.T) {
 }
 
 func TestSHA256Repository(t *testing.T) {
+	t.Parallel()
 	_, policy, _, _ := setupSource(t)
 	root := t.TempDir()
 	repo := filepath.Join(root, "sha256.git")
@@ -209,6 +215,7 @@ func TestSHA256Repository(t *testing.T) {
 }
 
 func TestUnavailableApprovedCommitFailsClosedAfterRefMoves(t *testing.T) {
+	t.Parallel()
 	resolver, _, repo, sha := setupSource(t)
 	pin, err := resolver.Resolve(context.Background(), "example/repository", "main")
 	if err != nil {

@@ -18,6 +18,7 @@ func proxyCalls(calls []string, suffix string) int {
 }
 
 func TestOpenCoordinatorSendsInitialTurn(t *testing.T) {
+	t.Parallel()
 	f := newReviewControl(t)
 	if _, err := f.executor.Observe(context.Background(), f.attempt); err != nil {
 		t.Fatal(err)
@@ -29,6 +30,7 @@ func TestOpenCoordinatorSendsInitialTurn(t *testing.T) {
 }
 
 func TestPausedCoordinatorWithholdsInitialTurnWithoutState(t *testing.T) {
+	t.Parallel()
 	f := newReviewControl(t)
 	f.control.PauseIntake()
 	if !f.control.IntakePaused() {
@@ -54,6 +56,7 @@ func TestPausedCoordinatorWithholdsInitialTurnWithoutState(t *testing.T) {
 }
 
 func TestPausedCoordinatorKeepsObservingStartedAttempt(t *testing.T) {
+	t.Parallel()
 	f := newReviewControl(t)
 	ctx := context.Background()
 	if _, err := f.executor.Observe(ctx, f.attempt); err != nil {
@@ -75,6 +78,7 @@ func TestPausedCoordinatorKeepsObservingStartedAttempt(t *testing.T) {
 }
 
 func TestPausedCoordinatorStillCancels(t *testing.T) {
+	t.Parallel()
 	c, db, m, platform := stopFixture(t)
 	c.PauseIntake()
 	ctx := context.Background()

@@ -10,6 +10,7 @@ import (
 )
 
 func TestVerifyOpenedDescriptorSurvivesPathRebindingAndPreservesOffset(t *testing.T) {
+	t.Parallel()
 	binary, path, artifact, _ := bundleFixture(t)
 	file, err := os.Open(path)
 	if err != nil {
