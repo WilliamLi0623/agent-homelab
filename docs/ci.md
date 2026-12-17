@@ -25,7 +25,7 @@ status check that branch protection requires.
 | `go-build` | Go Build & Vet | `go build ./...`, `go vet ./...`, the ops/bridge/scorer packages under umask 077 | `change-scope` |
 | `go-unit` | Go Unit Suite (1-4/4) | `go test -p 4 -count=1` under umask 022, packages split into four measured shards | `change-scope` |
 | `go-race` | Go Race Suite (1-3/3) | `go test -race` for the same six packages across three shards | `change-scope` |
-| `offline-contracts` | Offline Contracts (1-6/6) | Go 1.27.5, then `scripts/run-python-contracts.py --group N`: the CI, provisioning, profile and recovery suites and the two offline site preflights | `change-scope` |
+| `offline-contracts` | Offline Contracts (1-6/6) | Go 1.27.5, then `go run ./cmd/contract-runner -group N`: the CI, provisioning, profile and recovery suites and the two offline site preflights | `change-scope` |
 | `merge-gate` | Merge Gate | Fails unless every job above succeeded, or the heavy jobs were skipped by a docs-only decision | all |
 
 At most 14 heavy jobs run at once (18 total job instances), which leaves room under the GitHub Free plan's 20
@@ -36,7 +36,7 @@ The Go test shards are explicit package lists in the workflow: shard 1 is
 `internal/sessionruntime`, and shard 3 runs every other package. A package
 added later always lands in shard 3. A listed package that no longer exists
 fails the shard instead of silently dropping tests. The Python groups are the
-`CI_GROUPS` table in `scripts/run-python-contracts.py`; the runner refuses to
+`CIGroups` table in `internal/contractrunner/inventory.go`; the runner refuses to
 start unless the groups list every contract task exactly once.
 
 Every `go test` command has an explicit `-timeout` (Go's default is 10
@@ -235,8 +235,8 @@ bash scripts/check-ci-runner-policy.sh
 go build ./... && go vet ./...
 go test ./... -count=1
 python3 -m venv .venv && .venv/bin/pip install --require-hashes -r tests/requirements.txt
-.venv/bin/python scripts/run-python-contracts.py            # all groups
-.venv/bin/python scripts/run-python-contracts.py --group 2  # one group
+go run ./cmd/contract-runner -python .venv/bin/python            # all groups
+go run ./cmd/contract-runner -python .venv/bin/python -group 2   # one group
 npm --prefix ui ci --no-audit --no-fund && npm --prefix ui test -- --run && npm --prefix ui run build
 bash scripts/check-public-hygiene.sh
 bash scripts/test-check-scripts.sh
@@ -255,7 +255,7 @@ The Python contracts need Linux (`/proc` and pidfd support), `ssh-keygen`,
 | `offline-contracts` | Python 3 with `venv`; Go 1.27.5 (group 4 builds Go binaries in `test_reproducible` and `test_worker_image`); `git`, `bash`, `flock`, `openssl`, `ssh`, `timeout` | runner image; `actions/setup-go` in every group |
 
 The policy requires that every job which runs `go build`, `go vet`, `go test`,
-`go run`, `go list` or `scripts/run-python-contracts.py` installs Go 1.27.5
+`go run` or `go list` installs Go 1.27.5
 with `actions/setup-go` before that step. Together with `GOTOOLCHAIN=local`,
 a job therefore never uses the Go that the runner image happens to ship, and
 fails instead of silently downloading another toolchain.
@@ -268,7 +268,7 @@ environment):
 ```sh
 env -i HOME="$HOME" TMPDIR=/tmp LANG=C.UTF-8 GOTOOLCHAIN=local GOFLAGS=-mod=readonly \
   PATH=/path/to/go1.27.5/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-  bash -c 'umask 022; .venv/bin/python scripts/run-python-contracts.py --group 4'
+  bash -c 'umask 022; go run ./cmd/contract-runner -python .venv/bin/python -group 4'
 ```
 
 With Go removed from that `PATH`, or with another Go release in its place,
