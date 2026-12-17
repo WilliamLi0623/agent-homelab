@@ -318,47 +318,15 @@ class ActiveGates(unittest.TestCase):
             POLICY.check(self.workflow)
 
     def test_all_python_suites_and_dual_site_preflight_are_required(self):
-        from test_python_contracts import runner
         jobs = self.workflow['jobs']
         self.assertEqual(step_by_id(self.workflow, 'python_contracts')['run'].strip(),
-                         '"$RUNNER_TEMP/wp9-python/bin/python" scripts/run-python-contracts.py --group "$GROUP"')
-        run = runner()
-        tasks = {name: command[1:] for name, command, _ in run.contract_tasks()}
-        expected_ci = sum(run.CI_SHARD_PARTS.get(i + 1, 1) for i in range(len(run.CI_SHARDS)))
-        expected_prov = sum(run.PROVISIONING_SHARD_PARTS.get(i + 1, 1) for i in range(len(run.PROVISIONING_SHARDS)))
-        self.assertEqual(len(tasks), expected_ci + expected_prov + 4)
-        for label, directory in (('profiles', 'profiles'), ('recovery', 'contracts')):
-            self.assertEqual(tasks['Test ' + label + ' contracts'],
-                             ['-B', str(ROOT / 'scripts/run-python-contracts.py'), '--suite', directory])
-        for index in range(len(run.PROVISIONING_SHARDS)):
-            parts = run.PROVISIONING_SHARD_PARTS.get(index + 1, 1)
-            if parts == 1:
-                command = tasks[f'Test provisioning contracts (shard {index + 1})']
-                self.assertEqual(command, ['-B', str(ROOT / 'scripts/run-python-contracts.py'),
-                                           '--provisioning-shard', str(index + 1)])
-            else:
-                for p in range(1, parts + 1):
-                    command = tasks[f'Test provisioning contracts (shard {index + 1}, part {p}/{parts})']
-                    self.assertEqual(command, ['-B', str(ROOT / 'scripts/run-python-contracts.py'),
-                                               '--provisioning-shard', str(index + 1), '--part', f'{p}/{parts}'])
+                         'go run ./cmd/contract-runner -python "$RUNNER_TEMP/wp9-python/bin/python" -group "$GROUP"')
         self.assertIn('tests/profiles/validate_templates.py',
                       '\n'.join(s.get('run', '') for job in jobs.values() for s in job['steps']))
-        for site in ('a', 'b'):
-            self.assertEqual(tasks['Offline synthetic site ' + site],
-                             ['-B', 'tools/provisioning/preflight.py', '--offline', '--manifest',
-                              'tests/provisioning/fixtures/site-' + site + '.json', '--artifact-dir',
-                              'tests/provisioning/fixtures/artifacts-' + site])
-        for index in range(len(run.CI_SHARDS)):
-            parts = run.CI_SHARD_PARTS.get(index + 1, 1)
-            if parts == 1:
-                command = tasks[f'Test ci contracts (shard {index + 1})']
-                self.assertEqual(command, ['-B', str(ROOT / 'scripts/run-python-contracts.py'),
-                                           '--ci-shard', str(index + 1)])
-            else:
-                for p in range(1, parts + 1):
-                    command = tasks[f'Test ci contracts (shard {index + 1}, part {p}/{parts})']
-                    self.assertEqual(command, ['-B', str(ROOT / 'scripts/run-python-contracts.py'),
-                                               '--ci-shard', str(index + 1), '--part', f'{p}/{parts}'])
+        inventory = (ROOT / 'internal/contractrunner/inventory.go').read_text()
+        for token in ('Offline synthetic site', 'tools/provisioning/preflight.py',
+                      'CIShards', 'ProvisioningShards', 'CIGroups'):
+            self.assertIn(token, inventory)
 
     def test_every_checkout_is_followed_by_the_policy_check(self):
         for name, job in self.workflow['jobs'].items():

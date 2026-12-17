@@ -76,7 +76,7 @@ bash scripts/check-public-hygiene.sh
 執行 Python 契約測試（請先安裝 [`tests/requirements.txt`](tests/requirements.txt) 中的相依套件；完整執行需要數分鐘）：
 
 ```sh
-python3 -B scripts/run-python-contracts.py
+go run ./cmd/contract-runner
 ```
 
 修改 `scripts/` 底下的檔案時，另需執行 `bash scripts/test-check-scripts.sh`。[原始碼初始設定指南](docs/development/bootstrap.md)說明了先決條件、離線模組快取與暫存目錄的設定。

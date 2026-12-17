@@ -731,7 +731,7 @@ jobs:
         env:
           GROUP: '${{ matrix.group }}'
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        run: '"$RUNNER_TEMP/wp9-python/bin/python" scripts/run-python-contracts.py --group "$GROUP"'
+        run: 'go run ./cmd/contract-runner -python "$RUNNER_TEMP/wp9-python/bin/python" -group "$GROUP"'
     strategy:
       fail-fast: false
       matrix:

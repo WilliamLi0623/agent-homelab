@@ -76,7 +76,7 @@ bash scripts/check-public-hygiene.sh
 Python の契約テストを実行します（先に [`tests/requirements.txt`](tests/requirements.txt) をインストールしてください。全体の実行には数分かかります）。
 
 ```sh
-python3 -B scripts/run-python-contracts.py
+go run ./cmd/contract-runner
 ```
 
 `scripts/` 配下を変更した場合は、`bash scripts/test-check-scripts.sh` も実行してください。前提条件、オフライン用のモジュールキャッシュ、一時ディレクトリの設定については[ソースのブートストラップガイド](docs/development/bootstrap.md)をご覧ください。
