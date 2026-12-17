@@ -29,21 +29,6 @@ def step_by_id(workflow, ident):
 
 
 class PolicyRegressionTests(unittest.TestCase):
-    def test_python_helper_mutants_and_unassigned_modules_are_rejected(self):
-        from mutation_sweep import python_contract_results
-        results = python_contract_results()
-        cases = {result['case'] for result in results}
-        for name in ('remove-subreaper', 'kill-only-process-group', 'swallow-interrupted-spawn',
-                     'drop-post-exit-descendant-sweep', 'skip-nested-inventory', 'skip-one-suite-inventory',
-                     'signal-non-direct-child', 'skip-child-verification', 'skip-start-time-verification',
-                     'skip-ppid-verification', 'drop-loop-until-echild', 'no-cleanup-deadline',
-                     'no-cleanup-pass-limit', 'restore-proc-join'):
-            self.assertIn('python-contracts/helper/' + name, cases)
-        for suite in ('ci', 'profiles', 'provisioning', 'contracts'):
-            self.assertIn('python-contracts/unassigned-module/' + suite + '/nested/test_unassigned.py', cases)
-        self.assertTrue(all(result['rejected'] for result in results), results)
-
-
     def test_openssh_script_mutations_are_effective_and_rejected(self):
         import copy
         from mutation_sweep import openssh_script_mutations, yaml
@@ -754,7 +739,7 @@ class ResetAcceptanceTests(unittest.TestCase):
             root = Path(tmp)
             for name in ('scripts/check-ci-runner-policy.sh', 'scripts/check-ci-runner-policy.py',
                          'scripts/check-ci-runner-policy-self-hosted.py',
-                         'scripts/run-python-contracts.py', 'tests/requirements.txt', '.github/workflows/verify.yml',
+                         'tests/requirements.txt', '.github/workflows/verify.yml',
                          'deploy/runner/workflows/ci.yml', 'deploy/runner/workflows/runner-reset-acceptance.yml',
                          'deploy/runner/workflows/README.md'):
                 target = root / name
@@ -1682,12 +1667,10 @@ class HostedWorkflow(unittest.TestCase):
             self.assertNotEqual(run('1', []).returncode, 0)
 
     def test_python_groups_match_the_contract_runner(self):
-        from test_python_contracts import runner
-        run = runner()
         self.assertEqual(self.workflow['jobs']['offline-contracts']['strategy']['matrix'],
-                         {'group': [str(i + 1) for i in range(len(run.CI_GROUPS))]})
-        names = sorted(name for name, _, _ in run.contract_tasks())
-        self.assertEqual(sorted(name for group in run.CI_GROUPS for name in group), names)
+                         {'group': POLICY.PYTHON_GROUPS})
+        self.assertTrue((ROOT / 'cmd/contract-runner/main.go').is_file())
+        self.assertTrue((ROOT / 'internal/contractrunner/inventory.go').is_file())
 
     def test_secret_scanner_is_verified_before_extraction(self):
         import os

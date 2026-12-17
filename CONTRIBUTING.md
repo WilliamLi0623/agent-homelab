@@ -26,7 +26,7 @@ tool use, account isolation or installation readiness.
    git diff --check
    bash scripts/check-public-hygiene.sh
    python3 -m venv .venv && .venv/bin/pip install --require-hashes -r tests/requirements.txt
-   .venv/bin/python -B scripts/run-python-contracts.py
+   go run ./cmd/contract-runner -python .venv/bin/python
    ```
 
    The contract tests need the packages pinned in `tests/requirements.txt`; CI

@@ -76,7 +76,7 @@ bash scripts/check-public-hygiene.sh
 运行 Python 契约测试（需先安装 [`tests/requirements.txt`](tests/requirements.txt) 中的依赖；完整运行需要几分钟）：
 
 ```sh
-python3 -B scripts/run-python-contracts.py
+go run ./cmd/contract-runner
 ```
 
 修改 `scripts/` 下的文件时，还需运行 `bash scripts/test-check-scripts.sh`。[源码引导指南](docs/development/bootstrap.md)介绍了前置条件、离线模块缓存和临时目录的设置。

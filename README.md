@@ -112,7 +112,7 @@ Run the Python contract tests (install
 several minutes):
 
 ```sh
-python3 -B scripts/run-python-contracts.py
+go run ./cmd/contract-runner
 ```
 
 Changes under `scripts/` also run `bash scripts/test-check-scripts.sh`. The
