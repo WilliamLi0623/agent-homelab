@@ -23,6 +23,7 @@ func operationFixture(t *testing.T, attemptID string) (*Store, string) {
 }
 
 func TestBeginExecutionCreateIsExclusivePerAttempt(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	database, task := operationFixture(t, "attempt-create")
 	const callers = 8
@@ -60,6 +61,7 @@ func TestBeginExecutionCreateIsExclusivePerAttempt(t *testing.T) {
 }
 
 func TestBeginExecutionCreateRefusesAnAttemptThatIsNotTheTasks(t *testing.T) {
+	t.Parallel()
 	database, _ := operationFixture(t, "attempt-foreign")
 	if _, _, err := database.BeginExecutionCreate(context.Background(), "another-task", "attempt-foreign", "k3s", "job"); !errors.Is(err, ErrAttemptNotFound) {
 		t.Fatalf("BeginExecutionCreate() = %v, want ErrAttemptNotFound", err)
@@ -67,6 +69,7 @@ func TestBeginExecutionCreateRefusesAnAttemptThatIsNotTheTasks(t *testing.T) {
 }
 
 func TestExecutionOperationIsAcquiredOnceAndResolvedByItsIdentity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	database, task := operationFixture(t, "attempt-op")
 	if _, _, err := database.RecordExecutionHandle(ctx, task, "attempt-op", "k3s", "job-op", "RUNNING"); err != nil {
@@ -118,6 +121,7 @@ func TestExecutionOperationIsAcquiredOnceAndResolvedByItsIdentity(t *testing.T) 
 }
 
 func TestAbandonExecutionCreateActsOnlyOnItsOwnCreateIntent(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	database, task := operationFixture(t, "attempt-abandon")
 	handle, _, err := database.BeginExecutionCreate(ctx, task, "attempt-abandon", "k3s", "job-abandon")
@@ -147,6 +151,7 @@ func TestAbandonExecutionCreateActsOnlyOnItsOwnCreateIntent(t *testing.T) {
 }
 
 func TestBindExecutionOperationTargetKeepsTheOperationUnresolved(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	database, task := operationFixture(t, "attempt-bind")
 	handle, _, err := database.BeginExecutionCreate(ctx, task, "attempt-bind", "k3s", "unknown:attempt-bind")
@@ -166,6 +171,7 @@ func TestBindExecutionOperationTargetKeepsTheOperationUnresolved(t *testing.T) {
 }
 
 func TestBeginExecutionReleaseIsTheExclusiveAdmissionOfTheAttempt(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	database, task := operationFixture(t, "attempt-release")
 	if _, _, err := database.RecordExecutionHandle(ctx, task, "attempt-release", "k3s", "job-release", "RUNNING"); err != nil {
@@ -201,6 +207,7 @@ func TestBeginExecutionReleaseIsTheExclusiveAdmissionOfTheAttempt(t *testing.T) 
 }
 
 func TestBeginExecutionReleaseIsRefusedByAnUnresolvedOperation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	database, task := operationFixture(t, "attempt-busy")
 	if _, _, err := database.RecordExecutionHandle(ctx, task, "attempt-busy", "k3s", "job-busy", "RUNNING"); err != nil {
@@ -215,6 +222,7 @@ func TestBeginExecutionReleaseIsRefusedByAnUnresolvedOperation(t *testing.T) {
 }
 
 func TestBeginExecutionReleaseExcludesACreationUnderAPlaceholder(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	database, task := operationFixture(t, "attempt-placeholder")
 	admission, err := database.BeginExecutionRelease(ctx, task, "attempt-placeholder")
@@ -242,6 +250,7 @@ func TestBeginExecutionReleaseExcludesACreationUnderAPlaceholder(t *testing.T) {
 }
 
 func TestBeginExecutionReleaseHasNothingToCoordinateForAnUnknownAttempt(t *testing.T) {
+	t.Parallel()
 	database := newTestStore(t)
 	admission, err := database.BeginExecutionRelease(context.Background(), "task", "attempt-never-created")
 	if err != nil || admission.Held {
@@ -250,6 +259,7 @@ func TestBeginExecutionReleaseHasNothingToCoordinateForAnUnknownAttempt(t *testi
 }
 
 func TestReleaseAdmissionAndProgressWaitForConcurrentWriter(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"admission", "progress"} {
 		t.Run(kind, func(t *testing.T) {
 			db, spec := protocolFixture(t)
@@ -306,6 +316,7 @@ func TestReleaseAdmissionAndProgressWaitForConcurrentWriter(t *testing.T) {
 // Terminal tasks separately refuse fresh external effects, including a FAILED
 // task that previously happened to be used as an unrelated row fixture.
 func TestTerminalTaskCannotAcquireFreshExecutionOrCapacity(t *testing.T) {
+	t.Parallel()
 	for _, state := range []domain.TaskState{domain.TaskSucceeded, domain.TaskFailed, domain.TaskBlocked, domain.TaskCancelled} {
 		t.Run(string(state), func(t *testing.T) {
 			db, task := operationFixture(t, "terminal-attempt")

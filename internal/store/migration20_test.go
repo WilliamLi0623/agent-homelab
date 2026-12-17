@@ -70,6 +70,7 @@ const (
 )
 
 func TestMigration20RegisteredWithItsGuards(t *testing.T) {
+	t.Parallel()
 	s, err := Open(filepath.Join(t.TempDir(), "guards.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -88,6 +89,7 @@ func TestMigration20RegisteredWithItsGuards(t *testing.T) {
 }
 
 func TestMigration20UpgradesARealSchema19DatabaseAndKeepsItsRows(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "upgrade-19.sqlite")
 	raw := buildSchema19Database(t, path)
@@ -178,6 +180,7 @@ func TestMigration20UpgradesARealSchema19DatabaseAndKeepsItsRows(t *testing.T) {
 }
 
 func TestMigration20FailsAtomicallyOnAConflictingObject(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "conflict-19.sqlite")
 	raw := buildSchema19Database(t, path)
 	if _, err := raw.Exec(insertConfirmation, "kept-nonce"); err != nil {
@@ -224,6 +227,7 @@ func TestMigration20FailsAtomicallyOnAConflictingObject(t *testing.T) {
 }
 
 func TestMigration20RefusesRawMutationOfConsumedRecoveryRows(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name      string
 		statement string
@@ -279,6 +283,7 @@ func TestMigration20RefusesRawMutationOfConsumedRecoveryRows(t *testing.T) {
 }
 
 func TestMigration20AllowsOrdinaryAppendsAndKeepsNonceSingleUse(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	for _, statement := range []struct{ query, arg string }{{insertConfirmation, "n-1"}, {insertConfirmation, "n-2"}, {insertReceipt, "r-1"}, {insertReceipt, "r-2"}, {insertOtherEvent, "e-1"}} {
@@ -331,6 +336,7 @@ func sortedKeys(m map[string]bool) []string {
 // therefore no evidence of whether a cancellation or a delivery was lost. It
 // must stay unresolved: no writer of the conditional API reopens it.
 func TestMigration20LegacyUnknownHandlesStayUnresolved(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "legacy-unknown-19.sqlite")
 	raw := buildSchema19Database(t, path)

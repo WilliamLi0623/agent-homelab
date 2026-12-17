@@ -11,6 +11,7 @@ import (
 )
 
 func TestReconcileUnknownAttemptRecordsTerminalOutcome(t *testing.T) {
+	t.Parallel()
 	database := newTestStore(t)
 	task := failedTask(t, database, "task-1")
 	insertAttempt(t, database, "attempt-1", task.ID, 1, domain.AttemptUnknown)
@@ -33,6 +34,7 @@ func TestReconcileUnknownAttemptRecordsTerminalOutcome(t *testing.T) {
 }
 
 func TestRetryRejectsUnknownLatestAttemptUntilReconciled(t *testing.T) {
+	t.Parallel()
 	database := newTestStore(t)
 	task := failedTask(t, database, "task-1")
 	insertAttempt(t, database, "attempt-1", task.ID, 1, domain.AttemptUnknown)
@@ -83,6 +85,7 @@ func insertAttempt(t *testing.T, database *Store, id, taskID string, number int,
 }
 
 func TestReconcileUnknownAttemptAtomicOnAuditFailure(t *testing.T) {
+	t.Parallel()
 	database := newTestStore(t)
 	task := failedTask(t, database, "task-1")
 	insertAttempt(t, database, "attempt-1", task.ID, 1, domain.AttemptUnknown)

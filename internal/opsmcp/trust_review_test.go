@@ -30,6 +30,7 @@ func requireTrustRefusal(t *testing.T, err error, env map[string]string) {
 // Reconstruct the reviewer's writable-parent probe, with a valid control so a
 // different startup refusal cannot masquerade as coverage of this defect.
 func TestReviewerRefusesWritableTrustParent(t *testing.T) {
+	t.Parallel()
 	for _, input := range reviewTrustInputs {
 		for _, mode := range []os.FileMode{0777, 0770, 0722} {
 			t.Run(input+"/"+mode.String(), func(t *testing.T) {
@@ -58,6 +59,7 @@ func TestReviewerRefusesWritableTrustParent(t *testing.T) {
 }
 
 func TestReviewKnownHostsEnvironmentExpansion(t *testing.T) {
+	t.Parallel()
 	for _, input := range reviewTrustInputs {
 		for index, name := range []string{"${LANG}", "$LANG", "~", "~user", "%h", "%d", "%%"} {
 			t.Run(fmt.Sprintf("%s/form-%d", input, index), func(t *testing.T) {
@@ -140,6 +142,7 @@ func TestReviewActualSSHCommandPathExpansion(t *testing.T) {
 }
 
 func TestReviewTrustReplacementBeforeUse(t *testing.T) {
+	t.Parallel()
 	for _, input := range reviewTrustInputs {
 		for _, mutation := range []string{"same-bytes-inode", "symlink", "in-place", "ancestor"} {
 			t.Run(input+"/"+mutation, func(t *testing.T) {
@@ -221,6 +224,7 @@ func TestReviewTrustReplacementBeforeUse(t *testing.T) {
 }
 
 func TestReviewSnapshotChangesRefuseSSH(t *testing.T) {
+	t.Parallel()
 	for _, mutation := range []string{"identity-inode", "known-content", "directory-inode", "directory-mode"} {
 		t.Run(mutation, func(t *testing.T) {
 			env := trustEnv(t)
@@ -290,6 +294,7 @@ func TestReviewSnapshotChangesRefuseSSH(t *testing.T) {
 }
 
 func TestReviewCAMalformedPrefix(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"invalid-valid", "valid-invalid", "invalid-only", "nested-begin"} {
 		t.Run(kind, func(t *testing.T) {
 			env := trustEnv(t)
@@ -313,6 +318,7 @@ func TestReviewCAMalformedPrefix(t *testing.T) {
 }
 
 func TestReviewerRefusesCustodyUnderJournalRoot(t *testing.T) {
+	t.Parallel()
 	for _, input := range []string{"STATE_PATH", "AUDIT_PATH"} {
 		t.Run(input, func(t *testing.T) {
 			env := trustEnv(t)

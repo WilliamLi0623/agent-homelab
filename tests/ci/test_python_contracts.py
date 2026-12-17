@@ -868,7 +868,7 @@ change(-1)
         run = runner()
         self.assertEqual(run.MAX_PROCESSES, 6)
         with mock.patch.dict(os.environ, {'HOMELAB_CI_SHARD': '1'}):
-            self.assertEqual(hardening.contract_pool_size(), 2)
+            self.assertEqual(hardening.contract_pool_size(), 4)
             self.assertEqual(hardening.contract_pool_size(1), 1)
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(hardening.contract_pool_size(), 4)
@@ -878,10 +878,11 @@ change(-1)
                 if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == 'Pool':
                     pooled.add(path.stem)
                     size = call.args[0] if call.args else next(k.value for k in call.keywords if k.arg == 'processes')
-                    self.assertIn(ast.unparse(size), ('contract_pool_size()', 'hardening.contract_pool_size(1)'))
-        self.assertEqual(pooled, {'test_runner_hardening', 'test_runner_admission', 'test_runner_identity_mutations'})
+                    self.assertIn(ast.unparse(size), ('contract_pool_size()', 'hardening.contract_pool_size()', 'hardening.contract_pool_size(1)'))
+        four_slot = {'test_runner_hardening', 'test_runner_admission'}
+        self.assertEqual(pooled, four_slot | {'test_runner_identity_mutations'})
         for group, slots in zip(run.CI_SHARDS, run.CI_SLOTS):
-            self.assertEqual(slots, 2 if 'test_runner_hardening' in group else 1)
+            self.assertEqual(slots, 4 if any(name in four_slot for name in group) else 1)
 
     def test_child_refuses_empty_or_unimportable_modules(self):
         run = runner()

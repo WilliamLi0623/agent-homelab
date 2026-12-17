@@ -14,6 +14,7 @@ import (
 )
 
 func TestRoutingStateIsMonotonicAndIdempotent(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	ctx := context.Background()
 
@@ -45,6 +46,7 @@ func TestRoutingStateIsMonotonicAndIdempotent(t *testing.T) {
 }
 
 func TestRoutingStateRejectsInvalidModeAndFirstReadIsAbsent(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	ctx := context.Background()
 	if _, err := s.GetRoutingState(ctx); !errors.Is(err, ErrRoutingStateNotFound) {
@@ -56,6 +58,7 @@ func TestRoutingStateRejectsInvalidModeAndFirstReadIsAbsent(t *testing.T) {
 }
 
 func TestRoutingStateReadValidatesPersistedEvidence(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	ctx := context.Background()
 	for _, tc := range []struct {
@@ -85,6 +88,7 @@ func TestRoutingStateReadValidatesPersistedEvidence(t *testing.T) {
 }
 
 func TestRoutingStateConcurrentUpdatesKeepHighestGeneration(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	ctx := context.Background()
 	const workers = 12
@@ -121,6 +125,7 @@ func TestRoutingStateConcurrentUpdatesKeepHighestGeneration(t *testing.T) {
 }
 
 func TestStartAttemptWithRoutePersistsAtomicImmutableSnapshot(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	task := domain.NewTask("task-route", "owner/repo", "main", "objective", "idem-route")
 	if _, _, err := s.CreateTask(context.Background(), task); err != nil {
@@ -150,6 +155,7 @@ func TestStartAttemptWithRoutePersistsAtomicImmutableSnapshot(t *testing.T) {
 }
 
 func TestStartAttemptWithInvalidRouteDoesNotCreateAttempt(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	task := domain.NewTask("task-invalid-route", "owner/repo", "main", "objective", "idem-invalid-route")
 	if _, _, err := s.CreateTask(context.Background(), task); err != nil {
@@ -170,6 +176,7 @@ func TestStartAttemptWithInvalidRouteDoesNotCreateAttempt(t *testing.T) {
 }
 
 func TestLegacyAttemptHasNoFabricatedRoute(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	task := domain.NewTask("task-legacy-route", "owner/repo", "main", "objective", "idem-legacy-route")
 	if _, _, err := s.CreateTask(context.Background(), task); err != nil {
@@ -185,6 +192,7 @@ func TestLegacyAttemptHasNoFabricatedRoute(t *testing.T) {
 }
 
 func TestRetryTaskWithRoutePersistsNewImmutableSnapshot(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	task := failedTask(t, s, "task-retry-route")
 	insertAttempt(t, s, "attempt-retry-route", task.ID, 1, domain.AttemptExecutionFailed)
@@ -206,6 +214,7 @@ func TestRetryTaskWithRoutePersistsNewImmutableSnapshot(t *testing.T) {
 }
 
 func TestMigrationV6PreservesV5Data(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "v5.sqlite")
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {

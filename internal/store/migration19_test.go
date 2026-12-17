@@ -19,6 +19,7 @@ func openRawSQLite(t *testing.T, path string) (*sql.DB, error) {
 }
 
 func TestMigration19ConfirmationLedgerRegistered(t *testing.T) {
+	t.Parallel()
 	s, err := Open(filepath.Join(t.TempDir(), "recovery-nonce.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -44,6 +45,7 @@ func assertMigrationAppliedAndLatest(t *testing.T, s *Store, version int) {
 }
 
 func TestMigration19UpgradesFrom18AndFailsClosed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "upgrade-18.sqlite")
 	db, err := openRawSQLite(t, path)
@@ -88,6 +90,7 @@ func TestMigration19UpgradesFrom18AndFailsClosed(t *testing.T) {
 }
 
 func TestMigration19ConflictingTableFailsClosed(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "conflict-18.sqlite")
 	db, err := openRawSQLite(t, path)
 	if err != nil {

@@ -39,9 +39,9 @@ CI_SHARDS = (
     ('test_runner_runnerfix',),
     ('test_runner_runnerfix_mixed',),
 )
-# Hardening reserves two executing workers; the other fixture pools use one
-# worker in shard mode. Protocol fixture subprocesses are not additional suites.
-CI_SLOTS = (1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+# Dedicated pool-bearing modules reserve four executing workers; single-worker
+# modules reserve one. Protocol fixture subprocesses are not additional suites.
+CI_SLOTS = (1, 1, 4, 4, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
 PROVISIONING_SHARDS = (
     ('test_dual_site_cli',),
     ('test_worker_image',),
@@ -63,20 +63,20 @@ MAX_CLEANUP_PASSES = 256
 # groups: each long fixture pool leads its own group; every task is listed
 # exactly once; with --group, validate_groups refuses a missing or duplicate name.
 CI_GROUPS = (
-    ('Test ci contracts (shard 4)',
-     'Test ci contracts (shard 12)', 'Test ci contracts (shard 13)', 'Test ci contracts (shard 18)'),
-    ('Test ci contracts (shard 7)', 'Test provisioning contracts (shard 5)',
-     'Test ci contracts (shard 14)', 'Test ci contracts (shard 15)', 'Test ci contracts (shard 17)'),
-    ('Test ci contracts (shard 3)', 'Test provisioning contracts (shard 4)',
-     'Test ci contracts (shard 9)', 'Test ci contracts (shard 11)', 'Test ci contracts (shard 16)'),
-    ('Test ci contracts (shard 2)', 'Test ci contracts (shard 20)',
-     'Test provisioning contracts (shard 1)', 'Test ci contracts (shard 19)', 'Offline synthetic site a'),
-    ('Test ci contracts (shard 1)', 'Test ci contracts (shard 6)',
-     'Test provisioning contracts (shard 2)', 'Test provisioning contracts (shard 6)',
+    ('Test ci contracts (shard 4)', 'Test ci contracts (shard 10)',
+     'Test ci contracts (shard 12)', 'Test ci contracts (shard 13)', 'Test ci contracts (shard 18)',
+     'Test provisioning contracts (shard 2)'),
+    ('Test ci contracts (shard 7)', 'Test ci contracts (shard 9)',
+     'Test ci contracts (shard 14)', 'Test ci contracts (shard 15)', 'Test ci contracts (shard 17)',
+     'Test provisioning contracts (shard 5)'),
+    ('Test ci contracts (shard 3)', 'Test ci contracts (shard 11)', 'Test ci contracts (shard 16)',
+     'Test provisioning contracts (shard 3)'),
+    ('Test provisioning contracts (shard 1)', 'Test ci contracts (shard 2)',
+     'Test ci contracts (shard 19)', 'Offline synthetic site a'),
+    ('Test provisioning contracts (shard 6)', 'Test ci contracts (shard 1)', 'Test ci contracts (shard 6)',
      'Test profiles contracts', 'Offline synthetic site b'),
-    ('Test ci contracts (shard 5)', 'Test provisioning contracts (shard 3)',
-     'Test ci contracts (shard 10)', 'Test ci contracts (shard 8)', 'Test ci contracts (shard 21)',
-     'Test recovery contracts'),
+    ('Test ci contracts (shard 5)', 'Test ci contracts (shard 20)', 'Test ci contracts (shard 8)',
+     'Test ci contracts (shard 21)', 'Test provisioning contracts (shard 4)', 'Test recovery contracts'),
 )
 
 
@@ -97,7 +97,7 @@ def validate_partition(root):
         if (not discovered or any(count != 1 for count in Counter(modules).values())
                 or set(modules) != discovered):
             raise ValueError(f'{suite} inventory must cover every test module exactly once')
-    if len(CI_SHARDS) != len(CI_SLOTS) or any(n not in (1, 2) for n in CI_SLOTS):
+    if len(CI_SHARDS) != len(CI_SLOTS) or any(n not in (1, 2, 4) for n in CI_SLOTS):
         raise ValueError('CI shard slot inventory is invalid')
 
 

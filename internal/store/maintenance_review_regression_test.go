@@ -31,6 +31,7 @@ func reopenMaintenanceStore(t *testing.T, db *Store) *Store {
 }
 
 func TestReviewColdMaintenanceCannotReconcileUnknownAttempt(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{"cancel", "preparation_failure"} {
 		for _, state := range []domain.AttemptState{domain.AttemptUnknown, domain.AttemptCreated} {
 			t.Run(action+"/"+string(state), func(t *testing.T) {
@@ -91,6 +92,7 @@ func TestReviewColdMaintenanceCannotReconcileUnknownAttempt(t *testing.T) {
 }
 
 func TestReviewCancellationPreservesUnfinishedLegacyRelease(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{ReleaseStepDrain, ReleaseStepStop, ReleaseStepCordon, ReleaseStepNone, "NONE_UNKNOWN"} {
 		t.Run(step, func(t *testing.T) {
 			ctx := context.Background()
@@ -146,6 +148,7 @@ func TestReviewCancellationPreservesUnfinishedLegacyRelease(t *testing.T) {
 }
 
 func TestReviewMaintenanceReceiptSurvivesRowidReplacement(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{"delete", "insert_replace", "update_rowid_replace", "update_rowid", "same_rowid"} {
 		t.Run(action, func(t *testing.T) {
 			ctx := context.Background()
@@ -194,6 +197,7 @@ func stopProof(req wp.StopRequest) wp.StopReceipt {
 }
 
 func TestReviewMaintenanceRejectsUnattributedStopEvidence(t *testing.T) {
+	t.Parallel()
 	for _, field := range []string{"operation", "revision", "task", "attempt", "pod", "matching"} {
 		t.Run(field, func(t *testing.T) {
 			ctx := context.Background()
@@ -249,6 +253,7 @@ func TestReviewMaintenanceRejectsUnattributedStopEvidence(t *testing.T) {
 }
 
 func TestReviewMaintenanceBindingIsImmutableAfterProof(t *testing.T) {
+	t.Parallel()
 	for _, stage := range []string{"requested", "submitted", "proved"} {
 		for _, field := range []string{"task", "attempt", "spec", "key", "job", "pod", "matching"} {
 			t.Run(stage+"/"+field, func(t *testing.T) {
@@ -303,6 +308,7 @@ func TestReviewMaintenanceBindingIsImmutableAfterProof(t *testing.T) {
 }
 
 func TestReviewMaintenanceCompletesOnlyMissingPins(t *testing.T) {
+	t.Parallel()
 	for _, proof := range []string{"stop", "absence"} {
 		t.Run(proof, func(t *testing.T) {
 			ctx := context.Background()
@@ -355,6 +361,7 @@ func TestReviewMaintenanceCompletesOnlyMissingPins(t *testing.T) {
 }
 
 func TestReviewUnknownMaintenanceNeedsAttributedReadback(t *testing.T) {
+	t.Parallel()
 	for _, proof := range []string{"never_started", "stop", "absence"} {
 		t.Run(proof, func(t *testing.T) {
 			ctx := context.Background()

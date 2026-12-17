@@ -8,6 +8,7 @@ import (
 )
 
 func TestPublicSessionWritersInsertRevisionOneAndLinkEpochWithRevisionCAS(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, err := Open(filepath.Join(t.TempDir(), "session-revisions.sqlite"))
 	if err != nil {

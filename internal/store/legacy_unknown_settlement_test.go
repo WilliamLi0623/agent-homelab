@@ -156,6 +156,7 @@ var sheetOutcomes = map[string]string{
 var sheetOrder = []string{"R1", "R2", "R3", "E10", "E8", "E9", "E1", "E2", "E3", "E4", "E5", "E6", "E7", "C2", "C1", "C3", "C4", "C5"}
 
 func TestLegacySettlementSheetOrderSettlesAll18RowsRecordOnly(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, path, ids := openLegacySheet(t)
 	var version int
@@ -256,6 +257,7 @@ func TestLegacySettlementSheetOrderSettlesAll18RowsRecordOnly(t *testing.T) {
 }
 
 func TestLegacySettlementRefusalsWriteNothing(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	type tc struct {
 		name  string
@@ -402,6 +404,7 @@ func TestLegacySettlementRefusalsWriteNothing(t *testing.T) {
 }
 
 func TestLegacySettlementReusedNonceAfterCommitIsRefused(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, _, ids := openLegacySheet(t)
 	if _, err := s.SettleLegacyUnknown(ctx, legacyRequest(legacyRow(t, s, ids["E1"]), LegacyOutcomeExecutionFailed, nonceFor("once"))); err != nil {
@@ -417,6 +420,7 @@ func TestLegacySettlementReusedNonceAfterCommitIsRefused(t *testing.T) {
 }
 
 func TestLegacySettlementLostReplyIsSettledByReadBack(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, path, ids := openLegacySheet(t)
 	request := legacyRequest(legacyRow(t, s, ids["R1"]), LegacyOutcomeReleaseObserved, nonceFor("lost"))
@@ -452,6 +456,7 @@ func TestLegacySettlementLostReplyIsSettledByReadBack(t *testing.T) {
 }
 
 func TestLegacySettlementFailedCommitLeavesNonceUnconsumed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, _, ids := openLegacySheet(t)
 	request := legacyRequest(legacyRow(t, s, ids["E1"]), LegacyOutcomeExecutionFailed, nonceFor("crash"))
@@ -481,6 +486,7 @@ func TestLegacySettlementFailedCommitLeavesNonceUnconsumed(t *testing.T) {
 }
 
 func TestLegacySettlementConcurrentSubmissionsSettleOnce(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, _, ids := openLegacySheet(t)
 	row := legacyRow(t, s, ids["R1"])
@@ -537,6 +543,7 @@ func holdWriterLock(t *testing.T, path string) (*sql.Conn, func(commit bool)) {
 }
 
 func TestLegacySettlementWaitsForConcurrentWriterAndRereadsTheRow(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, changes := range []bool{false, true} {
 		t.Run(map[bool]string{false: "writer-leaves-row", true: "writer-changes-row"}[changes], func(t *testing.T) {

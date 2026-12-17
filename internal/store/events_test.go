@@ -10,6 +10,7 @@ import (
 )
 
 func TestListTaskEventsAfterReturnsOnlyEventsAfterCursor(t *testing.T) {
+	t.Parallel()
 	database, err := Open(filepath.Join(t.TempDir(), "controller.sqlite"))
 	if err != nil {
 		t.Fatalf("Open() error = %v", err)
@@ -38,6 +39,7 @@ func TestListTaskEventsAfterReturnsOnlyEventsAfterCursor(t *testing.T) {
 }
 
 func TestListTaskEventsAfterRejectsUnknownCursor(t *testing.T) {
+	t.Parallel()
 	database, err := Open(filepath.Join(t.TempDir(), "controller.sqlite"))
 	if err != nil {
 		t.Fatalf("Open() error = %v", err)

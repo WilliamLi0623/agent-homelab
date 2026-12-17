@@ -58,6 +58,7 @@ func (f *attemptSSH) GetRun(ctx context.Context, id string) (RunRecord, error) {
 
 // B1: real worker deletion removes the SSH endpoint, but custody survives.
 func TestAttemptSettledDestroyedWorkerCanAdvance(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, f, p, cfg := attemptFixture(t)
 	worker, err := s.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:1:create"})
@@ -106,6 +107,7 @@ func TestAttemptSettledDestroyedWorkerCanAdvance(t *testing.T) {
 }
 
 func TestAttemptSettlementPersistedBeforeLostDestroy(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, f, base, cfg := attemptFixture(t)
 	p := &recoveryPlatform{fakeProxmox: base, lost: "destroy"}
@@ -148,6 +150,7 @@ func TestAttemptSettlementPersistedBeforeLostDestroy(t *testing.T) {
 }
 
 func TestAttemptCustodyReceiptRefusals(t *testing.T) {
+	t.Parallel()
 	for _, variant := range []string{"missing", "wrong-run", "invalid-reference", "save-failed"} {
 		t.Run(variant, func(t *testing.T) {
 			ctx := context.Background()
@@ -190,6 +193,7 @@ func TestAttemptCustodyReceiptRefusals(t *testing.T) {
 }
 
 func TestAttemptPersistedEvidenceValidation(t *testing.T) {
+	t.Parallel()
 	for _, variant := range []string{"terminal-running", "terminal-foreign", "custody-foreign", "custody-without-terminal", "worker-foreign"} {
 		t.Run(variant, func(t *testing.T) {
 			ctx := context.Background()
@@ -234,6 +238,7 @@ func TestAttemptPersistedEvidenceValidation(t *testing.T) {
 // B2 and the delayed-readback gap: historical creates are immutable receipts,
 // including when their VMID is already assigned to the next attempt.
 func TestAttemptDelayedCreateAfterDestruction(t *testing.T) {
+	t.Parallel()
 	for _, withRun := range []bool{true} {
 		for _, afterNext := range []bool{false, true} {
 			for _, readback := range []bool{false, true} {
@@ -301,6 +306,7 @@ func TestAttemptDelayedCreateAfterDestruction(t *testing.T) {
 }
 
 func TestAttemptDestroyRequiresDurableSettlement(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"running", "terminal-without-custody", "custody-error", "unknown"} {
 		t.Run(state, func(t *testing.T) {
 			ctx := context.Background()
@@ -359,6 +365,7 @@ func attemptStart(t *testing.T, s *Server, r StartRunRequest) RunRecord {
 	return rec
 }
 func TestAttemptRequeueSameIdentityAcrossRestart(t *testing.T) {
+	t.Parallel()
 	s, f, p, cfg := attemptFixture(t)
 	req := attemptRequest("c1", 1, "worker-1")
 	prepareBoundStart(t, s, req)
@@ -388,6 +395,7 @@ func TestAttemptRequeueSameIdentityAcrossRestart(t *testing.T) {
 	}
 }
 func TestAttemptCannotEscapeUnsettled(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"unknown", "running", "terminal-without-custody", "custody-without-terminal", "custody-error"} {
 		t.Run(state, func(t *testing.T) {
 			s, f, p, cfg := attemptFixture(t)
@@ -449,6 +457,7 @@ func TestAttemptCannotEscapeUnsettled(t *testing.T) {
 	}
 }
 func TestAttemptPostSettlementAndLateReplies(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, f, p, cfg := attemptFixture(t)
 	first := attemptRequest("c1", 1, "worker-1")
@@ -505,6 +514,7 @@ func TestAttemptPostSettlementAndLateReplies(t *testing.T) {
 	}
 }
 func TestAttemptSequenceAndLegacyRefusal(t *testing.T) {
+	t.Parallel()
 	for _, key := range []string{"c1:start", "c1:attempt:0:start", "c1:attempt:01:start", "c1:attempt:+1:start", "c1:attempt:1:start:again", "c1:attempt:1:attempt:1:start", "c2:attempt:1:start", "c1:attempt:999999999999999999999:start", "c1:attempt:2:start"} {
 		t.Run(key, func(t *testing.T) {
 			s, f, _, _ := attemptFixture(t)
@@ -539,6 +549,7 @@ func TestAttemptSequenceAndLegacyRefusal(t *testing.T) {
 	}
 }
 func TestAttemptWorkerOwnershipAndReuseRefusal(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, f, p, cfg := attemptFixture(t)
 	create := CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:1:create"}
@@ -571,6 +582,7 @@ func TestAttemptWorkerOwnershipAndReuseRefusal(t *testing.T) {
 	}
 }
 func TestAttemptCompetingLeasesAcrossServers(t *testing.T) {
+	t.Parallel()
 	s, f, p, cfg := attemptFixture(t)
 	prepareBoundStart(t, s, attemptRequest("c0", 1, "worker-1"))
 	second := attemptRequest("c1", 1, "worker-2")
@@ -602,6 +614,7 @@ func TestAttemptCompetingLeasesAcrossServers(t *testing.T) {
 	}
 }
 func TestAttemptExplicitUnsupportedOptions(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"reuse_worker", "switch_harness"} {
 		s, f, p, _ := attemptFixture(t)
 		for _, tool := range []string{name, "start_run", "create_worker"} {
@@ -616,6 +629,7 @@ func TestAttemptExplicitUnsupportedOptions(t *testing.T) {
 	}
 }
 func TestAttemptProductionCustodyUnavailable(t *testing.T) {
+	t.Parallel()
 	// Even a full terminal fake without the custody interface must fail closed.
 	s, f, p, cfg := attemptFixture(t)
 	first := attemptRequest("c1", 1, "worker-1")
@@ -656,6 +670,7 @@ func TestAttemptProductionCustodyUnavailable(t *testing.T) {
 }
 
 func TestAttemptToolKeyExactlyOnce(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := attemptFixture(t)
 	args := `{"host":"worker-1","harness":"codex","repo":"/work/example","base_ref":"main","objective_file":"objective.md","card_id":"c1","idempotency_key":"c1:attempt:1:start","idempotency_key":"c1:attempt:1:start"}`
 	if _, err := s.CallTool(context.Background(), "start_run", json.RawMessage(args)); err == nil || f.startCalls != 0 {
@@ -663,6 +678,7 @@ func TestAttemptToolKeyExactlyOnce(t *testing.T) {
 	}
 }
 func TestAttemptJournalNumberMustMatchKey(t *testing.T) {
+	t.Parallel()
 	s, f, p, cfg := attemptFixture(t)
 	req := attemptRequest("c1", 1, "worker-1")
 	attemptStart(t, s, req)
@@ -682,6 +698,7 @@ func TestAttemptJournalNumberMustMatchKey(t *testing.T) {
 	}
 }
 func TestAttemptUnknownCreateBlocksReplacement(t *testing.T) {
+	t.Parallel()
 	s, f, p, cfg := attemptFixture(t)
 	spare := attemptRequest("c2", 1, "worker-1")
 	prepareBoundStart(t, s, spare)
@@ -708,6 +725,7 @@ func (p staleAttemptCreate) CreateGuest(ctx context.Context, req CreateWorkerReq
 	return rec, err
 }
 func TestAttemptCreateRejectsWrongAttemptReply(t *testing.T) {
+	t.Parallel()
 	p := staleAttemptCreate{newFakeProxmox()}
 	cfg := testConfig(t)
 	s := NewServer(p, newFakeSSH(), cfg, NullAudit())
@@ -720,6 +738,7 @@ func TestAttemptCreateRejectsWrongAttemptReply(t *testing.T) {
 	}
 }
 func TestAttemptInRunHarnessSwitchNamesV1Refusal(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := attemptFixture(t)
 	req := attemptRequest("c1", 1, "worker-1")
 	attemptStart(t, s, req)

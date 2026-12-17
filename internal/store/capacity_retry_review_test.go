@@ -62,6 +62,7 @@ func (r *reviewCapacityRuntime) Destroy(_ context.Context, vmid int) error {
 }
 
 func TestReviewCapacityRetryAfterDefiniteRefusal(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"occupied", "collision", "refusal", "unknown", "success"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()

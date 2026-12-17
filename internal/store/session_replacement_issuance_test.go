@@ -94,6 +94,7 @@ func createTestReplacement(t *testing.T, s *Store, bindingID string, sourceVMID,
 // 1. open: open clone on an INTENT row in target_reserved, revision+1, phase = clone_requested,
 // issuance fields set, issued revision = new revision. Also verify DB row matches.
 func TestReplacementIssuance_Open(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_open_rep.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -149,6 +150,7 @@ func TestReplacementIssuance_Open(t *testing.T) {
 // 2. stale expectation: stale revision, phase, state, target_vmid, or already open issuance gives
 // ErrIssuanceConflict and writes nothing (compare row before and after).
 func TestReplacementIssuance_ConflictStaleExpectAndOpenIssuance(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_conflict_rep.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -272,6 +274,7 @@ func TestReplacementIssuance_ConflictStaleExpectAndOpenIssuance(t *testing.T) {
 
 // 3. RecordReplacementTaskUPID sets UPID once; a second record, or wrong op ID, conflicts. Row unchanged.
 func TestReplacementIssuance_RecordUPID(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_record_upid_rep.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -341,6 +344,7 @@ func TestReplacementIssuance_RecordUPID(t *testing.T) {
 //   - S0 settlement with succeeded and with rejected.
 //   - Invalid evidence combinations give ErrIssuanceInvalid before any SQL.
 func TestReplacementIssuance_SettleS1AndS0(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_settle_s1_s0_rep.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -528,6 +532,7 @@ func TestReplacementIssuance_SettleS1AndS0(t *testing.T) {
 
 // 5. UPID consumed once across binding and replacement issuances: the ledger UNIQUE is shared.
 func TestReplacementIssuance_UniqueUPIDAcrossBindingAndReplacement(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_shared_upid_rep.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -623,6 +628,7 @@ func TestReplacementIssuance_UniqueUPIDAcrossBindingAndReplacement(t *testing.T)
 
 // 6. handoff atomicity: force the second UPDATE to fail and show first issuance is still open and ledger has no row.
 func TestReplacementIssuance_HandoffAndAtomicity(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_handoff_rep.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -801,6 +807,7 @@ func TestReplacementIssuance_HandoffAndAtomicity(t *testing.T) {
 
 // 7. phase never moves backwards (database refuses / Go code refuses).
 func TestReplacementIssuance_PhaseNeverMovesBackwards(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_phase_backward_rep.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -892,6 +899,7 @@ func TestReplacementIssuance_PhaseNeverMovesBackwards(t *testing.T) {
 // 8. Complete only after a succeeded final issuance (database refuses completing from an open or failed one:
 // replacement phase advances only through a settled request).
 func TestReplacementIssuance_CompleteOnlyAfterSucceededFinalIssuance(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_complete_final_rep.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -986,6 +994,7 @@ func TestReplacementIssuance_CompleteOnlyAfterSucceededFinalIssuance(t *testing.
 // with succeeded outcome. Settling on clone_requested or move_requested with Complete: replacementComplete(true) returns
 // ErrIssuanceInvalid, leaving the row and the ledger unchanged.
 func TestReplacementIssuance_CompleteRefusedOnNonFinalIssuance(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_comp_non_final.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -1119,6 +1128,7 @@ func TestReplacementIssuance_CompleteRefusedOnNonFinalIssuance(t *testing.T) {
 // OpenReplacementIssuance sets phase_target_vmid to Expect.VMID; a mismatched TargetVMID is rejected
 // with ErrIssuanceInvalid. The settled destroy ledger row carries the source VMID.
 func TestReplacementIssuance_DestroySourceVMID(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_destroy_source_vmid.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -1249,6 +1259,7 @@ func TestReplacementIssuance_DestroySourceVMID(t *testing.T) {
 // 9. quarantine: a quarantined replacement (foreign_write = 1, set through a pre-17 style write)
 // returns ErrIssuanceQuarantined on open.
 func TestReplacementIssuance_Quarantine(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_quarantine_rep.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -1449,6 +1460,7 @@ func TestReplacementIssuance_ConcurrencyAndWriteLockUpFront(t *testing.T) {
 // h. second completion for the same generation (a binding-keyed ledger row exists after the first)
 // i. happy path!
 func TestReplacementIssuance_StartReplacedGeneration(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_start_rep.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -1811,6 +1823,7 @@ func TestReplacementIssuance_StartReplacedGeneration(t *testing.T) {
 // (4) the ledger row of the settled destroy has VMID 4111;
 // (5) opening a clone when target_vmid is not set is refused.
 func TestReplacementIssuance_P1a_ConflationFix(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Now().UTC()
 
@@ -2042,6 +2055,7 @@ func TestReplacementIssuance_P1a_ConflationFix(t *testing.T) {
 // destroy with Complete: replacementComplete(true) and outcome succeeded completes the row;
 // destroy with outcome failed or rejected plus Complete: replacementComplete(true) is refused.
 func TestReplacementIssuance_P1b_CompleteRefusal(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Now().UTC()
 
@@ -2331,6 +2345,7 @@ func TestReplacementIssuance_P1b_CompleteRefusal(t *testing.T) {
 // settling or handing off an open clone cannot advance the phase to move_requested (or open move).
 // Both settle-only and handoff must refuse with ErrIssuanceInvalid and leave row and ledger unchanged.
 func TestReplacementIssuance_Chain_P1c_CloneCannotAdvancePhase(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Now().UTC()
 
@@ -2436,6 +2451,7 @@ func TestReplacementIssuance_Chain_P1c_CloneCannotAdvancePhase(t *testing.T) {
 // TestReplacementIssuance_Chain_P1d_RejectedCannotAuthorizeNext tests P1-d:
 // open clone, settle with S0 rejected, hand off to config in clone_requested is refused.
 func TestReplacementIssuance_Chain_P1d_RejectedCannotAuthorizeNext(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_p1d.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -2494,6 +2510,7 @@ func TestReplacementIssuance_Chain_P1d_RejectedCannotAuthorizeNext(t *testing.T)
 // - opening a second config after a succeeded config is refused;
 // - attach without a succeeded move is refused.
 func TestReplacementIssuance_Chain_LaterKindRequiresPrecedingSucceeded(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Now().UTC()
 
@@ -2619,6 +2636,7 @@ func TestReplacementIssuance_Chain_LaterKindRequiresPrecedingSucceeded(t *testin
 // move, attach, destroy with Complete: replacementComplete(true).
 // Also tests the chain where no attach is needed (move succeeded advances to destroy_requested).
 func TestReplacementIssuance_Chain_FullHappyChain(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Now().UTC()
 
@@ -2930,6 +2948,7 @@ func TestReplacementIssuance_Chain_FullHappyChain(t *testing.T) {
 // and a retry opens move again only through the rule 1 check (the preceding kind for move is none,
 // so it is the first kind: allowed when no succeeded move row exists yet).
 func TestReplacementIssuance_Chain_RetryRejectedMove(t *testing.T) {
+	t.Parallel()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_retry_move.sqlite"))
 	defer s.Close()
 	ctx := context.Background()
@@ -2988,6 +3007,7 @@ func TestReplacementIssuance_Chain_RetryRejectedMove(t *testing.T) {
 
 // TestReplacementIssuance_Chain_HelperTable is a table-driven unit test of the chain helpers.
 func TestReplacementIssuance_Chain_HelperTable(t *testing.T) {
+	t.Parallel()
 	// 1. replacementPhaseChains definitions
 	t.Run("chain_table_entries", func(t *testing.T) {
 		// clone_requested
@@ -3196,6 +3216,7 @@ func TestReplacementIssuance_Chain_HelperTable(t *testing.T) {
 // Tests for WP-01B-T3b round 6: final settlement must advance phase or complete row (no stranding).
 
 func TestReplacementIssuance_FinalSettlement_StrandedSequences(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// 1. Sequence 1 (codex-b finding 1):
@@ -3406,6 +3427,7 @@ func TestReplacementIssuance_FinalSettlement_StrandedSequences(t *testing.T) {
 }
 
 func TestReplacementIssuance_FinalSettlement_TableDriven(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	type testCase struct {
@@ -3705,6 +3727,7 @@ func TestReplacementIssuance_FinalSettlement_TableDriven(t *testing.T) {
 }
 
 func TestReplacementIssuance_FinalSettlement_FullHappyChain(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("full_chain_with_attach", func(t *testing.T) {
@@ -3878,6 +3901,7 @@ func TestReplacementIssuance_FinalSettlement_FullHappyChain(t *testing.T) {
 // TestReplacementIssuance_FinalSettlement_ExhaustiveWalk verifies the invariant:
 // "no open issuance and the last ledger row succeeded and final implies the row advanced or completed"
 func TestReplacementIssuance_FinalSettlement_ExhaustiveWalk(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "walk.sqlite"))
 

@@ -716,22 +716,39 @@ class Policy(unittest.TestCase):
     def test_every_planted_defect_is_found(self):
         caught = []
         with tempfile.TemporaryDirectory() as tmp:
-            for index, (label, relative, old, new) in enumerate(PLANTED):
+            root = Path(tmp) / "tree"
+            shutil.copytree(ANSIBLE, root / "deploy/ansible", ignore=shutil.ignore_patterns(".collections", ".venv"))
+            for label, relative, old, new in PLANTED:
                 with self.subTest(defect=label):
-                    root = Path(tmp) / str(index)
-                    shutil.copytree(ANSIBLE, root / "deploy/ansible", ignore=shutil.ignore_patterns(".collections", ".venv"))
                     target = root / "deploy/ansible" / relative
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    text = target.read_text() if target.exists() else ""
-                    if old is None:
-                        text += new
-                    else:
-                        self.assertIn(old, text, "planted defect no longer applies")
-                        text = text.replace(old, new, 1)
-                    target.write_text(text)
-                    found = ansible_policy.findings(root)
-                    self.assertTrue(any(EXPECTED[label] in f for f in found), (label, found))
-                    caught.append(label)
+                    existed = target.exists()
+                    original = target.read_bytes() if existed else None
+                    created_dirs = []
+                    parent = target.parent
+                    while not parent.exists():
+                        created_dirs.append(parent)
+                        parent = parent.parent
+                    try:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        text = original.decode("utf-8") if existed else ""
+                        if old is None:
+                            text += new
+                        else:
+                            self.assertIn(old, text, "planted defect no longer applies")
+                            text = text.replace(old, new, 1)
+                        target.write_text(text, encoding="utf-8")
+                        found = ansible_policy.findings(root)
+                        self.assertTrue(any(EXPECTED[label] in f for f in found), (label, found))
+                        caught.append(label)
+                    finally:
+                        if existed:
+                            target.write_bytes(original)
+                        else:
+                            if target.exists():
+                                target.unlink()
+                            for d in created_dirs:
+                                if d.exists():
+                                    d.rmdir()
         self.assertEqual(len(caught), len(PLANTED))
         self.assertEqual(set(EXPECTED), {label for label, *_ in PLANTED})
         self.assertGreaterEqual(len(PLANTED), 123)

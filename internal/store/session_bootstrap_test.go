@@ -12,6 +12,7 @@ import (
 )
 
 func TestSessionBootstrapHelperVerificationPrecedesArtifact(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newBootstrapTestStore(t, filepath.Join(t.TempDir(), "bootstrap.sqlite"), "bootstrap-generation-1")
 	helper := SessionBootstrapStage("helper_verified")
@@ -62,6 +63,7 @@ func TestSessionBootstrapHelperVerificationPrecedesArtifact(t *testing.T) {
 }
 
 func TestSessionBootstrapHelperUnknownClaimSurvivesReopenWithoutReclaim(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "bootstrap.sqlite")
 	s := newBootstrapTestStore(t, path, "bootstrap-generation-1")
@@ -98,6 +100,7 @@ func TestSessionBootstrapHelperUnknownClaimSurvivesReopenWithoutReclaim(t *testi
 }
 
 func TestSessionBootstrapMigration13PreservesHistoricalArtifactWithoutHelperEvidence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "bootstrap-v12.sqlite")
 	legacy, err := openPreBootstrapStore(t, path)
@@ -185,6 +188,7 @@ func TestSessionBootstrapMigration13PreservesHistoricalArtifactWithoutHelperEvid
 }
 
 func TestSessionBootstrapPersistsOrderedStagesAcrossReopen(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "bootstrap.sqlite")
 	s := newBootstrapTestStore(t, path, "bootstrap-generation-1")
@@ -235,6 +239,7 @@ func TestSessionBootstrapPersistsOrderedStagesAcrossReopen(t *testing.T) {
 }
 
 func TestSessionBootstrapV12AddsImageBackupStageAndPreservesCompletedEvidence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "bootstrap-v11.sqlite")
 	legacy, err := openPreBootstrapStore(t, path)
@@ -288,6 +293,7 @@ func TestSessionBootstrapV12AddsImageBackupStageAndPreservesCompletedEvidence(t 
 }
 
 func TestSessionBootstrapBeginNeverReplaysExistingIntentUnknownOrComplete(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name   string
@@ -322,6 +328,7 @@ func TestSessionBootstrapBeginNeverReplaysExistingIntentUnknownOrComplete(t *tes
 }
 
 func TestSessionBootstrapConcurrentBeginHasOneWinner(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "bootstrap.sqlite")
 	left := newBootstrapTestStore(t, path, "bootstrap-generation-1")
@@ -365,6 +372,7 @@ func TestSessionBootstrapConcurrentBeginHasOneWinner(t *testing.T) {
 }
 
 func TestSessionBootstrapUsesGenerationCASAndKeepsReplacedEvidence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newBootstrapTestStore(t, filepath.Join(t.TempDir(), "bootstrap.sqlite"), "bootstrap-generation-1")
 	if _, claimed, err := s.BeginSessionBootstrapStage(ctx, "binding-1", "bootstrap-generation-1", SessionBootstrapIsolation); err != nil || !claimed {
@@ -415,6 +423,7 @@ func TestSessionBootstrapUsesGenerationCASAndKeepsReplacedEvidence(t *testing.T)
 }
 
 func TestSessionBootstrapRejectsInvalidStageDigestAndStatus(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newBootstrapTestStore(t, filepath.Join(t.TempDir(), "bootstrap.sqlite"), "bootstrap-generation-1")
 	if _, _, err := s.BeginSessionBootstrapStage(ctx, "binding-1", "bootstrap-generation-1", "account_provisioned"); !errors.Is(err, ErrSessionBootstrapInvalid) {
@@ -437,6 +446,7 @@ func TestSessionBootstrapRejectsInvalidStageDigestAndStatus(t *testing.T) {
 }
 
 func TestSessionBootstrapRawSQLRejectsEvidenceOnNoncompleteRows(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, tc := range []struct {
 		status   SessionBootstrapStatus
@@ -466,6 +476,7 @@ func TestSessionBootstrapRawSQLRejectsEvidenceOnNoncompleteRows(t *testing.T) {
 }
 
 func TestSessionBootstrapRawSQLCannotRewriteDowngradeOrDeleteCompleteEvidence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	mutations := []struct {
 		name string
@@ -496,6 +507,7 @@ func TestSessionBootstrapRawSQLCannotRewriteDowngradeOrDeleteCompleteEvidence(t 
 }
 
 func TestSessionBootstrapReplaceCannotEraseCompletedEvidenceAcrossRecursiveTriggerModes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, mode := range []struct {
 		name  string
@@ -558,6 +570,7 @@ func TestSessionBootstrapReplaceCannotEraseCompletedEvidenceAcrossRecursiveTrigg
 }
 
 func TestSessionBootstrapRejectsMissingDeletedAndWrongGenerationBinding(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newBootstrapTestStore(t, filepath.Join(t.TempDir(), "bootstrap.sqlite"), "bootstrap-generation-1")
 	for _, tc := range []struct {
@@ -590,6 +603,7 @@ func TestSessionBootstrapRejectsMissingDeletedAndWrongGenerationBinding(t *testi
 }
 
 func TestSessionBootstrapMigrationPreservesExistingRuntimeBinding(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "pre-bootstrap.sqlite")
 	db, err := openPreBootstrapStore(t, path)
@@ -614,6 +628,7 @@ func TestSessionBootstrapMigrationPreservesExistingRuntimeBinding(t *testing.T) 
 }
 
 func TestSessionBootstrapV10MigrationScrubsNoncompleteEvidenceAndPreservesCompletion(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "bootstrap-v9.sqlite")
 	legacy, err := openPreBootstrapStore(t, path)

@@ -9,6 +9,7 @@ import (
 )
 
 func TestTaskIdentityInvariantPreservesOpenIssuance(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "identity.sqlite"))
 	defer s.Close()

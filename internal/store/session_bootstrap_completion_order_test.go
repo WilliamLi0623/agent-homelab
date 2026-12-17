@@ -8,6 +8,7 @@ import (
 )
 
 func TestBootstrapCompletionRejectsMissingHelperPredecessor(t *testing.T) {
+	t.Parallel()
 	for _, status := range []SessionBootstrapStatus{SessionBootstrapIntent, SessionBootstrapUnknown} {
 		t.Run(string(status), func(t *testing.T) {
 			ctx := context.Background()

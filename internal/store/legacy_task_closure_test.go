@@ -88,6 +88,7 @@ func taskAndAttemptStates(t *testing.T, s *Store, task string) (string, []string
 }
 
 func TestLegacyTaskClosureClosesAllThirteenSheetTasks(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, path, ids := openLegacySheet(t)
 	settleSheet(t, s, ids)
@@ -208,6 +209,7 @@ func TestLegacyTaskClosureClosesAllThirteenSheetTasks(t *testing.T) {
 }
 
 func TestLegacyTaskClosureRefusalsWriteNothing(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	type tc struct {
 		name   string
@@ -329,6 +331,7 @@ func TestLegacyTaskClosureRefusalsWriteNothing(t *testing.T) {
 }
 
 func TestLegacyTaskClosureListingMarksUnfencedTasks(t *testing.T) {
+	t.Parallel()
 	s, _, ids := openLegacySheet(t)
 	settleSheet(t, s, ids)
 	if _, err := s.db.Exec(`INSERT INTO capacity_nodes(id,vmid,generation,task_id,attempt_id,priority,state,created_at) VALUES ('claim-c3',3011,'gen-new',?,?,1,'CLAIMED','2026-12-01T00:00:00Z')`, ids["C3-task"], ids["C3-attempt"]); err != nil {
@@ -347,6 +350,7 @@ func TestLegacyTaskClosureListingMarksUnfencedTasks(t *testing.T) {
 }
 
 func TestLegacyTaskClosureReusedNonceAfterCommitIsRefused(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, _, ids := openLegacySheet(t)
 	settleSheet(t, s, ids)
@@ -363,6 +367,7 @@ func TestLegacyTaskClosureReusedNonceAfterCommitIsRefused(t *testing.T) {
 }
 
 func TestLegacyTaskClosureLostReplyIsSettledByReadBack(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, path, ids := openLegacySheet(t)
 	settleSheet(t, s, ids)
@@ -395,6 +400,7 @@ func TestLegacyTaskClosureLostReplyIsSettledByReadBack(t *testing.T) {
 }
 
 func TestLegacyTaskClosureFailedCommitLeavesNonceUnconsumed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, _, ids := openLegacySheet(t)
 	settleSheet(t, s, ids)
@@ -421,6 +427,7 @@ func TestLegacyTaskClosureFailedCommitLeavesNonceUnconsumed(t *testing.T) {
 }
 
 func TestLegacyTaskClosureConcurrentSubmissionsCloseOnce(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, _, ids := openLegacySheet(t)
 	settleSheet(t, s, ids)

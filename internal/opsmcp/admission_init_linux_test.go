@@ -10,6 +10,7 @@ import (
 )
 
 func TestX2InitializationDirectoryOwnership(t *testing.T) {
+	t.Parallel()
 	st := syscall.Stat_t{Mode: syscall.S_IFDIR | 0700, Uid: uint32(os.Geteuid())}
 	if !initializationDirectoryStat(st) {
 		t.Fatal("service-owned private directory refused")
@@ -25,6 +26,7 @@ func TestX2InitializationDirectoryOwnership(t *testing.T) {
 }
 
 func TestX2InitializationPinsDirectory(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	dir := filepath.Join(root, "ops")
 	if err := os.Mkdir(dir, 0700); err != nil {

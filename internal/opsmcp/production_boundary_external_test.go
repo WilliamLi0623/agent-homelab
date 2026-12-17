@@ -25,6 +25,7 @@ func (c forgedContext) Value(any) any { return c.proof }
 
 // This external package cannot name any private authorization or transport type.
 func TestX5ExportedProductionMethodsRefuse(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	env := testfixture.TrustFiles(t, "worker.example.invalid")
 	for k, v := range map[string]string{
@@ -109,6 +110,7 @@ func TestX5ExportedProductionMethodsRefuse(t *testing.T) {
 }
 
 func TestX5ForgedContextCannotClaimServerLock(t *testing.T) {
+	t.Parallel()
 	cfg := opsmcp.Config{StatePath: filepath.Join(t.TempDir(), "absent-journal.json")}
 	server := opsmcp.NewServer(nil, &opsmcp.ForcedSSH{}, cfg, nil)
 	_, err := server.GetRun(forgedContext{context.Background(), server}, "forged-run")

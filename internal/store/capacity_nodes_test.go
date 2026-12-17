@@ -24,6 +24,7 @@ func capacityRequest(task, attempt, generation string, priority int) CapacityCla
 }
 
 func TestClaimCapacitySkipsReservedVMIDAndChoosesLowestFree(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	claim, created, err := s.ClaimCapacity(context.Background(), capacityRequest("task-1", "attempt-1", "gen-1", 10))
 	if err != nil || !created {
@@ -45,6 +46,7 @@ func TestClaimCapacitySkipsReservedVMIDAndChoosesLowestFree(t *testing.T) {
 }
 
 func TestClaimCapacityExcludesObservedExternalVMID(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	claim, created, err := s.ClaimCapacityExcluding(context.Background(), capacityRequest("task-1", "attempt-1", "gen-1", 10), map[int]struct{}{3000: {}})
 	if err != nil || !created {
@@ -56,6 +58,7 @@ func TestClaimCapacityExcludesObservedExternalVMID(t *testing.T) {
 }
 
 func TestClaimCapacityIsIdempotentAcrossRestartAndPreservesGeneration(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "capacity.sqlite")
 	s, err := Open(dbPath)
 	if err != nil {
@@ -83,6 +86,7 @@ func TestClaimCapacityIsIdempotentAcrossRestartAndPreservesGeneration(t *testing
 }
 
 func TestClaimCapacityRejectsMismatchedExistingAttempt(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	_, _, err := s.ClaimCapacity(context.Background(), capacityRequest("task-1", "attempt-1", "gen-1", 10))
 	if err != nil {
@@ -95,6 +99,7 @@ func TestClaimCapacityRejectsMismatchedExistingAttempt(t *testing.T) {
 }
 
 func TestClaimCapacityDifferentAttemptsNeverShareVMID(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	const n = 20
 	claims := make(chan CapacityClaim, n)
@@ -131,6 +136,7 @@ func TestClaimCapacityDifferentAttemptsNeverShareVMID(t *testing.T) {
 }
 
 func TestClaimCapacitySameAttemptConcurrentIsIdempotent(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	const n = 12
 	claims := make(chan CapacityClaim, n)
@@ -167,6 +173,7 @@ func TestClaimCapacitySameAttemptConcurrentIsIdempotent(t *testing.T) {
 }
 
 func TestClaimCapacityFailsClosedForInvalidInput(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	for _, request := range []CapacityClaimRequest{
 		{TaskID: "task", AttemptID: "attempt", Generation: "gen", Priority: 0},
@@ -180,6 +187,7 @@ func TestClaimCapacityFailsClosedForInvalidInput(t *testing.T) {
 }
 
 func TestCustomReservedVMIDsAlwaysIncludeTemplate(t *testing.T) {
+	t.Parallel()
 	s, err := OpenWithCapacityConfig(filepath.Join(t.TempDir(), "capacity.sqlite"), CapacityConfig{ReservedVMIDs: []int{3000}})
 	if err != nil {
 		t.Fatal(err)
@@ -204,6 +212,7 @@ func TestCustomReservedVMIDsAlwaysIncludeTemplate(t *testing.T) {
 }
 
 func TestStoredCapacityClaimValidationIsFailClosed(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	invalid := []struct {
 		name                                            string
@@ -231,6 +240,7 @@ func TestStoredCapacityClaimValidationIsFailClosed(t *testing.T) {
 }
 
 func TestFreshAndOldSchemaMigrationsAreCompatible(t *testing.T) {
+	t.Parallel()
 	freshPath := filepath.Join(t.TempDir(), "fresh.sqlite")
 	fresh, err := Open(freshPath)
 	if err != nil {
@@ -273,6 +283,7 @@ func TestFreshAndOldSchemaMigrationsAreCompatible(t *testing.T) {
 }
 
 func TestSQLiteCapacityUsesBusyTimeout(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	var timeout int
 	if err := s.db.QueryRow("PRAGMA busy_timeout").Scan(&timeout); err != nil {
@@ -284,6 +295,7 @@ func TestSQLiteCapacityUsesBusyTimeout(t *testing.T) {
 }
 
 func TestClaimCapacityDifferentIndependentStoresRetryUniqueVMIDs(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "capacity.sqlite")
 	left, err := Open(path)
 	if err != nil {
@@ -327,6 +339,7 @@ func TestClaimCapacityDifferentIndependentStoresRetryUniqueVMIDs(t *testing.T) {
 }
 
 func TestClaimCapacitySameAttemptIndependentStoresReturnsWinner(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "capacity.sqlite")
 	left, err := Open(path)
 	if err != nil {

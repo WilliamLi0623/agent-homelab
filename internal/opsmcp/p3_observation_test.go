@@ -8,6 +8,7 @@ import (
 )
 
 func TestX4AmbiguousEventRemainsUnknown(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"running", "finished", "failed", "cancelled"} {
 		e := P3EventObservation{State: state, OutcomeUncertain: true, Quiescent: true}
 		if got := projectP3Event(e); got.State != RunStatusUnknown {
@@ -17,6 +18,7 @@ func TestX4AmbiguousEventRemainsUnknown(t *testing.T) {
 }
 
 func TestP3RunOptionalResultCommitPresence(t *testing.T) {
+	t.Parallel()
 	r := StartRunRequest{Budget: testBudget(),
 		WorkerID: 3000, ObjectiveSHA256: strings.Repeat("a", 64), Host: "pve-node", Harness: HarnessCodex, Repo: "/work/example",
 		BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md",

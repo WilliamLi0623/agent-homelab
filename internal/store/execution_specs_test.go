@@ -10,6 +10,7 @@ import (
 )
 
 func TestAttemptExecutionSpecIsIdempotentAndConflictSafe(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	task, _, err := s.CreateTask(context.Background(), domain.NewTask("task", "owner/repo", "main", "objective", "execution-spec-request"))
 	if err != nil {
@@ -39,6 +40,7 @@ func TestAttemptExecutionSpecIsIdempotentAndConflictSafe(t *testing.T) {
 }
 
 func TestAttemptExecutionSpecRejectsEmptyValidation(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	_, _, err := s.EnsureAttemptExecutionSpec(context.Background(), AttemptExecutionSpec{TaskID: "task", AttemptID: "attempt", Branch: "main"})
 	if !errors.Is(err, ErrExecutionSpecInvalid) {
@@ -47,6 +49,7 @@ func TestAttemptExecutionSpecRejectsEmptyValidation(t *testing.T) {
 }
 
 func TestListPendingAttemptExecutionSpecsRetainsUnfinalizedCompletion(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	task, _, err := s.CreateTask(context.Background(), domain.NewTask("task", "owner/repo", "main", "objective", "pending-spec-request"))
 	if err != nil {
@@ -74,6 +77,7 @@ func TestListPendingAttemptExecutionSpecsRetainsUnfinalizedCompletion(t *testing
 }
 
 func TestListPendingAttemptExecutionSpecsRequeuesIncompleteRelease(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	task, _, err := s.CreateTask(context.Background(), domain.NewTask("task", "owner/repo", "main", "objective", "release-retry-spec-request"))
 	if err != nil {
@@ -110,6 +114,7 @@ func TestListPendingAttemptExecutionSpecsRequeuesIncompleteRelease(t *testing.T)
 }
 
 func TestListPendingAttemptExecutionSpecsExcludesCancelledAttempt(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	task, _, err := s.CreateTask(context.Background(), domain.NewTask("task-cancelled", "owner/repo", "main", "objective", "cancelled-spec-request"))
 	if err != nil {
