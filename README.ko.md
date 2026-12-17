@@ -126,4 +126,4 @@ npm --prefix ui run dev
 
 ## 라이선스
 
-[MIT](LICENSE)
+[Apache-2.0](LICENSE)
