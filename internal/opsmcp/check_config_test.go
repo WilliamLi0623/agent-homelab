@@ -9,6 +9,7 @@ import (
 )
 
 func TestCheckProductionPins(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"ready", "missing-bundle", "partial-bundle", "duplicate-input", "unknown-input", "missing-ca", "binding-mismatch", "known-hosts-mismatch", "identity-mismatch", "custody-mismatch", "source-digest", "source-replacement"} {
 		t.Run(name, func(t *testing.T) {
 			cfg, err := LoadConfig(trustEnv(t))

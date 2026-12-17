@@ -8,6 +8,7 @@ import (
 )
 
 func TestMigration17_Splitter_SingleStatements(t *testing.T) {
+	t.Parallel()
 	input := `
 		SELECT 1;
 		CREATE TABLE example (id INTEGER PRIMARY KEY, name TEXT);
@@ -28,6 +29,7 @@ func TestMigration17_Splitter_SingleStatements(t *testing.T) {
 }
 
 func TestMigration17_Splitter_TriggerMultiStatementBody(t *testing.T) {
+	t.Parallel()
 	input := `
 		CREATE TRIGGER audit_log AFTER INSERT ON users
 		BEGIN
@@ -68,6 +70,7 @@ func TestMigration17_Splitter_TriggerMultiStatementBody(t *testing.T) {
 }
 
 func TestMigration17_Splitter_Comments(t *testing.T) {
+	t.Parallel()
 	input := `
 		-- Top level comment line 1
 		-- Top level comment line 2
@@ -92,6 +95,7 @@ func TestMigration17_Splitter_Comments(t *testing.T) {
 }
 
 func TestMigration17_Splitter_SemicolonInStringLiteral(t *testing.T) {
+	t.Parallel()
 	input := `
 		INSERT INTO messages (text) VALUES ('hello; world; this is a test;');
 		UPDATE messages SET text = 'it''s a quote; with a semicolon;' WHERE id = 1;
@@ -112,6 +116,7 @@ func TestMigration17_Splitter_SemicolonInStringLiteral(t *testing.T) {
 }
 
 func TestMigration17_Splitter_NoTrailingSemicolon(t *testing.T) {
+	t.Parallel()
 	input := `CREATE TABLE no_semi (id INTEGER)`
 	stmts, err := splitSQL(input)
 	if err != nil {
@@ -126,6 +131,7 @@ func TestMigration17_Splitter_NoTrailingSemicolon(t *testing.T) {
 }
 
 func TestMigration17_Splitter_RoundTrip(t *testing.T) {
+	t.Parallel()
 	for _, file := range schema17Files {
 		t.Run(file, func(t *testing.T) {
 			data, err := schema17FS.ReadFile(file)
@@ -149,6 +155,7 @@ func TestMigration17_Splitter_RoundTrip(t *testing.T) {
 }
 
 func TestMigration17_Splitter_Errors(t *testing.T) {
+	t.Parallel()
 	unclosedString := `SELECT 'unclosed string;`
 	if _, err := splitSQL(unclosedString); err == nil {
 		t.Errorf("splitSQL(%q) expected error, got nil", unclosedString)
@@ -166,6 +173,7 @@ func TestMigration17_Splitter_Errors(t *testing.T) {
 }
 
 func TestMigration17_HashPin(t *testing.T) {
+	t.Parallel()
 	expectedHashes := map[string]string{
 		"schema17/01_columns.sql":     "f3b77702db076aa5a93c6ce8e6203beac4cdc04e47fe48dacff5462fe65498f0",
 		"schema17/02_r5_issuance.sql": "01443c1e6b7f20c947c8be0ea7bd29485e7f89f597389594f178e00665eb78cf",

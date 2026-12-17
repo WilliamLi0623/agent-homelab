@@ -12,6 +12,7 @@ import (
 )
 
 func TestReviewUnknownCannotReplay(t *testing.T) {
+	t.Parallel()
 	f := newFakeProxmox()
 	f.createErr = io.EOF
 	s := NewServer(f, newFakeSSH(), testConfig(t), NullAudit())
@@ -26,6 +27,7 @@ func TestReviewUnknownCannotReplay(t *testing.T) {
 	}
 }
 func TestReviewDestroyPinsParameters(t *testing.T) {
+	t.Parallel()
 	f := newFakeProxmox()
 
 	s := NewServer(f, newFakeSSH(), testConfig(t), NullAudit())
@@ -39,6 +41,7 @@ func TestReviewDestroyPinsParameters(t *testing.T) {
 	}
 }
 func TestReviewRejectsWrongWorkerIdentity(t *testing.T) {
+	t.Parallel()
 	f := newFakeProxmox()
 	f.guests[3000] = ProxmoxGuest{VMID: 101, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-c1"}, CardID: "c1", IdempotencyKey: "c1:attempt:1:create", Profile: ProfileStandard, Status: "bogus"}
 	s := NewServer(f, newFakeSSH(), testConfig(t), NullAudit())
@@ -47,6 +50,7 @@ func TestReviewRejectsWrongWorkerIdentity(t *testing.T) {
 	}
 }
 func TestReviewNonterminalCollectRetainsSlot(t *testing.T) {
+	t.Parallel()
 	f := newFakeSSH()
 	s := NewServer(newFakeProxmox(), f, testConfig(t), NullAudit())
 	r := StartRunRequest{WorkerID: 3000, Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
@@ -71,6 +75,7 @@ func TestReviewNonterminalCollectRetainsSlot(t *testing.T) {
 }
 
 func TestReviewRequiredLimitsAndHostAllowlist(t *testing.T) {
+	t.Parallel()
 	_, err := LoadConfig(map[string]string{"HOMELAB_OPS_MCP_PVE_BASE_URL": "https://example.invalid", "HOMELAB_OPS_MCP_PVE_NODE": "pve-node", "HOMELAB_OPS_MCP_SSH_HOSTS": "<pve-ssh-alias>"})
 	if err == nil {
 		t.Error("missing limits accepted")
@@ -82,6 +87,7 @@ func TestReviewRequiredLimitsAndHostAllowlist(t *testing.T) {
 	}
 }
 func TestReviewRejectedCallAuditedAndStrictJSON(t *testing.T) {
+	t.Parallel()
 	var b bytes.Buffer
 	s := NewServer(newFakeProxmox(), newFakeSSH(), testConfig(t), NewAuditLogger(&b))
 	_, _ = s.CallTool(context.Background(), "create_worker", json.RawMessage(`{}`))
@@ -93,6 +99,7 @@ func TestReviewRejectedCallAuditedAndStrictJSON(t *testing.T) {
 	}
 }
 func TestReviewBackendErrorNeverLeaksToken(t *testing.T) {
+	t.Parallel()
 	f := newFakeProxmox()
 	f.listErr = errors.New("inert-test-token")
 	var b bytes.Buffer
@@ -104,6 +111,7 @@ func TestReviewBackendErrorNeverLeaksToken(t *testing.T) {
 	}
 }
 func TestReviewReconcileWithoutReturnedVMID(t *testing.T) {
+	t.Parallel()
 	f := newFakeProxmox()
 	f.createErr = io.EOF
 	s := NewServer(f, newFakeSSH(), testConfig(t), NullAudit())
@@ -114,6 +122,7 @@ func TestReviewReconcileWithoutReturnedVMID(t *testing.T) {
 	}
 }
 func TestReviewConcurrentCreateOnce(t *testing.T) {
+	t.Parallel()
 	f := newFakeProxmox()
 	s := NewServer(f, newFakeSSH(), testConfig(t), NullAudit())
 	var wg sync.WaitGroup
@@ -131,6 +140,7 @@ func TestReviewConcurrentCreateOnce(t *testing.T) {
 }
 
 func TestReviewCollectIsReadOnly(t *testing.T) {
+	t.Parallel()
 	for _, tool := range ToolTable() {
 		if tool.Name == "collect_run" && !tool.Annotations.ReadOnlyHint {
 			t.Fatal("collection metadata must be read-only until P3 exposes keyed export receipts")
@@ -139,6 +149,7 @@ func TestReviewCollectIsReadOnly(t *testing.T) {
 }
 
 func TestReviewRestartFencesUnknownStart(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 
 	ssh := newFakeSSH()
@@ -171,6 +182,7 @@ func TestReviewRestartFencesUnknownStart(t *testing.T) {
 }
 
 func TestReviewConcurrentLimitsAcrossServers(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	cfg.Limits.MaxWorkers = 1
 	f := newFakeProxmox()
@@ -190,6 +202,7 @@ func TestReviewConcurrentLimitsAcrossServers(t *testing.T) {
 	}
 }
 func TestReviewWrongAndUnknownRunIdentity(t *testing.T) {
+	t.Parallel()
 	for _, status := range []RunStatus{RunStatusRunning, RunStatusUnknown, RunStatus("bogus")} {
 		req := StartRunRequest{WorkerID: 3000, Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 		rec := RunRecord{RunID: "wrong", CardID: req.CardID, Host: req.Host, Harness: req.Harness, Status: status}
@@ -222,6 +235,7 @@ func (f *uncertainMutations) ObserveVM101(ctx context.Context, receipt, kind str
 	return f.ready, nil
 }
 func TestReviewVM101MutationReconcileAndPin(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"snapshot", "rollback"} {
 		t.Run(kind, func(t *testing.T) {
 			f := &uncertainMutations{fakeProxmox: newFakeProxmox()}
@@ -257,6 +271,7 @@ func TestReviewVM101MutationReconcileAndPin(t *testing.T) {
 	}
 }
 func TestReviewDestroyReconcileNoResubmission(t *testing.T) {
+	t.Parallel()
 	f := newFakeProxmox()
 	f.destroyErr = io.EOF
 	cfg := testConfig(t)
@@ -285,6 +300,7 @@ type uncertainCancel struct {
 
 func (f *uncertainCancel) CancelRun(context.Context, string, string) error { f.calls++; return io.EOF }
 func TestReviewCancelTerminalReadbackStillRequiresCustody(t *testing.T) {
+	t.Parallel()
 	f := &uncertainCancel{fakeSSH: newFakeSSH()}
 	cfg := testConfig(t)
 	s := NewServer(newFakeProxmox(), f, cfg, NullAudit())
@@ -329,6 +345,7 @@ func TestReviewCancelTerminalReadbackStillRequiresCustody(t *testing.T) {
 }
 
 func TestReviewGuestOperationKeyIsProven(t *testing.T) {
+	t.Parallel()
 	g := ProxmoxGuest{VMID: 3000, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-c1"}, CardID: "c1", Profile: ProfileStandard, Status: WorkerStatusRunning, IdempotencyKey: "c1:other"}
 	if validateGuest(g, 3000, "c1", ProfileStandard) == nil {
 		t.Fatal("unproven platform operation key accepted")
@@ -336,6 +353,7 @@ func TestReviewGuestOperationKeyIsProven(t *testing.T) {
 }
 
 func TestReviewCollectCannotReleaseChangedHost(t *testing.T) {
+	t.Parallel()
 	f := newFakeSSH()
 	s := NewServer(newFakeProxmox(), f, testConfig(t), NullAudit())
 	req := StartRunRequest{WorkerID: 3000, Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}

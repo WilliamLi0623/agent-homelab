@@ -8,6 +8,7 @@ import (
 )
 
 func TestReviewerCancellationFenceMustBlockFreshCleanupAcquire(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{ExecutionOperationCancel, ExecutionOperationRelease} {
 		t.Run(kind, func(t *testing.T) {
 			db, s := protocolFixture(t)
@@ -37,6 +38,7 @@ func TestReviewerCancellationFenceMustBlockFreshCleanupAcquire(t *testing.T) {
 }
 
 func TestCleanupAcquireWinsBeforeNewCancellationWithoutChangingItsOwner(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{ExecutionOperationCancel, ExecutionOperationRelease} {
 		t.Run(kind, func(t *testing.T) {
 			db, s := protocolFixture(t)
@@ -98,6 +100,7 @@ func TestCleanupAcquireWinsBeforeNewCancellationWithoutChangingItsOwner(t *testi
 	}
 }
 func TestCancellationAndCleanupRaceAcrossIndependentStoresHasOneWinner(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{ExecutionOperationCancel, ExecutionOperationRelease} {
 		t.Run(kind, func(t *testing.T) {
 			db, s := protocolFixture(t)
@@ -150,6 +153,7 @@ func TestCancellationAndCleanupRaceAcrossIndependentStoresHasOneWinner(t *testin
 	}
 }
 func TestSettledCancellationProofStillAllowsCleanupAcquire(t *testing.T) {
+	t.Parallel()
 	db, s := protocolFixture(t)
 	ctx := context.Background()
 	startProtocol(t, db, s)

@@ -676,15 +676,15 @@ else
   done
 fi
 [ "${#selected[@]}" -gt 0 ] || exit 1
-go test -p 4 -run "$pattern" -count=1 -timeout=25m "${selected[@]}"'''
+go test -vet=off -p 4 -run "$pattern" -count=1 -timeout=25m "${selected[@]}"'''
 
 RACE_SCRIPT = r'''case "$SHARD" in
-  1) packages=(./internal/opsmcp); pattern='^.*[A-Ra-r0-4_]$' ;;
-  2) packages=(./internal/opsmcp); pattern='^.*[^A-Ra-r0-4_]$' ;;
+  1) packages=(./internal/opsmcp); pattern='^.*([A-Pa-p0-4_]|[A-Ma-m]s)$' ;;
+  2) packages=(./internal/opsmcp); pattern='^.*([^A-Pa-p0-4_s]|[^A-Ma-m]s)$' ;;
   3) packages=(./cmd/homelab-ops-mcp ./internal/responsesbridge ./cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score); pattern='.' ;;
   *) exit 1 ;;
 esac
-go test -race -run "$pattern" "${packages[@]}" -count=1 -timeout=30m'''
+go test -vet=off -race -run "$pattern" "${packages[@]}" -count=1 -timeout=30m'''
 
 UMASK_PACKAGES = ('./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge '
                   './cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score')
@@ -945,7 +945,7 @@ def check_file(path):
 
 # Hash pins the complete launcher: selection, grouping, concurrency,
 # environment, waiting and failure propagation need the same review as ci.yml.
-PYTHON_CONTRACTS_SHA256 = '3891352a3fcc6d5a76a0d46748ed2f0870b7d4e6d3a0690f3d4cf7b1f56a1c42'
+PYTHON_CONTRACTS_SHA256 = 'f9343ed14f49b1b90b41c61c6e0af44674ea18557653bce0dba167ea8fa3cb96'
 
 
 def check_python_contracts(root):

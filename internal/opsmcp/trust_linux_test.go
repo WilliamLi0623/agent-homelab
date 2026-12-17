@@ -19,6 +19,7 @@ import (
 // These component tests need neither a trusted host / nor namespace privileges.
 // LoadConfig tests separately enforce that production starts its traversal at /.
 func TestTrustDirectoryWalker(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"private", "public-read", "world-write", "group-write", "sticky", "symlink", "deep-write", "root-write"} {
 		t.Run(kind, func(t *testing.T) {
 			root := t.TempDir()
@@ -87,6 +88,7 @@ func TestTrustDirectoryWalker(t *testing.T) {
 }
 
 func TestTrustPinDetectsReplacement(t *testing.T) {
+	t.Parallel()
 	for _, mutation := range []string{"unchanged", "same-bytes-inode", "different-bytes", "same-bytes-write", "hard-link", "mode", "owner-preserving-size", "truncate-and-rewrite"} {
 		t.Run(mutation, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "input")
@@ -221,6 +223,7 @@ func TestTrustPinDetectsReplacement(t *testing.T) {
 }
 
 func TestTrustLiteralPathsAndRootSeparation(t *testing.T) {
+	t.Parallel()
 	for _, path := range []string{"/private/${LANG}", "/private/$LANG", "/private/~user", "/private/%h", "/private/%%", "/private/a b", "/private/\\name", "/private/\"name", "/private/name\n"} {
 		if literalTrustPath(path) {
 			t.Fatal("SSH expansion or list syntax accepted")
@@ -240,6 +243,7 @@ func TestTrustLiteralPathsAndRootSeparation(t *testing.T) {
 }
 
 func TestTrustCARejectsSkippedBlocks(t *testing.T) {
+	t.Parallel()
 	env := testfixture.TrustFiles(t, "worker.example.invalid")
 	valid, err := os.ReadFile(env["HOMELAB_OPS_MCP_PVE_CA_FILE"])
 	if err != nil {

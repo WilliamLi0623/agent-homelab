@@ -8,6 +8,7 @@ import (
 )
 
 func TestRecordValidationResultPersistsAttemptBoundResultWithoutRawOutputEvent(t *testing.T) {
+	t.Parallel()
 	database := newTestStore(t)
 	task := failedTask(t, database, "task-validation")
 	insertAttempt(t, database, "attempt-validation", task.ID, 1, "RUNNING")
@@ -47,6 +48,7 @@ func TestRecordValidationResultPersistsAttemptBoundResultWithoutRawOutputEvent(t
 }
 
 func TestRecordValidationResultRejectsUnknownAttempt(t *testing.T) {
+	t.Parallel()
 	database := newTestStore(t)
 	_, err := database.RecordValidationResult(context.Background(), ValidationResult{
 		ID: "validation-missing-attempt", AttemptID: "does-not-exist", Command: "go test", State: "FAILED",
@@ -58,6 +60,7 @@ func TestRecordValidationResultRejectsUnknownAttempt(t *testing.T) {
 }
 
 func TestRecordValidationResultIsIdempotentAndRejectsConflictingReplay(t *testing.T) {
+	t.Parallel()
 	database := newTestStore(t)
 	task := failedTask(t, database, "task-idempotent-validation")
 	insertAttempt(t, database, "attempt-idempotent-validation", task.ID, 1, "RUNNING")

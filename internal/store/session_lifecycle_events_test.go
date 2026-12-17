@@ -28,6 +28,7 @@ func independentEventID(eventType, sessionID, epochID string, fingerprint ...str
 }
 
 func TestLifecycle_EventID_Golden(t *testing.T) {
+	t.Parallel()
 	eventType := "session.state_projected"
 	sessionID := "s-test-session-1"
 	epochID := "e-test-epoch-1"
@@ -55,6 +56,7 @@ func TestLifecycle_EventID_Golden(t *testing.T) {
 }
 
 func TestLifecycle_EventID_LengthPrefixDifference(t *testing.T) {
+	t.Parallel()
 	// ("ab", "c") vs ("a", "bc") must produce distinct hashes because of 8-byte big-endian length prefixes
 	id1 := SessionEventID("test.event", "session-1", "epoch-1", "ab", "c")
 	id2 := SessionEventID("test.event", "session-1", "epoch-1", "a", "bc")
@@ -65,6 +67,7 @@ func TestLifecycle_EventID_LengthPrefixDifference(t *testing.T) {
 }
 
 func TestLifecycle_InsertSessionEventTx(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_events.sqlite"))
 	defer s.Close()

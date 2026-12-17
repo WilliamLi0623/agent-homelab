@@ -37,6 +37,7 @@ The policy, in short:
   never a role default of a role that is not loaded yet.
 """
 from pathlib import Path
+import hashlib
 import ipaddress
 import json
 import re
@@ -177,25 +178,31 @@ GUEST_CHANGING_PCT = {"create", "set", "start", "stop", "shutdown", "push", "tem
                       "resize", "move-volume", "restore"}
 
 
-class Loader(yaml.SafeLoader):
+class Loader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
     """SafeLoader that keeps Ansible's !vault tag as an opaque string."""
 
 
 Loader.add_constructor("!vault", lambda loader, node: "<vault>")
 
 
-_CACHE = {}
+_PATH_CACHE = {}
+_CONTENT_CACHE = {}
 
 
 def load(path):
-    """Parsed YAML, cached by path and modification state (treat as read-only)."""
+    """Parsed YAML, cached by path state and content digest (treat as read-only)."""
     path = Path(path)
     info = path.stat()
-    key = (str(path.resolve()), info.st_mtime_ns, info.st_size)
-    if key not in _CACHE:
-        with path.open() as stream:
-            _CACHE[key] = yaml.load(stream, Loader=Loader)
-    return _CACHE[key]
+    pkey = (str(path), info.st_mtime_ns, info.st_size)
+    if pkey in _PATH_CACHE:
+        return _PATH_CACHE[pkey]
+    raw = path.read_bytes()
+    ckey = (len(raw), hashlib.blake2b(raw, digest_size=16).digest())
+    if ckey not in _CONTENT_CACHE:
+        _CONTENT_CACHE[ckey] = yaml.load(raw, Loader=Loader)
+    result = _CONTENT_CACHE[ckey]
+    _PATH_CACHE[pkey] = result
+    return result
 
 
 def flat(value):
@@ -230,13 +237,16 @@ class Tree:
         self.roles = self.ansible / "roles"
         self.example = self.ansible / "inventory/example"
         self.playbooks = sorted(p for p in self.ansible.glob("*.yml") if p.name != "requirements.yml")
+        self._task_files = None
         self.out = []
 
     def add(self, path, message):
         self.out.append(f"{Path(path).relative_to(self.root)}: {message}")
 
     def task_files(self):
-        return sorted(self.roles.rglob("tasks/*.yml")) + sorted(self.roles.rglob("handlers/*.yml")) + self.playbooks
+        if self._task_files is None:
+            self._task_files = sorted(self.roles.rglob("tasks/*.yml")) + sorted(self.roles.rglob("handlers/*.yml")) + self.playbooks
+        return self._task_files
 
     def tasks(self, path):
         data = load(path) or []
@@ -335,13 +345,29 @@ def check_parse(tree):
             tree.add(path, f"YAML does not parse: {type(error).__name__}")
 
 
+_BANNED_COMPILED = None
+_BANNED_ANY = None
+_BANNED_TEXT_CACHE = {}
+
+
 def check_text(tree):
+    global _BANNED_COMPILED, _BANNED_ANY
+    if _BANNED_COMPILED is None:
+        _BANNED_COMPILED = [(re.compile(pattern, re.I | re.M), label) for pattern, label in BANNED_TEXT]
+        _BANNED_ANY = re.compile("|".join(f"(?:{pattern})" for pattern, _ in BANNED_TEXT), re.I | re.M)
     for path in sorted(tree.ansible.rglob("*")):
         if path.is_file() and ".collections" not in path.parts and path.suffix in (".yml", ".j2", ".cfg", ""):
-            text = path.read_text()
-            for pattern, label in BANNED_TEXT:
-                if re.search(pattern, text, re.I | re.M):
-                    tree.add(path, f"banned operation: {label}")
+            raw = path.read_bytes()
+            ckey = (len(raw), hashlib.blake2b(raw, digest_size=16).digest())
+            hits = _BANNED_TEXT_CACHE.get(ckey)
+            if hits is None:
+                text = raw.decode("utf-8")
+                hits = ()
+                if _BANNED_ANY.search(text):
+                    hits = tuple(label for compiled, label in _BANNED_COMPILED if compiled.search(text))
+                _BANNED_TEXT_CACHE[ckey] = hits
+            for label in hits:
+                tree.add(path, f"banned operation: {label}")
 
 
 def check_tasks(tree, secrets):

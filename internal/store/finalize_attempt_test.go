@@ -9,6 +9,7 @@ import (
 )
 
 func TestFinalizeAttemptSuccessCatchesUpAndIsIdempotent(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	created := domain.NewTask("finalize-task", "owner/repo", "main", "change", "finalize-request")
 	task, _, err := s.CreateTask(context.Background(), created)
@@ -41,6 +42,7 @@ func TestFinalizeAttemptSuccessCatchesUpAndIsIdempotent(t *testing.T) {
 }
 
 func TestFinalizeAttemptSuccessRejectsUnknownAndTerminalFailures(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	task := failedTask(t, s, "finalize-reject")
 	insertAttempt(t, s, "unknown-attempt", task.ID, 1, domain.AttemptUnknown)

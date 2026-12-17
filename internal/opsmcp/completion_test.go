@@ -12,6 +12,7 @@ import (
 // B3 probe 1: a completed destroy belongs to the original allocation, not to
 // whichever guest now owns the numeric VMID.
 func TestReviewNewDelayedDestroy(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, f, p, cfg := attemptFixture(t)
 	worker, err := s.CreateWorker(ctx, CreateWorkerRequest{ProfileStandard, "c1", "c1:attempt:1:create"})
@@ -43,6 +44,7 @@ func TestReviewNewDelayedDestroy(t *testing.T) {
 // B3 probe 2: cancellation and destruction remain completed after the old SSH
 // endpoint disappears and the same card allocates its next attempt.
 func TestReviewNewDelayedCancel(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, f, p, cfg := attemptFixture(t)
 	worker, err := s.CreateWorker(ctx, CreateWorkerRequest{ProfileStandard, "c1", "c1:attempt:1:create"})
@@ -93,6 +95,7 @@ func TestReviewNewDelayedCancel(t *testing.T) {
 }
 
 func TestCompletedOperationsSurviveLifecycle(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"create", "start", "cancel", "collect", "destroy"} {
 		for _, boundary := range []string{"cleanup", "vmid-reuse", "restart"} {
 			t.Run(step+"/"+boundary, func(t *testing.T) {
@@ -180,6 +183,7 @@ func TestCompletedOperationsSurviveLifecycle(t *testing.T) {
 }
 
 func TestCompletionReceiptValidation(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"create", "start", "cancel", "collect", "destroy", "snapshot", "rollback"} {
 		t.Run(step, func(t *testing.T) {
 			ctx := context.Background()
@@ -251,6 +255,7 @@ func TestCompletionReceiptValidation(t *testing.T) {
 }
 
 func TestCompletionSaveFailureKeepsUnknown(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, f, p, cfg := attemptFixture(t)
 	req := CreateWorkerRequest{ProfileStandard, "c1", "c1:attempt:1:create"}
@@ -280,6 +285,7 @@ func TestCompletionSaveFailureKeepsUnknown(t *testing.T) {
 }
 
 func TestCompletionCollectKeyConflict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, f, p, cfg := attemptFixture(t)
 	rec := attemptStart(t, s, attemptRequest("c1", 1, "worker-1"))
@@ -300,6 +306,7 @@ func TestCompletionCollectKeyConflict(t *testing.T) {
 }
 
 func TestCompletionLegacyMissingReceiptRefusesWithoutReopening(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, f, base, cfg := attemptFixture(t)
 	p := &recoveryPlatform{fakeProxmox: base}
@@ -338,6 +345,7 @@ func TestCompletionLegacyMissingReceiptRefusesWithoutReopening(t *testing.T) {
 }
 
 func TestUnresolvedDestroyStillBlocks(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, f, p, cfg := attemptFixture(t)
 	worker, err := s.CreateWorker(ctx, CreateWorkerRequest{ProfileStandard, "c1", "c1:attempt:1:create"})

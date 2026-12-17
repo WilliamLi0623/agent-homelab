@@ -121,6 +121,7 @@ func (f verifiedFixture) counts(t *testing.T) [3]int {
 }
 
 func TestVerifiedCompletionExistingGitBindings(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"absent", "matching", "conflicting-commit", "conflicting-branch", "conflicting-remote-state", "duplicate-matching", "duplicate-conflicting", "foreign-task"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newVerifiedFixture(t, true)
@@ -182,6 +183,7 @@ func TestVerifiedCompletionExistingGitBindings(t *testing.T) {
 }
 
 func TestVerifiedCompletionRefusesPartialOrAmbiguousTransaction(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"validation-and-ref", "validation-only", "event-only", "duplicate-event", "foreign-event", "complete"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newVerifiedFixture(t, true)
@@ -228,6 +230,7 @@ func TestVerifiedCompletionRefusesPartialOrAmbiguousTransaction(t *testing.T) {
 }
 
 func TestVerifiedCompletionWaitsForCompetingGitWriter(t *testing.T) {
+	t.Parallel()
 	for _, matching := range []bool{false, true} {
 		t.Run(map[bool]string{false: "conflicting", true: "matching"}[matching], func(t *testing.T) {
 			f := newVerifiedFixture(t, true)
@@ -281,6 +284,7 @@ func TestVerifiedCompletionWaitsForCompetingGitWriter(t *testing.T) {
 }
 
 func TestExecutionCustodyRejectsForeignLocator(t *testing.T) {
+	t.Parallel()
 	for _, retained := range []bool{false, true} {
 		t.Run(map[bool]string{false: "unretained", true: "retained"}[retained], func(t *testing.T) {
 			foreign := newVerifiedFixture(t, true)
@@ -309,6 +313,7 @@ func TestExecutionCustodyRejectsForeignLocator(t *testing.T) {
 }
 
 func TestVerifiedCompletionRejectsStoredForeignLocator(t *testing.T) {
+	t.Parallel()
 	foreign := newVerifiedFixture(t, true)
 	f := newVerifiedFixture(t, false)
 	// Model an already-poisoned legacy row; the immutable-field guard remains enabled.

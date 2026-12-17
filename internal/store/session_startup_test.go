@@ -11,6 +11,7 @@ type sessionStartupAPI interface {
 }
 
 func TestSessionStartupPreservesIssuanceAndConvertsCheckpoint(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, tuple := lifecycleEpochFixture(t, "startup-runtime")
 	api, ok := any(s).(sessionStartupAPI)
@@ -55,6 +56,7 @@ func TestSessionStartupPreservesIssuanceAndConvertsCheckpoint(t *testing.T) {
 }
 
 func TestSessionStartupConvertsUnresolvedThreadIntentWithoutSending(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, tuple := lifecycleEpochFixture(t, "startup-thread")
 	tuple = recordLifecycleIntent(t, s, tuple, time.Now().UTC())
@@ -72,6 +74,7 @@ func TestSessionStartupConvertsUnresolvedThreadIntentWithoutSending(t *testing.T
 }
 
 func TestSessionStartupInspectsQuarantineBeforeRecoveryAndKeepsFlags(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, tuple := lifecycleEpochFixture(t, "startup-foreign")
 	binding, _ := s.ReadBindingTuple(ctx, tuple.Binding.ID)

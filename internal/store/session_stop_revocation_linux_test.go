@@ -53,6 +53,7 @@ func prepareSettledRevocationFixture(t *testing.T) (*Store, *sessionadmission.In
 }
 
 func TestStopRevocationHistoricalOrLaterUnownedStopCannotAuthorizeE5(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"historical", "later", "reopened"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
@@ -100,6 +101,7 @@ func TestStopRevocationHistoricalOrLaterUnownedStopCannotAuthorizeE5(t *testing.
 }
 
 func TestStopRevocationE5RollbackPreservesPrivateReceipt(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, _, ready := prepareSettledRevocationFixture(t)
 	if _, err := s.db.Exec(`CREATE TRIGGER test_block_e5 BEFORE UPDATE OF state ON session_epochs WHEN OLD.state='UNKNOWN' AND NEW.state='STARTING' BEGIN SELECT RAISE(ABORT,'fixture E5 rollback'); END`); err != nil {
@@ -128,6 +130,7 @@ func TestStopRevocationE5RollbackPreservesPrivateReceipt(t *testing.T) {
 }
 
 func TestStopRevocationFailedFreshStopCannotAdoptOlderSuccessfulStop(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, lock, tuple := stopRevocationFixture(t)
 	_ = settleRevocationStopAndResume(t, s, tuple.Binding.ID)
@@ -162,6 +165,7 @@ func TestStopRevocationFailedFreshStopCannotAdoptOlderSuccessfulStop(t *testing.
 }
 
 func TestStopRevocationE5BeforeResumeAndConsumedReceiptReplayRefused(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, lock, tuple := stopRevocationFixture(t)
 	lease, err := lock.AdmissionRegistry().TryAcquire(tuple.Session.ID, tuple.Epoch.ID)
@@ -201,6 +205,7 @@ func TestStopRevocationE5BeforeResumeAndConsumedReceiptReplayRefused(t *testing.
 }
 
 func TestStopRevocationConcurrentE5ConsumesExactlyOnce(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, _, ready := prepareSettledRevocationFixture(t)
 	in := SessionEpochThreadObservationInput{Complete: true, Expect: ready, ExpectedCWD: "/workspace", Now: time.Now().UTC()}
@@ -234,6 +239,7 @@ func TestStopRevocationConcurrentE5ConsumesExactlyOnce(t *testing.T) {
 }
 
 func TestStopRevocationE4E5RaceCommitsExactlyOne(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, _, ready := prepareSettledRevocationFixture(t)
 	inputs := []SessionEpochThreadObservationInput{
@@ -323,6 +329,7 @@ func settleRevocationStopAndResume(t *testing.T, s *Store, bindingID string, dir
 }
 
 func TestStopRevocationGenuineFreshSettledStopAuthorizesE5AfterResume(t *testing.T) {
+	t.Parallel()
 	for _, direct := range []bool{false, true} {
 		t.Run(fmt.Sprintf("direct-%t", direct), func(t *testing.T) {
 			ctx := context.Background()
@@ -345,6 +352,7 @@ func TestStopRevocationGenuineFreshSettledStopAuthorizesE5AfterResume(t *testing
 }
 
 func TestStopRevocationBindsGenuineLiveLeaseBeforeFirstWrite(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, lock, tuple := stopRevocationFixture(t)
 	lease, err := lock.AdmissionRegistry().TryAcquire(tuple.Session.ID, tuple.Epoch.ID)
@@ -366,6 +374,7 @@ func TestStopRevocationBindsGenuineLiveLeaseBeforeFirstWrite(t *testing.T) {
 }
 
 func TestStopRevocationRejectsForeignCopiedStaleWrongKeyAndDatabase(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, lock, tuple := stopRevocationFixture(t)
 	lease, err := lock.AdmissionRegistry().TryAcquire(tuple.Session.ID, tuple.Epoch.ID)
@@ -412,6 +421,7 @@ func TestStopRevocationRejectsForeignCopiedStaleWrongKeyAndDatabase(t *testing.T
 }
 
 func TestStopRevocationDoesNotBindLeaseReleasedBeforeFirstWrite(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, lock, tuple := stopRevocationFixture(t)
 	lease, err := lock.AdmissionRegistry().TryAcquire(tuple.Session.ID, tuple.Epoch.ID)

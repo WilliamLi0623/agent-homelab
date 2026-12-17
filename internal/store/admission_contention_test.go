@@ -16,6 +16,7 @@ import (
 // return the definite terminal refusal, never SQLITE_BUSY: a generic error
 // would turn an unsent message into an unknown delivery. Synthetic data only.
 func TestAdmissionWaitsForAConcurrentTerminalFenceWriter(t *testing.T) {
+	t.Parallel()
 	for _, call := range []string{"operation", "observation"} {
 		t.Run(call, func(t *testing.T) {
 			ctx := context.Background()

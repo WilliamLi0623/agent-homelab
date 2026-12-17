@@ -16,6 +16,7 @@ type holdConflictError struct {
 }
 
 func TestExactReservationsSkipHistoricalHoldBeforeWrite(t *testing.T) {
+	t.Parallel()
 	for _, replacement := range []bool{false, true} {
 		t.Run(fmt.Sprintf("replacement=%t", replacement), func(t *testing.T) {
 			ctx := context.Background()
@@ -63,6 +64,7 @@ func TestExactReservationsSkipHistoricalHoldBeforeWrite(t *testing.T) {
 }
 
 func TestLegacyAllocatorSkipsHistoricalNetworkHold(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newNetHoldTestStore(t, filepath.Join(t.TempDir(), "allocator.sqlite"), "historical-gen", SessionVMIDMin)
 	// Historical mapping remains after its binding was deleted; the subsequent
@@ -90,6 +92,7 @@ func (e holdConflictError) Error() string { return e.message }
 func (e holdConflictError) Code() int     { return e.code }
 
 func TestHeldVMIDConflictClassificationIsNarrow(t *testing.T) {
+	t.Parallel()
 	const message = "schema17: a held VMID cannot be reserved"
 	for _, err := range []error{nil, context.Canceled, errors.New(message), holdConflictError{19, message}, holdConflictError{1811, "another trigger refused"}} {
 		if isHeldSessionVMIDConflict(err) {
@@ -102,6 +105,7 @@ func TestHeldVMIDConflictClassificationIsNarrow(t *testing.T) {
 }
 
 func TestListSessionVMIDNetHoldsReturnsUnreleasedRows(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newNetHoldTestStore(t, filepath.Join(t.TempDir(), "net-holds.sqlite"), "gen-hold-1", 4011)
 	beginNetHoldCheckpoint(t, s, "gen-hold-1")
@@ -127,6 +131,7 @@ func TestListSessionVMIDNetHoldsReturnsUnreleasedRows(t *testing.T) {
 }
 
 func TestHeldSessionVMIDsReturnsSortedUniqueValues(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newNetHoldTestStore(t, filepath.Join(t.TempDir(), "net-holds.sqlite"), "gen-hold-1", 4013)
 	beginNetHoldCheckpoint(t, s, "gen-hold-1")
@@ -152,6 +157,7 @@ func TestHeldSessionVMIDsReturnsSortedUniqueValues(t *testing.T) {
 }
 
 func TestListSessionVMIDNetHoldsUsesExactReleaseSequence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newNetHoldTestStore(t, filepath.Join(t.TempDir(), "net-holds.sqlite"), "gen-hold-1", 4014)
 	beginNetHoldCheckpoint(t, s, "gen-hold-1")
@@ -174,6 +180,7 @@ func TestListSessionVMIDNetHoldsUsesExactReleaseSequence(t *testing.T) {
 }
 
 func TestListSessionVMIDNetHoldsSurvivesSourceCheckpointDeletion(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newNetHoldTestStore(t, filepath.Join(t.TempDir(), "net-holds.sqlite"), "gen-hold-1", 4015)
 	beginNetHoldCheckpoint(t, s, "gen-hold-1")
@@ -192,6 +199,7 @@ func TestListSessionVMIDNetHoldsSurvivesSourceCheckpointDeletion(t *testing.T) {
 }
 
 func TestCompleteNetworkCheckpointReleasesHoldAndEmptySet(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newNetHoldTestStore(t, filepath.Join(t.TempDir(), "net-holds.sqlite"), "gen-hold-1", 4016)
 	vmids, err := s.HeldSessionVMIDs(ctx)

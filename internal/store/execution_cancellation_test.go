@@ -13,6 +13,7 @@ import (
 )
 
 func TestCancellationIdentityColdRetryAndKeyBinding(t *testing.T) {
+	t.Parallel()
 	db, s := protocolFixture(t)
 	ctx := context.Background()
 	one, err := db.RequestTaskCancellation(ctx, s.TaskID, CancellationRequest{IdempotencyKey: "request-one"})
@@ -43,6 +44,7 @@ func TestCancellationIdentityColdRetryAndKeyBinding(t *testing.T) {
 	}
 }
 func TestCancellationStopIntentAndProofArePermanent(t *testing.T) {
+	t.Parallel()
 	db, s := protocolFixture(t)
 	ctx := context.Background()
 	turn := startProtocol(t, db, s)
@@ -93,6 +95,7 @@ func TestCancellationStopIntentAndProofArePermanent(t *testing.T) {
 	}
 }
 func TestFailedTurnQueuesTerminalMaintenanceWithoutReusingOldSuccess(t *testing.T) {
+	t.Parallel()
 	db, s := protocolFixture(t)
 	ctx := context.Background()
 	turn := startProtocol(t, db, s)
@@ -120,6 +123,7 @@ func TestFailedTurnQueuesTerminalMaintenanceWithoutReusingOldSuccess(t *testing.
 	}
 }
 func TestCancellationFencesPinnedCloneAndInitialTurn(t *testing.T) {
+	t.Parallel()
 	db, s := protocolFixture(t)
 	ctx := context.Background()
 	if _, _, err := db.PinExecutionInput(ctx, s, "initial", "key-1", strings.Repeat("e", 64)); err != nil {
@@ -145,6 +149,7 @@ func TestCancellationFencesPinnedCloneAndInitialTurn(t *testing.T) {
 }
 
 func TestCancellationVersusCloneAdmissionAcrossTwoStores(t *testing.T) {
+	t.Parallel()
 	db, s := protocolFixture(t)
 	ctx := context.Background()
 	if _, _, err := db.PinExecutionInput(ctx, s, "initial", "key", strings.Repeat("e", 64)); err != nil {
@@ -192,6 +197,7 @@ func TestCancellationVersusCloneAdmissionAcrossTwoStores(t *testing.T) {
 	}
 }
 func TestCancellationTransactionRollsBackAllStateOnEventFailure(t *testing.T) {
+	t.Parallel()
 	db, s := protocolFixture(t)
 	ctx := context.Background()
 	if _, _, err := db.PinExecutionInput(ctx, s, "initial", "key", strings.Repeat("e", 64)); err != nil {
@@ -217,6 +223,7 @@ func TestCancellationTransactionRollsBackAllStateOnEventFailure(t *testing.T) {
 	}
 }
 func TestLegacyClaimedWithoutAdmissionIsNeverColdCancelled(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "legacy22.sqlite")
 	raw := buildSchema19Database(t, path)
@@ -273,6 +280,7 @@ func TestLegacyClaimedWithoutAdmissionIsNeverColdCancelled(t *testing.T) {
 }
 
 func TestCancellationAtLastExecutableRevisionStillFences(t *testing.T) {
+	t.Parallel()
 	db, s := protocolFixture(t)
 	ctx := context.Background()
 	turn := startProtocol(t, db, s)
@@ -305,6 +313,7 @@ func TestCancellationAtLastExecutableRevisionStillFences(t *testing.T) {
 }
 
 func TestMaintenanceReviewCleanupRequiresValidatedDone(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"missing", "unfinished", "malformed", "valid"} {
 		t.Run(mode, func(t *testing.T) {
 			db, s := protocolFixture(t)
@@ -355,6 +364,7 @@ func TestMaintenanceReviewCleanupRequiresValidatedDone(t *testing.T) {
 	}
 }
 func TestPreparationReviewChecksIdentityUnderWriter(t *testing.T) {
+	t.Parallel()
 	db, s := protocolFixture(t)
 	ctx := context.Background()
 	in, _, err := db.PinExecutionInput(ctx, s, "initial", "key", strings.Repeat("e", 64))
@@ -376,6 +386,7 @@ func TestPreparationReviewChecksIdentityUnderWriter(t *testing.T) {
 }
 
 func TestPreparationReviewWaitsForConcurrentRevisionWriter(t *testing.T) {
+	t.Parallel()
 	db, s := protocolFixture(t)
 	ctx := context.Background()
 	in, _, err := db.PinExecutionInput(ctx, s, "initial", "key", strings.Repeat("e", 64))
@@ -421,6 +432,7 @@ func TestPreparationReviewWaitsForConcurrentRevisionWriter(t *testing.T) {
 }
 
 func TestCancellationReviewOrphanAdmissionCannotProveNeverStarted(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{"RESERVED", "CLONE", "CLONED", "START", "READY", "LEGACY", "REFUSED", "malformed", "absent"} {
 		t.Run(phase, func(t *testing.T) {
 			db, s := protocolFixture(t)

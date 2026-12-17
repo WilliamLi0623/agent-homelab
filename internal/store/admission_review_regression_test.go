@@ -8,6 +8,7 @@ import (
 )
 
 func TestReviewCapacityRefusalRetiresReservationAtomically(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{"RESERVED", "CLONE", "CLONED", "START", "READY", "LEGACY"} {
 		t.Run(phase, func(t *testing.T) {
 			ctx := context.Background()
@@ -63,6 +64,7 @@ func TestReviewCapacityRefusalRetiresReservationAtomically(t *testing.T) {
 }
 
 func TestReviewAdmissionsWaitForConcurrentWriter(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{"create", "release", "capacity", "finalize"} {
 		for _, fence := range []bool{true, false} {
 			name := "control"
@@ -134,6 +136,7 @@ func TestReviewAdmissionsWaitForConcurrentWriter(t *testing.T) {
 }
 
 func TestReviewRefusedAdmissionCleanupPreservesReleaseEvidence(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"absent", ReleaseStepNone, ReleaseStepDone} {
 		t.Run(step, func(t *testing.T) {
 			ctx := context.Background()
@@ -177,6 +180,7 @@ func TestReviewRefusedAdmissionCleanupPreservesReleaseEvidence(t *testing.T) {
 }
 
 func TestReviewUnknownReleaseAtNoneFencesExecution(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{"create", "operation"} {
 		for _, state := range []string{ReleaseStateUnknown, ReleaseStatePending} {
 			t.Run(action+"/"+state, func(t *testing.T) {

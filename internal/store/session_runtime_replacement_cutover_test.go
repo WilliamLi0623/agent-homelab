@@ -10,6 +10,7 @@ import (
 )
 
 func TestReplacementCutoverFinalizesOnlySettledEvidence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newStoppedReplacementStore(t, filepath.Join(t.TempDir(), "replacement.sqlite"))
 	t.Cleanup(func() { _ = s.Close() })
@@ -59,6 +60,7 @@ func TestReplacementCutoverFinalizesOnlySettledEvidence(t *testing.T) {
 }
 
 func TestReplacementCutoverRejectsOpenOrFailedDestroy(t *testing.T) {
+	t.Parallel()
 	for _, outcome := range []string{"open", "failed"} {
 		t.Run(outcome, func(t *testing.T) {
 			ctx := context.Background()
@@ -104,6 +106,7 @@ func TestReplacementCutoverRejectsOpenOrFailedDestroy(t *testing.T) {
 }
 
 func TestReplacementCutoverRollsBackWhenSessionWorkspaceChanged(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newStoppedReplacementStore(t, filepath.Join(t.TempDir(), "replacement.sqlite"))
 	t.Cleanup(func() { _ = s.Close() })
@@ -146,6 +149,7 @@ func TestReplacementCutoverRollsBackWhenSessionWorkspaceChanged(t *testing.T) {
 }
 
 func TestReplacementCutoverRejectsQuarantinedBinding(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newStoppedReplacementStore(t, filepath.Join(t.TempDir(), "replacement.sqlite"))
 	t.Cleanup(func() { _ = s.Close() })
@@ -167,6 +171,7 @@ func TestReplacementCutoverRejectsQuarantinedBinding(t *testing.T) {
 }
 
 func TestReplacementHandoffSettlesMovedWorkspaceAtomically(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newStoppedReplacementStore(t, filepath.Join(t.TempDir(), "replacement.sqlite"))
 	t.Cleanup(func() { _ = s.Close() })

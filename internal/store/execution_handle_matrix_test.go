@@ -104,6 +104,7 @@ func seedHandle(t *testing.T, s *Store, attempt string, seed handleSeed) {
 // EXECUTION_HANDLE_MATRIX_OUT names a file the observed matrix is written there
 // as a Markdown table, which is how the audit's matrix is generated.
 func TestExecutionHandleAdmissionMatrix(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	seeds := handleSeeds()
 	observed := map[string]map[string]bool{}
@@ -150,6 +151,7 @@ func TestExecutionHandleAdmissionMatrix(t *testing.T) {
 // raw writes. The database itself, not only the Go callers, must refuse every
 // one, because a released execution may never be reopened, deleted or replaced.
 func TestReleasedExecutionHandleIsImmutableToEveryWriter(t *testing.T) {
+	t.Parallel()
 	statements := map[string]string{
 		"update_state":               `UPDATE execution_handles SET state = 'RUNNING' WHERE attempt_id = 'attempt-m'`,
 		"update_operation":           `UPDATE execution_handles SET op_id = 'op-x', op_kind = 'MESSAGE' WHERE attempt_id = 'attempt-m'`,

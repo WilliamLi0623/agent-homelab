@@ -105,6 +105,7 @@ func (f *p3Fixture) start() {
 func (f *p3Fixture) recordPath() string { return filepath.Join(f.root, runIdentity(f.req), "run.json") }
 
 func TestP3RealContractExchange(t *testing.T) {
+	t.Parallel()
 	f := newP3Fixture(t)
 	f.start()
 	ctx := context.Background()
@@ -251,6 +252,7 @@ func (f *p3Fixture) assertLostStart(t *testing.T) {
 }
 
 func TestP3LostReplyRestartKeepsFence(t *testing.T) {
+	t.Parallel()
 	f := newP3Fixture(t)
 	ctx := context.Background()
 	f.client.config.WorkerHosts = map[int]WorkerHost{f.req.WorkerID: x2Host(f.req.Host)}
@@ -344,6 +346,7 @@ func TestP3LostReplyRestartKeepsFence(t *testing.T) {
 }
 
 func TestP3WorkerExitQuiescenceAndBundle(t *testing.T) {
+	t.Parallel()
 	f := newP3Fixture(t)
 	dir := t.TempDir()
 	pidPath := filepath.Join(dir, "descendant")
@@ -434,6 +437,7 @@ func TestP3WorkerExitQuiescenceAndBundle(t *testing.T) {
 }
 
 func TestP3EventSchemaBoundsAndDiagnostics(t *testing.T) {
+	t.Parallel()
 	s, r := p3Client(t, "exit 1\n")
 	e := P3EventObservation{ProtocolVersion: 1, RequestHash: nativeRequest(r).Hash(), Attempt: 1, Sequence: 1, Time: "2026-10-15T00:00:00Z", Kind: "started", RunID: runIdentity(r), State: "starting"}
 	line, _ := json.Marshal(e)
@@ -466,6 +470,7 @@ func TestP3EventSchemaBoundsAndDiagnostics(t *testing.T) {
 }
 
 func TestP3StatusSchemaAndBinding(t *testing.T) {
+	t.Parallel()
 	_, r := p3Client(t, "exit 1\n")
 	valid := map[string]any{"protocol_version": 1, "request_hash": nativeRequest(r).Hash(), "attempt": 1, "run_id": runIdentity(r), "state": "finished", "created": "2026-10-15T00:00:00Z", "harness": "codex", "base": r.BaseRef, "result_commit": strings.Repeat("b", 40), "exit_code": 0, "quiescent": true, "live_processes": 0, "cancel_requested": false, "bytes": 10, "lines": 1, "truncated": false, "outcome_uncertain": false}
 	b, _ := json.Marshal(valid)
@@ -512,6 +517,7 @@ func TestP3StatusSchemaAndBinding(t *testing.T) {
 }
 
 func TestP3TransportCancellationAndInjection(t *testing.T) {
+	t.Parallel()
 	s, r := p3Client(t, "exec sleep 30\n")
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()

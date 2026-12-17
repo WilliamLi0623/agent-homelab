@@ -21,6 +21,7 @@ func (b x3CrashOnClose) Close() error {
 // validating platform. Only the mutation reply is interrupted: the platform
 // has already applied its visible effect, but its async task is still running.
 func TestX3LostTaskReply(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"clone", "config", "boot", "destroy"} {
 		for _, cut := range []string{"lost-reply", "crash-before-save"} {
 			t.Run(step+"/"+cut, func(t *testing.T) {
@@ -124,6 +125,7 @@ func x3MissingReceipt(t *testing.T, s *Server, f *x3Platform) {
 }
 
 func TestX3LegacyConfigReadbackCannotAuthorizeBoot(t *testing.T) {
+	t.Parallel()
 	for _, observed := range []bool{false, true} {
 		t.Run(map[bool]string{false: "unobserved", true: "observed"}[observed], func(t *testing.T) {
 			f := &lxcPlatform{t: t, taskStatus: "stopped", taskExit: "OK", readFail: "config"}

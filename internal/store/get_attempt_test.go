@@ -9,6 +9,7 @@ import (
 )
 
 func TestGetAttemptReturnsExistingAttempt(t *testing.T) {
+	t.Parallel()
 	database := newTestStore(t)
 	task := failedTask(t, database, "task-1")
 	insertAttempt(t, database, "attempt-1", task.ID, 1, domain.AttemptCompleted)
@@ -23,6 +24,7 @@ func TestGetAttemptReturnsExistingAttempt(t *testing.T) {
 }
 
 func TestGetAttemptReturnsNotFoundForUnknownAttempt(t *testing.T) {
+	t.Parallel()
 	database := newTestStore(t)
 	task := failedTask(t, database, "task-1")
 
@@ -33,6 +35,7 @@ func TestGetAttemptReturnsNotFoundForUnknownAttempt(t *testing.T) {
 }
 
 func TestGetAttemptReturnsNotFoundForAttemptOwnedByAnotherTask(t *testing.T) {
+	t.Parallel()
 	database := newTestStore(t)
 	firstTask := failedTask(t, database, "task-1")
 	secondTask := failedTask(t, database, "task-2")

@@ -13,6 +13,7 @@ import (
 )
 
 func TestTokenNeverAppearsInLogsOrReplies(t *testing.T) {
+	t.Parallel()
 	fake := newFakeProxmox()
 	var auditBuf bytes.Buffer
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NewAuditLogger(&auditBuf))
@@ -35,6 +36,7 @@ func TestTokenNeverAppearsInLogsOrReplies(t *testing.T) {
 }
 
 func TestRedirectOnMutatingCallRefusedUnknownKept(t *testing.T) {
+	t.Parallel()
 	var arrivals int
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		arrivals++
@@ -62,6 +64,7 @@ func TestRedirectOnMutatingCallRefusedUnknownKept(t *testing.T) {
 }
 
 func TestMalformedReplyNeverSettles(t *testing.T) {
+	t.Parallel()
 	for _, status := range []string{"", "running-ish", "RUNNING ", " succeeded", "done?", "ok", "unknown-lower"} {
 		if _, err := ParseRunStatus(status); err == nil {
 			t.Fatalf("ParseRunStatus(%q) = nil, want error", status)
@@ -93,6 +96,7 @@ func TestMalformedReplyNeverSettles(t *testing.T) {
 }
 
 func TestAuditOneNDJSONLinePerToolCall(t *testing.T) {
+	t.Parallel()
 	fake := newFakeProxmox()
 	var buf bytes.Buffer
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NewAuditLogger(&buf))
@@ -123,6 +127,7 @@ func TestAuditOneNDJSONLinePerToolCall(t *testing.T) {
 }
 
 func TestToolAnnotations(t *testing.T) {
+	t.Parallel()
 	tools := ToolTable()
 	byName := make(map[string]ToolDefinition)
 	for _, tool := range tools {
@@ -152,6 +157,7 @@ func TestToolAnnotations(t *testing.T) {
 }
 
 func TestRollbackNeedsExplicitConfirmation(t *testing.T) {
+	t.Parallel()
 	fake := newFakeProxmox()
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
 	err := srv.RollbackVM101(context.Background(), RollbackParams{CardID: "c1", IdempotencyKey: "c1:attempt:1:rollback", Confirm: false})
@@ -165,6 +171,7 @@ func TestRollbackNeedsExplicitConfirmation(t *testing.T) {
 }
 
 func TestRunTimeoutUncertainExit78OnlyReconcileSettles(t *testing.T) {
+	t.Parallel()
 	fake := newFakeProxmox()
 	ssh := newFakeSSH()
 	ssh.startErr = context.DeadlineExceeded
@@ -184,6 +191,7 @@ func TestRunTimeoutUncertainExit78OnlyReconcileSettles(t *testing.T) {
 }
 
 func TestVM101RunStartsRefused(t *testing.T) {
+	t.Parallel()
 	srv := NewServer(newFakeProxmox(), newFakeSSH(), testConfig(t), NullAudit())
 	for _, card := range []string{"c1", "c2"} {
 		_, err := srv.StartRun(context.Background(), StartRunRequest{Budget: testBudget(), Host: "vm101", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: card, IdempotencyKey: card + ":attempt:1:start"})
@@ -194,6 +202,7 @@ func TestVM101RunStartsRefused(t *testing.T) {
 }
 
 func TestConfigFromEnvOnly(t *testing.T) {
+	t.Parallel()
 	env := trustEnv(t)
 	env["HOMELAB_OPS_MCP_MAX_WORKERS"] = "8"
 	cfg, err := LoadConfig(env)
@@ -206,6 +215,7 @@ func TestConfigFromEnvOnly(t *testing.T) {
 }
 
 func TestH3ExistingTagWithDifferentProfileConflicts(t *testing.T) {
+	t.Parallel()
 	fake := newFakeProxmox()
 	// The platform record (tag source of truth) already pins card-1 to large.
 	fake.guests[3010] = ProxmoxGuest{VMID: 3010, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-card-1"}, Status: WorkerStatusRunning, CardID: "card-1", IdempotencyKey: "card-1:attempt:1:create", Profile: ProfileLarge}
@@ -220,6 +230,7 @@ func TestH3ExistingTagWithDifferentProfileConflicts(t *testing.T) {
 }
 
 func TestH3RepeatedKeyReturnsPersistedReceipt(t *testing.T) {
+	t.Parallel()
 	fake := newFakeProxmox()
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
 	ctx := context.Background()
@@ -243,6 +254,7 @@ func TestH3RepeatedKeyReturnsPersistedReceipt(t *testing.T) {
 }
 
 func TestH4UncertainCreateReconcileFindsTaggedInstance(t *testing.T) {
+	t.Parallel()
 	fake := newFakeProxmox()
 	fake.createErr = context.DeadlineExceeded
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
@@ -273,6 +285,7 @@ func TestH4UncertainCreateReconcileFindsTaggedInstance(t *testing.T) {
 }
 
 func TestStartRunIdempotentRepeatReadsBack(t *testing.T) {
+	t.Parallel()
 	fake := newFakeProxmox()
 	ssh := newFakeSSH()
 	srv := NewServer(fake, ssh, testConfig(t), NullAudit())
@@ -296,6 +309,7 @@ func TestStartRunIdempotentRepeatReadsBack(t *testing.T) {
 }
 
 func TestFinishedMetadataDoesNotAuthorizeAnotherAttempt(t *testing.T) {
+	t.Parallel()
 	fake := newFakeProxmox()
 	ssh := newFakeSSH()
 	srv := NewServer(fake, ssh, testConfig(t), NullAudit())
@@ -319,6 +333,7 @@ func TestFinishedMetadataDoesNotAuthorizeAnotherAttempt(t *testing.T) {
 }
 
 func TestBoundedRepliesNeverCarrySecrets(t *testing.T) {
+	t.Parallel()
 	fake := newFakeProxmox()
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
 	srv.SetTokenForTest("secret-token-xyz-123")
@@ -337,6 +352,7 @@ func TestBoundedRepliesNeverCarrySecrets(t *testing.T) {
 }
 
 func TestCallToolDispatchesGuardrailedTools(t *testing.T) {
+	t.Parallel()
 	fake := newFakeProxmox()
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
 	ctx := context.Background()

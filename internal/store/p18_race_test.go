@@ -34,6 +34,7 @@ func p18OpenIndependent(t *testing.T, path string, n int) []*Store {
 // SQLITE_BUSY from this read-then-write transaction; that topology is excluded
 // by the instance lock and is not asserted here.
 func TestP18ConcurrentDuplicateCreateTaskYieldsOneTask(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "p18.sqlite")
 	shared := p18OpenIndependent(t, path, 1)[0]
 	stores := make([]*Store, 8)
@@ -127,6 +128,7 @@ func p18RaceFixture(t *testing.T, stores int) ([]*Store, string, string) {
 // P18 cell (b) cancel racing complete, both serial orders. The concurrent test
 // below cannot be relied on to hit each order, so each is pinned explicitly.
 func TestP18CancelAndFinalizeInEitherOrderNeverProduceMixedOutcome(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	t.Run("finalize then cancel", func(t *testing.T) {
 		stores, taskID, attemptID := p18RaceFixture(t, 1)
@@ -154,6 +156,7 @@ func TestP18CancelAndFinalizeInEitherOrderNeverProduceMixedOutcome(t *testing.T)
 // FinalizeAttemptSuccess race on independent Store handles. Whichever commits
 // first wins and the durable result is never a mix.
 func TestP18CancelRacingFinalizeNeverProducesMixedOutcome(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for round := 0; round < 8; round++ {
 		stores, taskID, attemptID := p18RaceFixture(t, 2)

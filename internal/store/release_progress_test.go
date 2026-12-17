@@ -10,6 +10,7 @@ import (
 )
 
 func TestReleaseProgressIsIdempotentAndPreservesIdentity(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	request := ReleaseProgressRequest{TaskID: "task", AttemptID: "attempt", VMID: 3010, Generation: "gen-1", KubeNode: "node-3010"}
 	first, created, err := s.EnsureReleaseProgress(context.Background(), request)
@@ -27,6 +28,7 @@ func TestReleaseProgressIsIdempotentAndPreservesIdentity(t *testing.T) {
 }
 
 func TestReleaseProgressDoesNotRegressAndPersistsUnknown(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	_, _, err := s.EnsureReleaseProgress(context.Background(), ReleaseProgressRequest{TaskID: "task", AttemptID: "attempt", VMID: 3010, Generation: "gen", KubeNode: "node"})
 	if err != nil {
@@ -58,6 +60,7 @@ func TestReleaseProgressDoesNotRegressAndPersistsUnknown(t *testing.T) {
 }
 
 func TestReleaseProgressRejectsUnsafeInputs(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	for _, request := range []ReleaseProgressRequest{{AttemptID: "a", VMID: 3010, Generation: "g", KubeNode: "n"}, {TaskID: "t", AttemptID: "a", VMID: 220, Generation: "g", KubeNode: "n"}} {
 		if _, _, err := s.EnsureReleaseProgress(context.Background(), request); !errors.Is(err, ErrReleaseProgressInvalid) {
@@ -95,6 +98,7 @@ func settleReleaseObservation(t *testing.T, s *Store, step, resolution, nonce st
 }
 
 func TestReconcileReleaseObservationBindsStepAndAudit(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	unknownReleaseFixture(t, s)
 	audit := ReconcileAudit{Operator: "task-recovery-operator", Confirmation: "observed cordon fence", EvidenceRef: "evidence-1"}
@@ -129,6 +133,7 @@ func TestReconcileReleaseObservationBindsStepAndAudit(t *testing.T) {
 }
 
 func TestReconcileReleaseObservationCompletesObservedEffect(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	unknownReleaseFixture(t, s)
 	audit := ReconcileAudit{Operator: "task-recovery-operator", Confirmation: "guest verified stopped", EvidenceRef: "evidence-1"}
@@ -149,6 +154,7 @@ func TestReconcileReleaseObservationCompletesObservedEffect(t *testing.T) {
 }
 
 func TestReconcileReleaseObservationRejectsAmbiguousResolution(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	unknownReleaseFixture(t, s)
 	audit := ReconcileAudit{Operator: "task-recovery-operator", Confirmation: "observed", EvidenceRef: "evidence-1"}
@@ -168,6 +174,7 @@ func TestReconcileReleaseObservationRejectsAmbiguousResolution(t *testing.T) {
 }
 
 func TestReconcileReleaseObservationConsumesNonceOnce(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	unknownReleaseFixtureAt(t, s, ReleaseStepVerifyIdentity)
 	audit := ReconcileAudit{Operator: "task-recovery-operator", Confirmation: "observed", EvidenceRef: "evidence-1"}
@@ -204,6 +211,7 @@ func TestReconcileReleaseObservationConsumesNonceOnce(t *testing.T) {
 }
 
 func TestReconcileReleaseObservationRefusesAbsentEffect(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	unknownReleaseFixture(t, s)
 	audit := ReconcileAudit{Operator: "task-recovery-operator", Confirmation: "observed", EvidenceRef: "evidence-1"}
@@ -221,6 +229,7 @@ func TestReconcileReleaseObservationRefusesAbsentEffect(t *testing.T) {
 }
 
 func TestReconcileReleaseObservationRefusesObservedVerification(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	unknownReleaseFixtureAt(t, s, ReleaseStepVerifyIdentity)
 	audit := ReconcileAudit{Operator: "task-recovery-operator", Confirmation: "observed", EvidenceRef: "evidence-1"}
@@ -238,6 +247,7 @@ func TestReconcileReleaseObservationRefusesObservedVerification(t *testing.T) {
 }
 
 func TestReconcileReleaseObservationRejectsStaleOccurrence(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	unknownReleaseFixtureAt(t, s, ReleaseStepVerifyIdentity)
 	audit := ReconcileAudit{Operator: "task-recovery-operator", Confirmation: "observed", EvidenceRef: "evidence-1"}
@@ -270,6 +280,7 @@ func TestReconcileReleaseObservationRejectsStaleOccurrence(t *testing.T) {
 }
 
 func TestReconcileReleaseObservationRejectsStaleStep(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	unknownReleaseFixture(t, s)
 	audit := ReconcileAudit{Operator: "task-recovery-operator", Confirmation: "observed", EvidenceRef: "evidence-1"}
@@ -297,6 +308,7 @@ func TestReconcileReleaseObservationRejectsStaleStep(t *testing.T) {
 }
 
 func TestReconcileReleaseObservationRejectsIdentityMismatch(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	unknownReleaseFixture(t, s)
 	audit := ReconcileAudit{Operator: "task-recovery-operator", Confirmation: "observed", EvidenceRef: "evidence-1"}
@@ -313,6 +325,7 @@ func TestReconcileReleaseObservationRejectsIdentityMismatch(t *testing.T) {
 }
 
 func TestReconcileReleaseObservationAtomicOnAuditFailure(t *testing.T) {
+	t.Parallel()
 	s := openCapacityTestStore(t)
 	unknownReleaseFixtureAt(t, s, ReleaseStepVerifyIdentity)
 	if _, err := s.db.Exec(`CREATE TRIGGER test_block_release_audit BEFORE INSERT ON task_events WHEN NEW.event_type='release.reconciled' BEGIN SELECT RAISE(ABORT,'fixture audit failure'); END`); err != nil {

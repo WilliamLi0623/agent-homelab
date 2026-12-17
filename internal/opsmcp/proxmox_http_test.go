@@ -9,6 +9,7 @@ import (
 )
 
 func TestProxmoxExactTaskReceiptAndNullWriteReply(t *testing.T) {
+	t.Parallel()
 	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPut {
 			io.WriteString(w, `{"data":null}`)
@@ -33,6 +34,7 @@ func TestProxmoxExactTaskReceiptAndNullWriteReply(t *testing.T) {
 }
 
 func TestProxmoxWorkerLifecycleWithLocalAPI(t *testing.T) {
+	t.Parallel()
 	f := &lxcPlatform{t: t, taskStatus: "stopped", taskExit: "OK"}
 	s := lxcServer(t, f, testConfig(t))
 	ctx := context.Background()

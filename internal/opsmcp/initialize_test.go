@@ -7,6 +7,7 @@ import (
 )
 
 func TestX2InitializeLibraryRefusesUnsafeDirectory(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"symlink", "ancestor", "mode"} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()

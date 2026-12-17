@@ -11,6 +11,7 @@ import (
 )
 
 func TestIntakeReceiptUsesStoredBindingAndChecksRequest(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	ctx := context.Background()
 	want := domain.NewTask("task-a", "owner/repo", "main", "change", "card-a")
@@ -34,6 +35,7 @@ func TestIntakeReceiptUsesStoredBindingAndChecksRequest(t *testing.T) {
 }
 
 func TestIntakeRejectsAmbiguousRequestHash(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	ctx := context.Background()
 	first := domain.NewTask("task-a", "owner/repo\x00main", "ref", "change", "card-a")
@@ -53,6 +55,7 @@ func TestIntakeRejectsAmbiguousRequestHash(t *testing.T) {
 }
 
 func TestIntakeRejectsSharedTaskBinding(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	ctx := context.Background()
 	want := domain.NewTask("task-a", "owner/repo", "main", "change", "card-a")
@@ -78,6 +81,7 @@ func TestIntakeRejectsSharedTaskBinding(t *testing.T) {
 }
 
 func TestIntakeCreationRejectsOrphanedBinding(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	ctx := context.Background()
 	want := domain.NewTask("task-a", "owner/repo", "main", "change", "card-a")
@@ -103,6 +107,7 @@ func TestIntakeCreationRejectsOrphanedBinding(t *testing.T) {
 }
 
 func TestIntakeAndQuotaWritersWaitForConcurrentWriter(t *testing.T) {
+	t.Parallel()
 	for _, operation := range []string{"intake", "quota"} {
 		t.Run(operation, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "controller.sqlite")

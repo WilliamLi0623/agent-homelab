@@ -12,6 +12,7 @@ import (
 )
 
 func TestW1VM101StartDisabled(t *testing.T) {
+	t.Parallel()
 	ssh := newFakeSSH()
 	cfg := testConfig(t)
 	s := NewServer(newFakeProxmox(), ssh, cfg, NullAudit())
@@ -24,6 +25,7 @@ func TestW1VM101StartDisabled(t *testing.T) {
 	}
 }
 func TestW1HostileTerminalEventRejected(t *testing.T) {
+	t.Parallel()
 	_, r := p3Client(t, "exit 1\n")
 	e := P3EventObservation{ProtocolVersion: 1, RequestHash: nativeRequest(r).Hash(), Attempt: 1, Sequence: 1, Time: "2026-10-20T00:00:00Z", Kind: "exit", RunID: runIdentity(r), State: "finished"}
 	b, _ := json.Marshal(e)
@@ -40,6 +42,7 @@ func TestW1HostileTerminalEventRejected(t *testing.T) {
 }
 
 func TestW1NativeProjectionPreservesProvenanceAndBounds(t *testing.T) {
+	t.Parallel()
 	s, r := p3Client(t, "exit 0\n")
 	var stream bytes.Buffer
 	for i := 1; i <= 250; i++ {

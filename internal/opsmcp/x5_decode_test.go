@@ -7,6 +7,7 @@ import (
 )
 
 func TestX5ProductionDecode(t *testing.T) {
+	t.Parallel()
 	r := StartRunRequest{Budget: testBudget(), WorkerID: 3000, ObjectiveSHA256: strings.Repeat("a", 64), Host: "pve-node", Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 	zero := 0
 	p := P3RunObservation{ProtocolVersion: 1, RequestHash: nativeRequest(r).Hash(), Attempt: 1, RunID: RunIdentity(r), State: "finished", Created: "2026-10-22T00:00:00Z", Harness: "codex", Base: r.BaseRef, ResultCommit: r.BaseRef, ExitCode: &zero, Quiescent: true}

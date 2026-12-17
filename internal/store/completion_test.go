@@ -8,6 +8,7 @@ import (
 )
 
 func TestRecordAttemptCompletionAtomicallyPersistsSafeCompletion(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	task := failedTask(t, s, "completion-task")
 	insertAttempt(t, s, "completion-attempt", task.ID, 1, "RUNNING")
@@ -40,6 +41,7 @@ func TestRecordAttemptCompletionAtomicallyPersistsSafeCompletion(t *testing.T) {
 }
 
 func TestRecordAttemptCompletionValidatesStrictlyAndRequiresOwnership(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	task := failedTask(t, s, "completion-validation")
 	insertAttempt(t, s, "completion-validation-attempt", task.ID, 1, "RUNNING")
@@ -65,6 +67,7 @@ func TestRecordAttemptCompletionValidatesStrictlyAndRequiresOwnership(t *testing
 }
 
 func TestRecordAttemptCompletionReplayIsIdempotentAndConflictsAreExplicit(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	task := failedTask(t, s, "completion-replay")
 	insertAttempt(t, s, "completion-replay-attempt", task.ID, 1, "RUNNING")

@@ -57,6 +57,7 @@ func newFixtureSSHExecutor(t *testing.T, cfg Config) (*ForcedSSH, error) {
 }
 
 func TestX1TrustRefusals(t *testing.T) {
+	t.Parallel()
 	cases := map[string]func(map[string]string){}
 	put := func(e map[string]string, key, s string) {
 		t.Helper()
@@ -221,6 +222,7 @@ func TestX1PinnedSSHArgvAndFences(t *testing.T) {
 }
 
 func TestX1SecureFileTypesAndFraming(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"ancestor-symlink", "hardlink", "fifo", "directory", "relative", "whitespace", "expansion", "traversal", "empty", "oversized", "duplicate-key", "folded-key", "null", "invalid-public-wire", "extra-key"} {
 		t.Run(kind, func(t *testing.T) {
 			env := trustEnv(t)
@@ -339,6 +341,7 @@ func TestX1PinnedTLSAndProxyIsolation(t *testing.T) {
 }
 
 func TestX1CanonicalPublicKeyFingerprints(t *testing.T) {
+	t.Parallel()
 	wireKey := func(fields ...[]byte) string {
 		wire := []byte{}
 		for _, field := range fields {
@@ -373,6 +376,7 @@ func TestX1CanonicalPublicKeyFingerprints(t *testing.T) {
 }
 
 func TestX1TrustPathsAreNotCredentialNames(t *testing.T) {
+	t.Parallel()
 	for name := range testfixture.TrustFiles(t, "worker.example.invalid") {
 		if credentialName(name) {
 			t.Fatal("path input classified as credential", name)
