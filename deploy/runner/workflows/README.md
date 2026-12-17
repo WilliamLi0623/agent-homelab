@@ -50,7 +50,7 @@ bash scripts/check-ci-runner-policy.sh --self-hosted deploy/runner/workflows/ci.
    or to a public repository. Prefer just-in-time or ephemeral registration
    so that no long-lived registration credential stays on the runner.
 3. Copy both files into that repository's `.github/workflows/`, replacing
-   the hosted `ci.yml`.
+   the hosted `verify.yml`.
 4. In that repository's `scripts/check-ci-runner-policy.py`, change
    `ACTIVE_WORKFLOW_MODE = "hosted"` to `ACTIVE_WORKFLOW_MODE = "self-hosted"`.
    The workflow's own policy step then validates `.github/workflows` against

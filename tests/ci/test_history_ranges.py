@@ -16,14 +16,14 @@ from test_scope_decision import SyntheticRepo, decide
 from test_workflow_policy import POLICY, ROOT, parse
 
 
-SCAN = 'Scan submitted commit range'
-IDENTITY = 'Check pull request commit identity'
+SCAN = 'Scan commit range for secrets'
+IDENTITY = 'Check commit identity'
 ZERO = '0' * 40
 
 
 class HistoryRangeTests(unittest.TestCase):
     def setUp(self):
-        steps = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['history']['steps']
+        steps = parse((ROOT / '.github/workflows/verify.yml').read_text())['jobs']['tree-hygiene']['steps']
         self.steps = {s['name']: s for s in steps if s.get('name') in (SCAN, IDENTITY)}
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -133,7 +133,7 @@ class HistoryRangeTests(unittest.TestCase):
                 (SCAN, 'workflow_dispatch', self.repo.base))
 
     def scope_step(self):
-        steps = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['scope']['steps']
+        steps = parse((ROOT / '.github/workflows/verify.yml').read_text())['jobs']['change-scope']['steps']
         return next(step for step in steps if step.get('id') == 'decide')
 
     def round_two_old_script(self, script):
@@ -759,9 +759,9 @@ class HistoryRangeTests(unittest.TestCase):
 
     def test_history_mutations_are_effective_and_rejected_by_policy(self):
         from mutation_sweep import history_script_mutations, yaml
-        workflow = parse((ROOT / '.github/workflows/ci.yml').read_text())
+        workflow = parse((ROOT / '.github/workflows/verify.yml').read_text())
         counts = []
-        for index, step in enumerate(workflow['jobs']['history']['steps']):
+        for index, step in enumerate(workflow['jobs']['tree-hygiene']['steps']):
             if step.get('name') not in (SCAN, IDENTITY):
                 continue
             seen = set()
@@ -771,7 +771,7 @@ class HistoryRangeTests(unittest.TestCase):
                     seen.add(name)
                     self.assertNotEqual(script, step['run'])
                     candidate = copy.deepcopy(workflow)
-                    candidate['jobs']['history']['steps'][index]['run'] = script
+                    candidate['jobs']['tree-hygiene']['steps'][index]['run'] = script
                     with self.assertRaises(POLICY.PolicyError):
                         POLICY.check(parse(yaml(candidate)))
             self.assertTrue({'abbreviated-range', 'drop-ref-status', 'narrow-range',

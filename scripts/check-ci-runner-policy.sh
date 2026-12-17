@@ -2,7 +2,7 @@
 # Require the reviewed GitHub Actions workflow contracts.
 # Unsupported YAML or routing fails closed; see the parser for the accepted subset.
 # Usage: ./scripts/check-ci-runner-policy.sh [--self-hosted] [workflow.yml]
-# No argument checks .github/workflows/ci.yml against the hosted-only rules,
+# No argument checks .github/workflows/verify.yml against the hosted-only rules,
 # the .github/workflows inventory, and the preserved self-hosted workflows in
 # deploy/runner/workflows/ against the contracts they ran under. An explicit
 # file is checked against the hosted contract, or with --self-hosted against
@@ -22,7 +22,7 @@ if [ "$#" -gt 1 ]; then
   echo "usage: $0 [--self-hosted] [workflow.yml]" >&2
   exit 2
 fi
-workflow=${1:-"$(dirname "$0")/../.github/workflows/ci.yml"}
+workflow=${1:-"$(dirname "$0")/../.github/workflows/verify.yml"}
 if [ ! -f "$workflow" ] || [ -L "$workflow" ] || [ ! -r "$workflow" ]; then
   echo "FAIL: cannot read a regular CI policy workflow" >&2
   exit 2
