@@ -724,7 +724,7 @@ def backup_reaper_behavior_results():
 
 
 def run():
-    hosted = parse((ROOT / '.github/workflows/ci.yml').read_text())
+    hosted = parse((ROOT / '.github/workflows/verify.yml').read_text())
     preserved = parse((ROOT / 'deploy/runner/workflows/ci.yml').read_text())
     assert all(fields['runs-on'] == 'ubuntu-24.04' for fields in hosted['jobs'].values()), \
         'every active job must run on the pinned hosted label'
@@ -737,7 +737,7 @@ def run():
     results = (python_contract_results() + python_contract_behavior_results()
                + backup_reaper_behavior_results())
     with tempfile.TemporaryDirectory() as tmp:
-        sources = (('hosted', ROOT / '.github/workflows/ci.yml', False),
+        sources = (('hosted', ROOT / '.github/workflows/verify.yml', False),
                    ('preserved', ROOT / 'deploy/runner/workflows/ci.yml', True),
                    ('manual', ROOT / 'deploy/runner/workflows/runner-reset-acceptance.yml', True))
         for prefix, source, self_hosted in sources:

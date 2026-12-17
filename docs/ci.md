@@ -1,9 +1,9 @@
 # Continuous integration
 
-CI is one workflow, [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
+CI is one workflow, [`.github/workflows/verify.yml`](../.github/workflows/verify.yml).
 Every job runs on a GitHub-hosted runner with a pinned image label
 (`ubuntu-24.04`). No job needs a secret, so the workflow is safe to run for
-pull requests from forks. A single aggregate job, `CI required result`, is the
+pull requests from forks. A single aggregate job, `Merge Gate`, is the
 status check that branch protection requires.
 
 ## Triggers and concurrency
@@ -19,14 +19,14 @@ status check that branch protection requires.
 
 | Job | Check name | Runs | Needs |
 | --- | --- | --- | --- |
-| `scope` | CI scope | Full-history checkout of the submitted head; decides whether the change is docs-only | - |
-| `history` | Secrets, hygiene and commit identity | Pinned gitleaks over the submitted commit range, `scripts/check-public-hygiene.sh`, and on pull requests `scripts/check-commit-identity.sh` | - |
-| `ui` | Hermes profiles and UI | Hermes template validation, `npm ci`, `npm test -- --run`, `npm run build` in `ui/` | - |
-| `go` | Go build, vet and umask 077 packages | `go build ./...`, `go vet ./...`, the ops/bridge/scorer packages under umask 077 | `scope` |
-| `go-test` | Go test (shard 1-4) | `go test -p 4 -count=1` under umask 022, packages split into four measured shards | `scope` |
-| `race` | Go race detector (shard 1-3) | `go test -race` for the same six packages across three shards | `scope` |
-| `python` | Python and offline contracts (group 1-6) | Go 1.27.5, then `scripts/run-python-contracts.py --group N`: the CI, provisioning, profile and recovery suites and the two offline site preflights | `scope` |
-| `required` | CI required result | Fails unless every job above succeeded, or the heavy jobs were skipped by a docs-only decision | all |
+| `change-scope` | Change Scope | Full-history checkout of the submitted head; decides whether the change is docs-only | - |
+| `tree-hygiene` | Tree & Commit Hygiene | Pinned gitleaks over the submitted commit range, `scripts/check-public-hygiene.sh`, and on pull requests `scripts/check-commit-identity.sh` | - |
+| `web-ui` | Web UI & Templates | Hermes template validation, `npm ci`, `npm test -- --run`, `npm run build` in `ui/` | - |
+| `go-build` | Go Build & Vet | `go build ./...`, `go vet ./...`, the ops/bridge/scorer packages under umask 077 | `change-scope` |
+| `go-unit` | Go Unit Suite (1-4/4) | `go test -p 4 -count=1` under umask 022, packages split into four measured shards | `change-scope` |
+| `go-race` | Go Race Suite (1-3/3) | `go test -race` for the same six packages across three shards | `change-scope` |
+| `offline-contracts` | Offline Contracts (1-6/6) | Go 1.27.5, then `scripts/run-python-contracts.py --group N`: the CI, provisioning, profile and recovery suites and the two offline site preflights | `change-scope` |
+| `merge-gate` | Merge Gate | Fails unless every job above succeeded, or the heavy jobs were skipped by a docs-only decision | all |
 
 At most 14 heavy jobs run at once (18 total job instances), which leaves room under the GitHub Free plan's 20
 concurrent jobs per account for other workflows and repositories.
@@ -59,17 +59,17 @@ base and the head. If every changed path is under `docs/`
 read), or is one of `README.md`, `README.zh-CN.md`, `README.zh-TW.md`,
 `README.ja.md`, `README.ko.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`,
 `CONTRIBUTING.md`, `REVIEW.md`, `SECURITY.md` or `LICENSE`, the heavy jobs
-(`go`, `go-test`, `race`, `python`) are skipped. For a push to `main`, they
+(`go-build`, `go-unit`, `go-race`, `offline-contracts`) are skipped. For a push to `main`, they
 are skipped only for a merge commit whose tree equals that of its second
 parent, that is, a merged branch whose exact tree was already tested.
-`history` and `ui` always run.
+`tree-hygiene` and `web-ui` always run.
 Anything unexpected (a failed lookup, an empty diff, a shallow clone, an
 unknown event) runs the full suite. `tests/ci/test_inert_paths.py` fails if
 code or tests start reading one of the docs-only paths.
 
 ### The required check
 
-`CI required result` runs even when other jobs fail or are skipped, and reads
+`Merge Gate` runs even when other jobs fail or are skipped, and reads
 each job's result. Only an explicit docs-only decision from a successful
 `scope` job allows the four heavy jobs to be `skipped`; any other `skipped`,
 `failure` or `cancelled` result fails the check. Branch protection therefore
@@ -89,7 +89,7 @@ A pull request from a fork runs exactly the same jobs as one from a branch of
 this repository, once a maintainer has approved the run (see the settings
 below). No step is gated on who opened the pull request: the jobs need no
 secrets, the token is read-only, and the runners are disposable, so there is
-nothing to protect by skipping them, and `CI required result` reports the real
+nothing to protect by skipping them, and `Merge Gate` reports the real
 results. (The former self-hosted workflow skipped every step for anyone but
 the owner, which made the required check fail for every outside contributor.)
 
@@ -132,11 +132,11 @@ explains how to rewrite the commits with a GitHub noreply address.
    `-timeout` on every `go test`; no condition on who opened or triggered the
    run; no containers, services, environments, reusable workflows or ignored
    failures.
-2. The exact reviewed content of `ci.yml`. Any change to the workflow also
+2. The exact reviewed content of `verify.yml`. Any change to the workflow also
    needs the matching change in `scripts/check-ci-runner-policy.py`, so a
    workflow edit is always visible as a policy edit in review.
 
-The directory may contain only `ci.yml` and the scanner's `.gitleaksignore`.
+The directory may contain only `verify.yml` and the scanner's `.gitleaksignore`.
 
 In every workflow file it checks, including the preserved self-hosted ones in
 `deploy/runner/workflows/`, every job and step `if:` is judged on its whole
@@ -198,7 +198,7 @@ These are repository settings, not files, so they must be checked by hand:
   repository's jobs. Delete the credential files from the runner host and its
   snapshots as well.
 - **Rules > Rulesets** for `main`: require the status check
-  `CI required result` from GitHub Actions; block force pushes and deletion.
+  `Merge Gate` from GitHub Actions; block force pushes and deletion.
 - **Code security:** secret scanning with push protection, private
   vulnerability reporting and Dependabot alerts (required). Dependabot
   security updates are recommended: they open pull requests for vulnerable
@@ -249,10 +249,10 @@ The Python contracts need Linux (`/proc` and pidfd support), `ssh-keygen`,
 
 | Job | Needs | Provided by |
 | --- | --- | --- |
-| `scope`, `history` | `git`, `bash`, `curl`, `tar`, `sha256sum`; gitleaks 8.30.1 | runner image; gitleaks downloaded and hash-checked |
-| `ui` | Python 3 with `venv`; Node 22.23.3 and npm | runner image (Python); `actions/setup-node` |
-| `go`, `go-test`, `race` | Go 1.27.5; `ssh`, `ssh-keygen` | `actions/setup-go`; runner image (checked by the OpenSSH step) |
-| `python` | Python 3 with `venv`; Go 1.27.5 (group 4 builds Go binaries in `test_reproducible` and `test_worker_image`); `git`, `bash`, `flock`, `openssl`, `ssh`, `timeout` | runner image; `actions/setup-go` in every group |
+| `change-scope`, `tree-hygiene` | `git`, `bash`, `curl`, `tar`, `sha256sum`; gitleaks 8.30.1 | runner image; gitleaks downloaded and hash-checked |
+| `web-ui` | Python 3 with `venv`; Node 22.23.3 and npm | runner image (Python); `actions/setup-node` |
+| `go-build`, `go-unit`, `go-race` | Go 1.27.5; `ssh`, `ssh-keygen` | `actions/setup-go`; runner image (checked by the OpenSSH step) |
+| `offline-contracts` | Python 3 with `venv`; Go 1.27.5 (group 4 builds Go binaries in `test_reproducible` and `test_worker_image`); `git`, `bash`, `flock`, `openssl`, `ssh`, `timeout` | runner image; `actions/setup-go` in every group |
 
 The policy requires that every job which runs `go build`, `go vet`, `go test`,
 `go run`, `go list` or `scripts/run-python-contracts.py` installs Go 1.27.5

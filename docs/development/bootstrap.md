@@ -14,7 +14,7 @@ These are standard external tools, not commands supplied by this repository:
 
 | Tool | Source-check use |
 | --- | --- |
-| Go (`go`) | [go.mod](../../go.mod) declares Go 1.25.0; the checked-in [CI workflow](../../.github/workflows/ci.yml) selects 1.27.5. Record the version actually used; this is not evidence of a fresh pass on either version. |
+| Go (`go`) | [go.mod](../../go.mod) declares Go 1.25.0; the checked-in [Verify workflow](../../.github/workflows/verify.yml) selects 1.27.5. Record the version actually used; this is not evidence of a fresh pass on either version. |
 | Git (`git`) | Checkout, diffs and synthetic repository tests. |
 | Bash (`bash`) and standard Unix utilities | Repository shell checks and local process fixtures. |
 | Python 3 (`python3`) | Required by the public hygiene checker and its regression suite. |
@@ -106,7 +106,7 @@ bash scripts/test-check-scripts.sh
 ## CI source contracts
 
 The [CI guide](../ci.md) describes the GitHub-hosted jobs and the aggregate
-**CI required result** check (the self-hosted setup is preserved in
+**Merge Gate** check (the self-hosted setup is preserved in
 [the runner hardening history](../ci-runner-hardening.md)).
 Its race/umask scope is six ops, bridge and scorer packages; Store/Session race
 coverage remains deferred. Python jobs exercise CI, profile, provisioning and

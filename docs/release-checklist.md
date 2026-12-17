@@ -42,7 +42,7 @@ cancelled and historical checks are not current passes.
   version and verified binary digest, rules/configuration digest, exact scope and
   commands, exit codes, redaction settings and reviewed exceptions. Gitleaks is
   an external prerequisite, not bundled here; the checked-in
-  [CI workflow](../.github/workflows/ci.yml) pins v8.30.1 and uses `--redact`.
+  [Verify workflow](../.github/workflows/verify.yml) pins v8.30.1 and uses `--redact`.
   That configuration is a reference, not evidence of this candidate's scan.
   Where a scanner does not cover ref/tag metadata, review that metadata separately.
 - [ ] Scan reports and diagnostics are redacted before retention or sharing.
