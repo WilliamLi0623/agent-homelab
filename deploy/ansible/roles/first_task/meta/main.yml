@@ -3,7 +3,7 @@ galaxy_info:
   role_name: first_task
   author: agent-homelab contributors
   description: Optional, confirm-gated submission of one minimal task with state read-back.
-  license: Apache-2.0
+  license: Apache-2.0 OR MIT
   min_ansible_version: "2.17"
   platforms:
     - name: Ubuntu

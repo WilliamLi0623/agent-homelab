@@ -179,4 +179,4 @@ merge gate above, and every commit uses a GitHub noreply e-mail address.
 
 ## License
 
-[Apache-2.0](LICENSE)
+Dual-licensed under [Apache-2.0](LICENSE) or [MIT](LICENSE-MIT), at your option.
