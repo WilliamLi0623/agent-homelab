@@ -113,17 +113,39 @@ func TestCodexCustodyStatusAndPruneSafety(t *testing.T) {
 		t.Fatalf("expected --confirm without --prune refusal")
 	}
 
-	// 5. --check-invariants passes when clean and --max-usage-pct fails when threshold is reached.
+	// 5. --check-invariants passes when clean and --prom-out writes Prometheus textfile metrics.
+	promPath := filepath.Join(tmp, "metrics", "codex_homelab.prom")
 	var invBuf bytes.Buffer
-	if err := run(ctx, []string{"--db", dbPath, "--custody-root", custodyRoot, "--quota-bytes", "10000", "--max-usage-pct", "50", "--check-invariants"}, noEnv, &invBuf, fixedNow); err != nil {
+	if err := run(ctx, []string{"--db", dbPath, "--custody-root", custodyRoot, "--quota-bytes", "10000", "--max-usage-pct", "50", "--check-invariants", "--prom-out", promPath}, noEnv, &invBuf, fixedNow); err != nil {
 		t.Fatalf("expected invariants & <50%% usage to pass, got %v", err)
 	}
 	var invOut outputSummary
 	if err := json.Unmarshal(invBuf.Bytes(), &invOut); err != nil {
 		t.Fatal(err)
 	}
-	if invOut.UnknownAttempts == nil || *invOut.UnknownAttempts != 0 || invOut.OpenRelease == nil || *invOut.OpenRelease != 0 {
+	if invOut.UnknownAttempts == nil || *invOut.UnknownAttempts != 0 || invOut.OpenRelease == nil || *invOut.OpenRelease != 0 || invOut.CapacityNodes == nil || *invOut.CapacityNodes != 0 {
 		t.Fatalf("expected zero invariants in summary, got %+v", invOut)
+	}
+	promRaw, err := os.ReadFile(promPath)
+	if err != nil {
+		t.Fatalf("read prom-out: %v", err)
+	}
+	promText := string(promRaw)
+	for _, want := range []string{
+		"codex_controller_custody_bytes 3072",
+		"codex_controller_custody_quota_bytes 10000",
+		"codex_controller_custody_usage_percent 30.72",
+		`codex_controller_custody_keys{state="settled"} 1`,
+		`codex_controller_custody_keys{state="live"} 1`,
+		"codex_controller_unknown_attempts 0",
+		"codex_controller_open_release 0",
+		"codex_controller_capacity_nodes 0",
+		`codex_controller_tasks_total{state="RUNNING"} 1`,
+		`codex_controller_tasks_total{state="CANCELLED"} 2`,
+	} {
+		if !strings.Contains(promText, want) {
+			t.Fatalf("missing metric line %q in prom output:\n%s", want, promText)
+		}
 	}
 	if err := run(ctx, []string{"--db", dbPath, "--custody-root", custodyRoot, "--quota-bytes", "10000", "--max-usage-pct", "30"}, noEnv, &invBuf, fixedNow); err == nil || !strings.Contains(err.Error(), "reached threshold") {
 		t.Fatalf("expected max-usage-pct failure, got %v", err)

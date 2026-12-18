@@ -42,23 +42,28 @@ WARN_PCT="$1"
 for unit in codex-controller-v3 codex-mcp-gateway codex-task-ui-bff; do
   printf '%s=%s\n' "$unit" "$(systemctl is-active "$unit")"
 done
+if systemctl list-unit-files codex-custody-check.timer --no-legend | grep -q .; then
+  printf 'codex-custody-check.timer=%s\n' "$(systemctl is-active codex-custody-check.timer)"
+fi
+curl -fsS http://127.0.0.1:8080/ >/dev/null
+echo "ui_index=200"
 sqlite3 /var/lib/codex-controller/controller.sqlite "
 SELECT 'capacity_nodes', count(*) FROM capacity_nodes;
 SELECT 'unknown_attempts', count(*) FROM task_attempts WHERE state='UNKNOWN';
 SELECT 'open_release', count(*) FROM release_progress WHERE state!='COMPLETED';
 "
 if [ -x /usr/local/bin/codex-custody ]; then
-  CUSTODY_JSON="$(/usr/local/bin/codex-custody --db /var/lib/codex-controller/controller.sqlite --execution-config /etc/codex-controller/revival-20261110/execution.json)"
-  python3 - "$CUSTODY_JSON" "$WARN_PCT" <<'PY'
+  CUSTODY_JSON="$(/usr/local/bin/codex-custody \
+    --db /var/lib/codex-controller/controller.sqlite \
+    --execution-config /etc/codex-controller/revival-20261110/execution.json \
+    --max-usage-pct "$WARN_PCT" \
+    --check-invariants)"
+  python3 - "$CUSTODY_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
-warn = float(sys.argv[2])
 print("custody_keys=%s settled=%s live=%s used_bytes=%s usage_pct=%s%%" % (
     d["total_keys"], d["settled_keys"], d["live_keys"], d["total_bytes"], d["usage_percent"]
 ))
-if d["usage_percent"] >= warn:
-    print("WARNING: custody usage %s%% >= %s%%" % (d["usage_percent"], warn), file=sys.stderr)
-    sys.exit(1)
 PY
 fi
 EOF
