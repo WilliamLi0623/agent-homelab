@@ -95,7 +95,12 @@ The controller decides **what** logical task happens. The model router decides *
 | `<runner-guest>` `codex-special-runner` | exceptional compatibility, recovery, and dangerous workloads | design intent: explicit `vm-special` only; not implemented, no code routes there |
 | LXC3000–3899 | dedicated or shared K3s agent capacity | default path |
 
-The roles are the V3 design. Guest names, taints and live placement are deployment facts that source code cannot prove; this document does not claim they were re-checked, and the canonical live state is `docs/CURRENT_STATE.md`. What the code does enforce: dynamic VMIDs are allocated only inside 3000–3899 (`cmd/controller/config.go:17-18`), the template VMID must lie in 3900–3902 (`cmd/controller/config.go:19-20`), and the Controller never allocates the reserved IDs 3004, 3005, 3006, 3013, 3090 and 3900–3902 (`cmd/controller/main.go:80`).
+The roles are the historical V3 design, now superseded in live execution by
+PR #249 (`CODEX_CAPACITY_MODE=k3s-pod`): in `k3s-pod` mode the Controller
+admits ephemeral hardened Kubernetes Pods on a dedicated KVM K3s worker VM
+with Kueue quota admission instead of cloning dynamic Proxmox LXCs (`3000–3899`)
+and without requiring a Proxmox API token at runtime. The dynamic-LXC adapter
+(`capacity_mode=dynamic-lxc`) remains available behind explicit configuration.
 
 ## Task path
 
