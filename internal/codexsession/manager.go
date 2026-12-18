@@ -115,7 +115,7 @@ func RoutePinFromThread(thread AppServerThread) (RoutePin, error) {
 	}
 	pin := RoutePin{Provider: thread.ModelProvider, Model: thread.Model, Effort: *thread.ReasoningEffort}
 	switch {
-	case thread.ModelProvider == "openai" && thread.Model == "gpt-6-luna" && *thread.ReasoningEffort == "high":
+	case thread.ModelProvider == "openai" && thread.Model == "gpt-6.3-astra" && *thread.ReasoningEffort == "medium":
 		pin.Mode = "normal"
 	case thread.ModelProvider == "osc" && thread.Model == "muse-spark-1.3-contributor" && *thread.ReasoningEffort == "xhigh":
 		pin.Mode = "quota_fallback"

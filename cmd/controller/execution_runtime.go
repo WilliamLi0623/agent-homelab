@@ -99,6 +99,11 @@ func loadPreparedExecution(path, databasePath string, config *environmentConfig,
 	if _, err := modelrouter.Resolve(mode, modelrouter.RoleWorker, config.Routes); err != nil {
 		return nil, executionRefusal("default worker route is not fully configured")
 	}
+	if config.Routes.StrongWorkerMode != "" {
+		if _, err := modelrouter.Resolve(config.Routes.StrongWorkerMode, modelrouter.RoleWorker, config.Routes); err != nil {
+			return nil, executionRefusal("strong worker route is not fully configured")
+		}
+	}
 	var settings executionConfiguration
 	if err := readExecutionJSON("execution config", path, ownerUID, &settings); err != nil {
 		return nil, err

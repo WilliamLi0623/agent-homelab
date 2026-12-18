@@ -122,7 +122,7 @@ func TestSessionHTTPCoordinatorAppServerIntegrationPinsRoutesAndFailsClosed(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resumed.Pin.Provider != "openai" || resumed.Pin.Model != "gpt-6-luna" || resumed.Pin.Generation != 1 {
+	if resumed.Pin.Provider != "openai" || resumed.Pin.Model != "gpt-6.3-astra" || resumed.Pin.Generation != 1 {
 		t.Fatalf("existing thread changed route after quota transition: %+v", resumed.Pin)
 	}
 
@@ -174,7 +174,7 @@ func TestSessionHTTPFullMockedRouteApprovalContinuationAndRecovery(t *testing.T)
 	}
 	cookie := localUICookie(t, handler)
 	first := createHTTPIntegrationSession(t, handler, cookie, "run one harmless step")
-	if first.Session.Provider != "openai" || first.Session.Model != "gpt-6-luna" || first.Session.Effort != "high" || first.Session.Generation != 1 {
+	if first.Session.Provider != "openai" || first.Session.Model != "gpt-6.3-astra" || first.Session.Effort != "medium" || first.Session.Generation != 1 {
 		t.Fatalf("first session route=%+v", first.Session)
 	}
 
@@ -240,13 +240,13 @@ func TestSessionHTTPFullMockedRouteApprovalContinuationAndRecovery(t *testing.T)
 	if fallback.Session.Provider != "osc" || fallback.Session.Model != "muse-spark-1.3-contributor" || fallback.Session.Effort != "xhigh" || fallback.Session.Generation != 2 {
 		t.Fatalf("mock exhaustion did not pin Spark/xhigh: %+v", fallback.Session)
 	}
-	if firstPinned := manager.Get(first.Session.ID); firstPinned == nil || firstPinned.Pin.Provider != "openai" || firstPinned.Pin.Model != "gpt-6-luna" || firstPinned.Pin.Generation != 1 {
+	if firstPinned := manager.Get(first.Session.ID); firstPinned == nil || firstPinned.Pin.Provider != "openai" || firstPinned.Pin.Model != "gpt-6.3-astra" || firstPinned.Pin.Generation != 1 {
 		t.Fatalf("quota transition mutated existing thread pin: %+v", firstPinned)
 	}
 	awaitIntegrationTurnCompletion(t, manager.Get(fallback.Session.ID))
 
 	recovered := createHTTPIntegrationSession(t, handler, cookie, "quota recovered; new thread only")
-	if recovered.Session.Provider != "openai" || recovered.Session.Model != "gpt-6-luna" || recovered.Session.Effort != "high" || recovered.Session.Generation != 3 {
+	if recovered.Session.Provider != "openai" || recovered.Session.Model != "gpt-6.3-astra" || recovered.Session.Effort != "medium" || recovered.Session.Generation != 3 {
 		t.Fatalf("recovered quota route=%+v", recovered.Session)
 	}
 	awaitIntegrationTurnCompletion(t, manager.Get(recovered.Session.ID))
@@ -262,7 +262,7 @@ func TestSessionHTTPFullMockedRouteApprovalContinuationAndRecovery(t *testing.T)
 	if resumed == nil {
 		t.Fatal("original thread resume returned no managed session")
 	}
-	if resumed.Pin.Provider != "openai" || resumed.Pin.Model != "gpt-6-luna" || resumed.Pin.Generation != 1 {
+	if resumed.Pin.Provider != "openai" || resumed.Pin.Model != "gpt-6.3-astra" || resumed.Pin.Generation != 1 {
 		t.Fatalf("original thread did not resume with its initial pin: pin=%+v", resumed.Pin)
 	}
 	if err := <-serverDone; err != nil {
@@ -400,7 +400,7 @@ func serveTask6LifecycleAppServer(t *testing.T, conn net.Conn) error {
 		writeAppServerResponse(t, conn, request.ID, map[string]any{"turn": map[string]any{"id": turnID}})
 		return nil
 	}
-	firstID, err := startThread("openai", "gpt-6-luna", "high", 1)
+	firstID, err := startThread("openai", "gpt-6.3-astra", "medium", 1)
 	if err != nil {
 		return err
 	}
@@ -446,7 +446,7 @@ func serveTask6LifecycleAppServer(t *testing.T, conn net.Conn) error {
 	if _, err := conn.Write([]byte(`{"method":"turn/completed","params":{"threadId":"thread-2","turn":{"id":"turn-3","status":"completed"}}}` + "\n")); err != nil {
 		return err
 	}
-	recoveredID, err := startThread("openai", "gpt-6-luna", "high", 3)
+	recoveredID, err := startThread("openai", "gpt-6.3-astra", "medium", 3)
 	if err != nil {
 		return err
 	}
@@ -464,7 +464,7 @@ func serveTask6LifecycleAppServer(t *testing.T, conn net.Conn) error {
 		return errors.New("resume attempted to change the pinned provider")
 	}
 	thread := threads[firstID]
-	writeAppServerResponse(t, conn, resume.ID, map[string]any{"thread": thread, "modelProvider": "openai", "model": "gpt-6-luna", "reasoningEffort": "high", "approvalPolicy": "on-request"})
+	writeAppServerResponse(t, conn, resume.ID, map[string]any{"thread": thread, "modelProvider": "openai", "model": "gpt-6.3-astra", "reasoningEffort": "medium", "approvalPolicy": "on-request"})
 	return nil
 }
 

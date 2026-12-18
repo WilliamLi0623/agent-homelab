@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -56,6 +57,8 @@ type KubernetesConfig struct {
 	EphemeralStorageLimit   string
 	ActiveDeadlineSeconds   int64
 	HardenedPodSecurity     bool
+	ToolchainHostPath       string
+	ToolchainPaths          []string
 	HTTPClient              *http.Client
 	DrainTimeout            time.Duration
 	DrainPollInterval       time.Duration
@@ -114,6 +117,9 @@ func (c KubernetesConfig) ValidateConfig() error {
 	if c.ActiveDeadlineSeconds < 0 {
 		return errors.New("Kubernetes activeDeadlineSeconds must not be negative")
 	}
+	if err := validateToolchainConfig(c.ToolchainHostPath, c.ToolchainPaths); err != nil {
+		return err
+	}
 	if c.QueueName == "" {
 		if c.CPURequest != "" || c.MemoryRequest != "" || c.CPULimit != "" || c.MemoryLimit != "" {
 			return errors.New("Kubernetes resource requests and limits require a Kueue queue")
@@ -136,6 +142,26 @@ func (c KubernetesConfig) ValidateConfig() error {
 	}
 	if (c.CPULimit == "") != (c.MemoryLimit == "") {
 		return errors.New("Kubernetes CPU and memory limits must be configured together")
+	}
+	return nil
+}
+
+func validateToolchainConfig(hostPath string, paths []string) error {
+	if hostPath == "" {
+		if len(paths) > 0 {
+			return errors.New("KUBERNETES_TOOLCHAIN_PATHS requires KUBERNETES_TOOLCHAIN_HOST_PATH")
+		}
+		return nil
+	}
+	cleanHost := path.Clean(hostPath)
+	if cleanHost != hostPath || !strings.HasPrefix(cleanHost, "/opt/") || strings.ContainsAny(hostPath, "\x00\r\n") {
+		return fmt.Errorf("KUBERNETES_TOOLCHAIN_HOST_PATH must be a clean absolute path under /opt/: %q", hostPath)
+	}
+	for _, entry := range paths {
+		cleanEntry := path.Clean(entry)
+		if cleanEntry != entry || !strings.HasPrefix(cleanEntry, "/opt/codex-toolchains/") || strings.ContainsAny(entry, "\x00\r\n") {
+			return fmt.Errorf("KUBERNETES_TOOLCHAIN_PATHS entry must be a clean absolute path under /opt/codex-toolchains/: %q", entry)
+		}
 	}
 	return nil
 }
@@ -312,6 +338,9 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 	if r.config.LegacyAgentdUnfreeze {
 		env = append(env, map[string]string{"name": "HOMELAB_LEGACY_EXECUTABLE_UNFREEZE", "value": "owner-break-glass-retained-line"})
 	}
+	if len(r.config.ToolchainPaths) > 0 {
+		env = append(env, map[string]string{"name": "CODEX_TOOLCHAIN_PATHS", "value": strings.Join(r.config.ToolchainPaths, ":")})
+	}
 	if modelProfile != "" {
 		env = append(env, map[string]string{"name": "CODEX_MODEL_PROFILE", "value": modelProfile})
 	}
@@ -356,6 +385,9 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 	if request.Protocol != nil {
 		container["command"] = []string{"/usr/local/bin/codex-agentd", "--listen", "0.0.0.0:8080"}
 		container["volumeMounts"] = append(container["volumeMounts"].([]any), map[string]any{"name": "worker-repository-policy", "mountPath": r.config.WorkerPolicyPath, "subPath": "policy.json", "readOnly": true})
+	}
+	if r.config.ToolchainHostPath != "" {
+		container["volumeMounts"] = append(container["volumeMounts"].([]any), map[string]any{"name": "codex-toolchains", "mountPath": "/opt/codex-toolchains", "readOnly": true})
 	}
 	resources := map[string]any{
 		"requests": map[string]string{"cpu": r.config.CPURequest, "memory": r.config.MemoryRequest},
@@ -405,6 +437,9 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 	}
 	if request.Protocol != nil {
 		podSpec["volumes"] = append(podSpec["volumes"].([]any), map[string]any{"name": "worker-repository-policy", "secret": map[string]any{"secretName": r.config.WorkerPolicySecretName, "defaultMode": 0600, "items": []any{map[string]any{"key": r.config.WorkerPolicySecretKey, "path": "policy.json", "mode": 0600}}}})
+	}
+	if r.config.ToolchainHostPath != "" {
+		podSpec["volumes"] = append(podSpec["volumes"].([]any), map[string]any{"name": "codex-toolchains", "hostPath": map[string]any{"path": r.config.ToolchainHostPath, "type": "DirectoryOrCreate"}})
 	}
 	if request.NodeName != "" {
 		podSpec["nodeName"] = request.NodeName

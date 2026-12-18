@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -133,6 +134,36 @@ func (t *Terminal) ensureCacheRootLocked() (string, error) {
 	return root, nil
 }
 
+// SanitizeToolchainPaths returns only clean absolute POSIX bin paths strictly
+// inside /opt/codex-toolchains/, ignoring invalid or relative entries.
+func SanitizeToolchainPaths(raw string) []string {
+	var valid []string
+	seen := map[string]struct{}{}
+	for _, entry := range strings.FieldsFunc(raw, func(r rune) bool { return r == ':' || r == ',' }) {
+		p := strings.TrimSpace(entry)
+		if p == "" || strings.ContainsAny(p, "\x00\r\n") {
+			continue
+		}
+		clean := path.Clean(p)
+		if clean != p || !strings.HasPrefix(clean, "/opt/codex-toolchains/") {
+			continue
+		}
+		if _, ok := seen[clean]; ok {
+			continue
+		}
+		seen[clean] = struct{}{}
+		valid = append(valid, clean)
+	}
+	return valid
+}
+
+// BuildWorkerPath returns the deterministic container PATH extended with
+// sanitized read-only host toolchain bin directories.
+func BuildWorkerPath(rawToolchainPaths string) string {
+	parts := append([]string{"/usr/local/bin", "/usr/bin", "/bin"}, SanitizeToolchainPaths(rawToolchainPaths)...)
+	return strings.Join(parts, ":")
+}
+
 func safeTerminalEnvironment(workspace, cacheRoot string) []string {
 	homeDir := filepath.Join(cacheRoot, "home")
 	cacheDir := filepath.Join(cacheRoot, "cache")
@@ -140,6 +171,7 @@ func safeTerminalEnvironment(workspace, cacheRoot string) []string {
 	goModCache := filepath.Join(cacheRoot, "pkg", "mod")
 	goPath := filepath.Join(cacheRoot, "go")
 	tmpDir := filepath.Join(cacheRoot, "tmp")
+	pubCache := filepath.Join(cacheDir, "pub-cache")
 	if runtime.GOOS == "windows" {
 		values := []string{
 			"Path=" + os.Getenv("Path"),
@@ -153,12 +185,13 @@ func safeTerminalEnvironment(workspace, cacheRoot string) []string {
 			"GOMODCACHE=" + goModCache,
 			"GOPATH=" + goPath,
 			"GOTMPDIR=" + tmpDir,
+			"PUB_CACHE=" + pubCache,
 			"CODEX_WORKSPACE=" + workspace,
 		}
 		return appendGitIdentity(values)
 	}
 	values := []string{
-		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"PATH=" + BuildWorkerPath(os.Getenv("CODEX_TOOLCHAIN_PATHS")),
 		"HOME=" + homeDir,
 		"XDG_CACHE_HOME=" + cacheDir,
 		"GOCACHE=" + goCache,
@@ -166,6 +199,7 @@ func safeTerminalEnvironment(workspace, cacheRoot string) []string {
 		"GOPATH=" + goPath,
 		"GOTMPDIR=" + tmpDir,
 		"TMPDIR=" + tmpDir,
+		"PUB_CACHE=" + pubCache,
 		"LANG=C",
 		"CODEX_WORKSPACE=" + workspace,
 	}

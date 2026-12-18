@@ -75,7 +75,7 @@ type SessionHTTPHandler struct {
 func SessionRouteForMode(mode codexrouting.Mode) (SessionRoute, error) {
 	switch mode {
 	case codexrouting.ModeNormal:
-		return SessionRoute{Provider: "openai", Model: "gpt-6-luna", Effort: "high"}, nil
+		return SessionRoute{Provider: "openai", Model: "gpt-6.3-astra", Effort: "medium"}, nil
 	case codexrouting.ModeQuotaFallback:
 		return SessionRoute{Provider: "osc", Model: "muse-spark-1.3-contributor", Effort: "xhigh"}, nil
 	default:

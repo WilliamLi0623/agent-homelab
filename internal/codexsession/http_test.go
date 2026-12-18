@@ -235,7 +235,7 @@ func TestSessionHTTPRequiresExactHostCookieAndOriginForWrites(t *testing.T) {
 func TestSessionHTTPReturnsOnlyRegisteredSessionHistory(t *testing.T) {
 	handler, _, backend := testHTTPHandler(t, codexrouting.RouteDecision{}, false)
 	cookie := localUICookie(t, handler)
-	session, err := backend.CreateThread(context.Background(), ThreadStartOptions{ModelProvider: "openai", Model: "gpt-6-luna", Effort: "high"}, RoutePin{Mode: "normal", Provider: "openai", Model: "gpt-6-luna", Effort: "high"})
+	session, err := backend.CreateThread(context.Background(), ThreadStartOptions{ModelProvider: "openai", Model: "gpt-6.3-astra", Effort: "medium"}, RoutePin{Mode: "normal", Provider: "openai", Model: "gpt-6.3-astra", Effort: "medium"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,7 +279,7 @@ func TestSessionHTTPCreateUsesOnlyNormalRouteAndPinsInitialTurn(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
-	if result.Session.ID != "thread-1" || result.Session.Provider != "openai" || result.Session.Model != "gpt-6-luna" || result.Session.Effort != "high" {
+	if result.Session.ID != "thread-1" || result.Session.Provider != "openai" || result.Session.Model != "gpt-6.3-astra" || result.Session.Effort != "medium" {
 		t.Fatalf("created route=%+v", result.Session)
 	}
 	if len(backend.options) != 1 || backend.options[0].Config != nil || backend.options[0].ModelProvider != "openai" {
@@ -302,7 +302,7 @@ func TestSessionHTTPQuotaTransitionAffectsOnlyNewThreads(t *testing.T) {
 	if second.Code != http.StatusCreated {
 		t.Fatalf("fallback create status=%d: %s", second.Code, second.Body.String())
 	}
-	if backend.created != 2 || backend.routes[0].Provider != "openai" || backend.routes[0].Model != "gpt-6-luna" || backend.routes[1].Provider != "osc" || backend.routes[1].Model != "muse-spark-1.3-contributor" {
+	if backend.created != 2 || backend.routes[0].Provider != "openai" || backend.routes[0].Model != "gpt-6.3-astra" || backend.routes[1].Provider != "osc" || backend.routes[1].Model != "muse-spark-1.3-contributor" {
 		t.Fatalf("new-thread routes=%+v", backend.routes)
 	}
 	if old := backend.Get("thread-1"); old == nil || old.Pin.Provider != "openai" || old.Pin.Generation != 1 {
@@ -396,7 +396,7 @@ func TestSessionHTTPSSEReportsUnexpectedAppServerTermination(t *testing.T) {
 
 func TestSessionHTTPRouteTableIsExplicit(t *testing.T) {
 	normal, err := SessionRouteForMode(codexrouting.ModeNormal)
-	if err != nil || normal.Provider != "openai" || normal.Model != "gpt-6-luna" || normal.Effort != "high" {
+	if err != nil || normal.Provider != "openai" || normal.Model != "gpt-6.3-astra" || normal.Effort != "medium" {
 		t.Fatalf("normal route=%+v err=%v", normal, err)
 	}
 	fallback, err := SessionRouteForMode(codexrouting.ModeQuotaFallback)

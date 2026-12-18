@@ -48,8 +48,8 @@ func (f *fakeExecutor) CreateJob(_ context.Context, r k3s.JobRequest) (k3s.Job, 
 func normalWorkerRoute() *modelrouter.ResolvedRoute {
 	return &modelrouter.ResolvedRoute{
 		Mode: modelrouter.ModeNormal, Generation: 1, Role: modelrouter.RoleWorker,
-		Provider: "openai", Model: "gpt-6-luna", WireAPI: modelrouter.WireAPIResponses,
-		ReasoningEffort: "high", BaseURL: "https://api.openai.com/v1",
+		Provider: "openai", Model: "gpt-6.3-astra", WireAPI: modelrouter.WireAPIResponses,
+		ReasoningEffort: "medium", BaseURL: "https://api.openai.com/v1",
 		SecretName: "openai-model-gateway", SecretKey: "api-key",
 	}
 }
@@ -69,7 +69,7 @@ func TestDispatchCarriesRepositoryBaseRefAndWorkspaceContract(t *testing.T) {
 	if executor.jobs[0].NodeName != "codex-node" {
 		t.Fatalf("job node = %q, want codex-node", executor.jobs[0].NodeName)
 	}
-	if executor.jobs[0].Route == nil || executor.jobs[0].Route.Model != "gpt-6-luna" {
+	if executor.jobs[0].Route == nil || executor.jobs[0].Route.Model != "gpt-6.3-astra" {
 		t.Fatalf("job route = %+v, want frozen normal route", executor.jobs[0].Route)
 	}
 }
@@ -84,9 +84,9 @@ func TestDispatchValidatesRouteBeforeCreatingCapacityOrJob(t *testing.T) {
 		Generation:      0,
 		Role:            modelrouter.RoleWorker,
 		Provider:        "openai",
-		Model:           "gpt-6-luna",
+		Model:           "gpt-6.3-astra",
 		WireAPI:         modelrouter.WireAPIResponses,
-		ReasoningEffort: "high",
+		ReasoningEffort: "medium",
 		BaseURL:         "https://api.openai.com/v1",
 		SecretName:      "openai-model-gateway",
 		SecretKey:       "api-key",
@@ -166,9 +166,9 @@ func TestDispatchPropagatesTheFrozenRoutePointerToJob(t *testing.T) {
 		Generation:      1,
 		Role:            modelrouter.RoleWorker,
 		Provider:        "openai",
-		Model:           "gpt-6-luna",
+		Model:           "gpt-6.3-astra",
 		WireAPI:         modelrouter.WireAPIResponses,
-		ReasoningEffort: "high",
+		ReasoningEffort: "medium",
 		BaseURL:         "https://api.openai.com/v1",
 		SecretName:      "openai-model-gateway",
 		SecretKey:       "api-key",

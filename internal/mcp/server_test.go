@@ -92,7 +92,7 @@ func TestControllerForwardingCreatesFrozenRoutesForStartAndRetry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start route = %v", err)
 	}
-	if startedRoute.Mode != "normal" || startedRoute.Generation != 4 || startedRoute.Model != "gpt-6-luna" {
+	if startedRoute.Mode != "normal" || startedRoute.Generation != 4 || startedRoute.Model != "gpt-6.3-astra" {
 		t.Fatalf("start route = %+v, want Controller-resolved normal generation 4 route", startedRoute)
 	}
 	call[DispatchTaskResult](t, server, "dispatch_task", raw(map[string]any{"task_id": created.Task.ID, "attempt_id": started.Attempt.ID, "prompt": "run", "validation_command": []string{"go", "test"}}))
@@ -121,7 +121,7 @@ func TestControllerForwardingCreatesFrozenRoutesForStartAndRetry(t *testing.T) {
 
 func controllerTestRoutes() modelrouter.RouteConfig {
 	return modelrouter.RouteConfig{
-		OpenAI: modelrouter.RouteSettings{Provider: "openai", Model: "gpt-6-luna", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "high", BaseURL: "https://api.openai.com/v1", SecretName: "openai-route", SecretKey: "api-key"},
+		OpenAI: modelrouter.RouteSettings{Provider: "openai", Model: "gpt-6.3-astra", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "medium", BaseURL: "https://api.openai.com/v1", SecretName: "openai-route", SecretKey: "api-key"},
 		Spark:  modelrouter.RouteSettings{Provider: "cch", Model: "muse-spark-1.3-contributor", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "xhigh", BaseURL: "https://cc-hub.example.invalid/v1", SecretName: "cch-route", SecretKey: "api-key"},
 		GLM:    modelrouter.RouteSettings{Provider: "cch", Model: "glm-5.3-flash", WireAPI: modelrouter.WireAPIChatCompletions, ReasoningEffort: "max", BaseURL: "https://cc-hub.example.invalid/v1", SecretName: "cch-route", SecretKey: "api-key"},
 	}

@@ -262,10 +262,45 @@ func TestMigrationV6PreservesV5Data(t *testing.T) {
 	}
 }
 
+func TestStartAttemptWithRouteAcceptsWorkerStrongAndValidatesFixedSpark(t *testing.T) {
+	t.Parallel()
+	s := newTestStore(t)
+	task := domain.NewTask("task-strong-spark", "owner/repo", "main", "objective", "idem-strong-spark")
+	if _, _, err := s.CreateTask(context.Background(), task); err != nil {
+		t.Fatal(err)
+	}
+	sparkRoute := AttemptRouteSnapshot{
+		Mode: "fixed_spark", Generation: 1, Role: "worker", Provider: "cch",
+		Model: "muse-spark-1.3-contributor", WireAPI: "responses", ReasoningEffort: "xhigh",
+		BaseURL: "https://cch.example.invalid/v1", SecretName: "cch-model-gateway", SecretKey: "api-key",
+	}
+	_, attempt, err := s.StartAttemptWithRoute(context.Background(), task.ID, "worker-strong", sparkRoute)
+	if err != nil {
+		t.Fatalf("StartAttemptWithRoute(worker-strong, fixed_spark) error = %v", err)
+	}
+	if attempt.ModelProfile != "worker-strong" {
+		t.Fatalf("attempt profile = %q, want worker-strong", attempt.ModelProfile)
+	}
+	got, err := s.GetAttemptRoute(context.Background(), task.ID, attempt.ID)
+	if err != nil || got != sparkRoute {
+		t.Fatalf("stored spark route = %+v, err=%v; want %+v", got, err, sparkRoute)
+	}
+
+	bad := sparkRoute
+	bad.ReasoningEffort = "medium"
+	badTask := domain.NewTask("task-strong-bad", "owner/repo", "main", "objective", "idem-strong-bad")
+	if _, _, err := s.CreateTask(context.Background(), badTask); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.StartAttemptWithRoute(context.Background(), badTask.ID, "worker-strong", bad); err == nil {
+		t.Fatal("accepted invalid fixed_spark reasoning effort")
+	}
+}
+
 func testAttemptRoute() AttemptRouteSnapshot {
 	return AttemptRouteSnapshot{
 		Mode: "normal", Generation: 7, Role: "worker", Provider: "openai",
-		Model: "gpt-6-luna", WireAPI: "responses", ReasoningEffort: "high",
+		Model: "gpt-6.3-astra", WireAPI: "responses", ReasoningEffort: "medium",
 		BaseURL: "https://api.openai.com/v1", SecretName: "openai-model-gateway", SecretKey: "api-key",
 	}
 }

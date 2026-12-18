@@ -4,7 +4,7 @@ import "testing"
 
 func validRoutes() RouteConfig {
 	return RouteConfig{
-		OpenAI: RouteSettings{Provider: "openai", Model: "gpt-6-luna", WireAPI: WireAPIResponses, ReasoningEffort: "high", BaseURL: "https://api.openai.com/v1", SecretName: "openai-model-gateway", SecretKey: "api-key"},
+		OpenAI: RouteSettings{Provider: "openai", Model: "gpt-6.3-astra", WireAPI: WireAPIResponses, ReasoningEffort: "medium", BaseURL: "https://api.openai.com/v1", SecretName: "openai-model-gateway", SecretKey: "api-key"},
 		Spark:  RouteSettings{Provider: "cch", Model: "muse-spark-1.3-contributor", WireAPI: WireAPIResponses, ReasoningEffort: "xhigh", BaseURL: "https://cc-hub.example.invalid/v1", SecretName: "cch-model-gateway", SecretKey: "api-key"},
 		GLM:    RouteSettings{Provider: "cch", Model: "glm-5.3-flash", WireAPI: WireAPIChatCompletions, ReasoningEffort: "max", BaseURL: "https://cc-hub.example.invalid/v1", SecretName: "cch-model-gateway", SecretKey: "api-key"},
 	}
@@ -20,11 +20,12 @@ func TestResolveFixedRoleRoutes(t *testing.T) {
 		wireAPI  WireAPI
 		effort   string
 	}{
-		{"normal orchestrator", ModeNormal, RoleOrchestrator, "openai", "gpt-6-luna", WireAPIResponses, "high"},
-		{"normal worker", ModeNormal, RoleWorker, "openai", "gpt-6-luna", WireAPIResponses, "high"},
+		{"normal orchestrator", ModeNormal, RoleOrchestrator, "openai", "gpt-6.3-astra", WireAPIResponses, "medium"},
+		{"normal worker", ModeNormal, RoleWorker, "openai", "gpt-6.3-astra", WireAPIResponses, "medium"},
 		{"fallback orchestrator", ModeQuotaFallback, RoleOrchestrator, "cch", "muse-spark-1.3-contributor", WireAPIResponses, "xhigh"},
 		{"fallback worker", ModeQuotaFallback, RoleWorker, "cch", "glm-5.3-flash", WireAPIChatCompletions, "max"},
 		{"explicit fixed GLM worker", ModeFixedGLM, RoleWorker, "cch", "glm-5.3-flash", WireAPIChatCompletions, "max"},
+		{"explicit fixed Spark worker", ModeFixedSpark, RoleWorker, "cch", "muse-spark-1.3-contributor", WireAPIResponses, "xhigh"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -53,6 +54,7 @@ func TestResolveRejectsUnknownModeOrRole(t *testing.T) {
 		{Mode("unknown"), RoleWorker},
 		{ModeNormal, Role("other")},
 		{ModeFixedGLM, RoleOrchestrator},
+		{ModeFixedSpark, RoleOrchestrator},
 	} {
 		if _, err := Resolve(tc.mode, tc.role, validRoutes()); err == nil {
 			t.Fatalf("Resolve(%q, %q) unexpectedly succeeded", tc.mode, tc.role)
@@ -69,7 +71,7 @@ func TestResolveRejectsInvalidRouteConfiguration(t *testing.T) {
 	}{
 		{"wrong GLM transport", ModeQuotaFallback, RoleWorker, func(c *RouteConfig) { c.GLM.WireAPI = WireAPIResponses }},
 		{"wrong fixed GLM transport", ModeFixedGLM, RoleWorker, func(c *RouteConfig) { c.GLM.WireAPI = WireAPIResponses }},
-		{"wrong fixed GLM model", ModeFixedGLM, RoleWorker, func(c *RouteConfig) { c.GLM.Model = "gpt-6-luna" }},
+		{"wrong fixed GLM model", ModeFixedGLM, RoleWorker, func(c *RouteConfig) { c.GLM.Model = "gpt-6.3-astra" }},
 		{"wrong Spark transport", ModeQuotaFallback, RoleOrchestrator, func(c *RouteConfig) { c.Spark.WireAPI = WireAPIChatCompletions }},
 		{"wrong reasoning effort", ModeQuotaFallback, RoleWorker, func(c *RouteConfig) { c.GLM.ReasoningEffort = "xhigh" }},
 		{"wrong model", ModeQuotaFallback, RoleOrchestrator, func(c *RouteConfig) { c.Spark.Model = "unknown-model" }},

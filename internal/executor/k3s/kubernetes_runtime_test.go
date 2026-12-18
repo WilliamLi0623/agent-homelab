@@ -140,7 +140,7 @@ func TestKubernetesRuntimeAppliesResolvedRouteToJob(t *testing.T) {
 	defer server.Close()
 	r := NewKubernetesRuntime(KubernetesConfig{
 		BaseURL: server.URL, Namespace: "default", Token: "secret", WorkerImage: "worker:latest", ServiceAccount: "sa",
-		Model: "gpt-6-luna", ModelProfile: "gpt-6-luna", WireAPI: "responses", ReasoningEffort: "high", OpenAIBaseURL: "https://old.example/v1", ModelSecretName: "old-secret", ModelSecretKey: "old-key", HTTPClient: server.Client(),
+		Model: "gpt-6.3-astra", ModelProfile: "gpt-6.3-astra", WireAPI: "responses", ReasoningEffort: "medium", OpenAIBaseURL: "https://old.example/v1", ModelSecretName: "old-secret", ModelSecretKey: "old-key", HTTPClient: server.Client(),
 	})
 	route := &modelrouter.ResolvedRoute{
 		Mode: modelrouter.ModeQuotaFallback, Generation: 7, Role: modelrouter.RoleWorker,
@@ -233,7 +233,7 @@ func TestKubernetesRuntimeRouteCommandsDeferProviderInitialization(t *testing.T)
 	}{
 		{name: "spark responses", route: modelrouter.ResolvedRoute{Mode: modelrouter.ModeQuotaFallback, Generation: 1, Role: modelrouter.RoleOrchestrator, Provider: "cch", Model: "muse-spark-1.3-contributor", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "xhigh"}},
 		{name: "glm chat", route: modelrouter.ResolvedRoute{Mode: modelrouter.ModeQuotaFallback, Generation: 1, Role: modelrouter.RoleWorker, Provider: "cch", Model: "glm-5.3-flash", WireAPI: modelrouter.WireAPIChatCompletions, ReasoningEffort: "max"}},
-		{name: "openai responses", route: modelrouter.ResolvedRoute{Mode: modelrouter.ModeNormal, Generation: 1, Role: modelrouter.RoleWorker, Provider: "openai", Model: "gpt-6-luna", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "high"}},
+		{name: "openai responses", route: modelrouter.ResolvedRoute{Mode: modelrouter.ModeNormal, Generation: 1, Role: modelrouter.RoleWorker, Provider: "openai", Model: "gpt-6.3-astra", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "medium"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -311,8 +311,8 @@ func TestArchivedRouteRuntimeCreatesJobWithFrozenRoute(t *testing.T) {
 	})
 	route := &modelrouter.ResolvedRoute{
 		Mode: modelrouter.ModeNormal, Generation: 11, Role: modelrouter.RoleWorker,
-		Provider: "openai", Model: "gpt-6-luna", WireAPI: modelrouter.WireAPIResponses,
-		ReasoningEffort: "high", BaseURL: "https://api.openai.com/v1",
+		Provider: "openai", Model: "gpt-6.3-astra", WireAPI: modelrouter.WireAPIResponses,
+		ReasoningEffort: "medium", BaseURL: "https://api.openai.com/v1",
 		SecretName: "openai-model-gateway", SecretKey: "api-key",
 	}
 	job, err := r.CreateJob(context.Background(), JobRequest{
@@ -1087,5 +1087,76 @@ func TestKubernetesRuntimeCleanupDoesNotDeleteOrphanPodWithoutKnownJobUID(t *tes
 	}
 	if podDeletes != 0 {
 		t.Fatalf("deleted %d orphan Pod(s) without a known Job UID", podDeletes)
+	}
+}
+
+func TestKubernetesRuntimeMountsReadOnlyHostToolchains(t *testing.T) {
+	t.Parallel()
+	var manifest map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			writeNotFound(w, r)
+			return
+		}
+		if err := json.NewDecoder(r.Body).Decode(&manifest); err != nil {
+			t.Fatal(err)
+		}
+		w.WriteHeader(http.StatusCreated)
+		writeCreatedJob(w, manifest)
+	}))
+	defer server.Close()
+	r := NewKubernetesRuntime(KubernetesConfig{
+		BaseURL:           server.URL,
+		Namespace:         "default",
+		WorkerImage:       "worker:latest",
+		ServiceAccount:    "sa",
+		Token:             "secret",
+		ToolchainHostPath: "/opt/codex-toolchains",
+		ToolchainPaths:    []string{"/opt/codex-toolchains/dart-sdk/bin"},
+		HTTPClient:        server.Client(),
+	})
+	if _, err := r.CreateJob(context.Background(), JobRequest{TaskID: "task-tc", AttemptID: "attempt-tc"}); err != nil {
+		t.Fatalf("CreateJob() error = %v", err)
+	}
+	spec := manifest["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	volumes := spec["volumes"].([]any)
+	foundVol := false
+	for _, item := range volumes {
+		v := item.(map[string]any)
+		if v["name"] == "codex-toolchains" {
+			hp := v["hostPath"].(map[string]any)
+			if hp["path"] == "/opt/codex-toolchains" && hp["type"] == "DirectoryOrCreate" {
+				foundVol = true
+			}
+		}
+	}
+	if !foundVol {
+		t.Fatalf("missing codex-toolchains hostPath volume: %v", volumes)
+	}
+	container := spec["containers"].([]any)[0].(map[string]any)
+	mounts := container["volumeMounts"].([]any)
+	foundMount := false
+	for _, item := range mounts {
+		m := item.(map[string]any)
+		if m["name"] == "codex-toolchains" && m["mountPath"] == "/opt/codex-toolchains" && m["readOnly"] == true {
+			foundMount = true
+		}
+	}
+	if !foundMount {
+		t.Fatalf("missing readOnly codex-toolchains mount: %v", mounts)
+	}
+	if !containsEnv(container["env"].([]any), "CODEX_TOOLCHAIN_PATHS", "/opt/codex-toolchains/dart-sdk/bin") {
+		t.Fatalf("missing CODEX_TOOLCHAIN_PATHS env: %v", container["env"])
+	}
+
+	for _, bad := range []KubernetesConfig{
+		{BaseURL: "https://k3s.invalid", Namespace: "ns", WorkerImage: "img", ServiceAccount: "sa", Token: "t", ToolchainPaths: []string{"/opt/codex-toolchains/dart-sdk/bin"}},
+		{BaseURL: "https://k3s.invalid", Namespace: "ns", WorkerImage: "img", ServiceAccount: "sa", Token: "t", ToolchainHostPath: "/etc/host"},
+		{BaseURL: "https://k3s.invalid", Namespace: "ns", WorkerImage: "img", ServiceAccount: "sa", Token: "t", ToolchainHostPath: "/opt/codex-toolchains", ToolchainPaths: []string{"/opt/codex-toolchains/../etc"}},
+		{BaseURL: "https://k3s.invalid", Namespace: "ns", WorkerImage: "img", ServiceAccount: "sa", Token: "t", ToolchainHostPath: "/opt/codex-toolchains", ToolchainPaths: []string{"/usr/local/evil"}},
+	} {
+		if err := bad.ValidateConfig(); err == nil {
+			t.Fatalf("ValidateConfig() unexpectedly accepted invalid toolchain config: %+v", bad)
+		}
 	}
 }

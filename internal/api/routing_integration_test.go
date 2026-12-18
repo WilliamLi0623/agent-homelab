@@ -81,7 +81,7 @@ func TestQuotaCoordinatorToFrozenAttemptRouteIntegration(t *testing.T) {
 	secondTask := createTaskWithKey(t, server, "routing-normal-task")
 	second := startIntegrationAttempt(t, server, secondTask)
 	normal, err := base.store.GetAttemptRoute(context.Background(), secondTask, second)
-	if err != nil || normal.Mode != "normal" || normal.Generation != 2 || normal.Provider != "openai" || normal.Model != "gpt-6-luna" || normal.ReasoningEffort != "high" {
+	if err != nil || normal.Mode != "normal" || normal.Generation != 2 || normal.Provider != "openai" || normal.Model != "gpt-6.3-astra" || normal.ReasoningEffort != "medium" {
 		t.Fatalf("normal route=%+v err=%v", normal, err)
 	}
 	reader.err = errors.New("upstream HTTP 503")
@@ -105,7 +105,7 @@ func TestFirstAttemptUsesConfiguredNormalRouteWhenStateIsMissing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetAttemptRoute() error = %v", err)
 	}
-	if route.Mode != "normal" || route.Generation != 1 || route.Provider != "openai" || route.Model != "gpt-6-luna" || route.WireAPI != "responses" || route.ReasoningEffort != "high" {
+	if route.Mode != "normal" || route.Generation != 1 || route.Provider != "openai" || route.Model != "gpt-6.3-astra" || route.WireAPI != "responses" || route.ReasoningEffort != "medium" {
 		t.Fatalf("first attempt route = %+v, want configured normal route at generation 1", route)
 	}
 }

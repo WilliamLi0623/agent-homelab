@@ -19,10 +19,10 @@ func TestSessionManagerPinsThreadAndFansOutEventsAndApprovals(t *testing.T) {
 	t.Cleanup(manager.Close)
 
 	thread := AppServerThread{
-		ID: "thread-1", ModelProvider: "openai", Model: "gpt-6-luna",
-		ReasoningEffort: stringPointer("high"), ThreadSource: stringPointer(sessionUIServiceName),
+		ID: "thread-1", ModelProvider: "openai", Model: "gpt-6.3-astra",
+		ReasoningEffort: stringPointer("medium"), ThreadSource: stringPointer(sessionUIServiceName),
 	}
-	pin := RoutePin{Mode: "normal", Provider: "openai", Model: "gpt-6-luna", Effort: "high", Generation: 7}
+	pin := RoutePin{Mode: "normal", Provider: "openai", Model: "gpt-6.3-astra", Effort: "medium", Generation: 7}
 	session, err := manager.RegisterThread(thread, pin)
 	if err != nil {
 		t.Fatal(err)
@@ -104,8 +104,8 @@ func TestSessionManagerRejectsThreadWithoutSessionMarkerOrMismatchedRoute(t *tes
 		t.Fatal(err)
 	}
 	t.Cleanup(manager.Close)
-	pin := RoutePin{Mode: "normal", Provider: "openai", Model: "gpt-6-luna", Effort: "high"}
-	thread := AppServerThread{ID: "other", ModelProvider: "openai", Model: "gpt-6-luna", ReasoningEffort: stringPointer("high")}
+	pin := RoutePin{Mode: "normal", Provider: "openai", Model: "gpt-6.3-astra", Effort: "medium"}
+	thread := AppServerThread{ID: "other", ModelProvider: "openai", Model: "gpt-6.3-astra", ReasoningEffort: stringPointer("medium")}
 	if _, err := manager.RegisterThread(thread, pin); err == nil {
 		t.Fatal("thread without local UI marker must not be claimed")
 	}
@@ -123,8 +123,8 @@ func TestSessionManagerExplicitlyRejectsUnsupportedPermissionApproval(t *testing
 		t.Fatal(err)
 	}
 	t.Cleanup(manager.Close)
-	thread := AppServerThread{ID: "thread-1", ModelProvider: "openai", Model: "gpt-6-luna", ReasoningEffort: stringPointer("high"), ThreadSource: stringPointer(sessionUIServiceName)}
-	session, err := manager.RegisterThread(thread, RoutePin{Mode: "normal", Provider: "openai", Model: "gpt-6-luna", Effort: "high"})
+	thread := AppServerThread{ID: "thread-1", ModelProvider: "openai", Model: "gpt-6.3-astra", ReasoningEffort: stringPointer("medium"), ThreadSource: stringPointer(sessionUIServiceName)}
+	session, err := manager.RegisterThread(thread, RoutePin{Mode: "normal", Provider: "openai", Model: "gpt-6.3-astra", Effort: "medium"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,12 +174,12 @@ func TestSessionManagerCreateTurnApprovalResumeSecondTurnKeepsRoutePinned(t *tes
 	go func() {
 		initializeFakeAppServer(t, serverConn)
 		start := readAppServerRequest(t, serverConn)
-		if start.Method != "thread/start" || start.Params["modelProvider"] != "openai" || start.Params["model"] != "gpt-6-luna" {
+		if start.Method != "thread/start" || start.Params["modelProvider"] != "openai" || start.Params["model"] != "gpt-6.3-astra" {
 			serverDone <- errorsForTest("initial route was not pinned")
 			return
 		}
-		thread := map[string]any{"id": "thread-1", "modelProvider": "openai", "model": "gpt-6-luna", "reasoningEffort": "high", "threadSource": sessionUIServiceName}
-		writeAppServerResponse(t, serverConn, start.ID, map[string]any{"thread": thread, "modelProvider": "openai", "model": "gpt-6-luna", "reasoningEffort": "high", "approvalPolicy": "on-request"})
+		thread := map[string]any{"id": "thread-1", "modelProvider": "openai", "model": "gpt-6.3-astra", "reasoningEffort": "medium", "threadSource": sessionUIServiceName}
+		writeAppServerResponse(t, serverConn, start.ID, map[string]any{"thread": thread, "modelProvider": "openai", "model": "gpt-6.3-astra", "reasoningEffort": "medium", "approvalPolicy": "on-request"})
 		firstTurn := readAppServerRequest(t, serverConn)
 		if firstTurn.Method != "turn/start" || firstTurn.Params["threadId"] != "thread-1" {
 			serverDone <- errorsForTest("first turn was not associated with the new thread")
@@ -211,8 +211,8 @@ func TestSessionManagerCreateTurnApprovalResumeSecondTurnKeepsRoutePinned(t *tes
 			}
 		}
 		writeAppServerResponse(t, serverConn, resume.ID, map[string]any{
-			"thread":        map[string]any{"id": "thread-1", "modelProvider": "openai", "model": "gpt-6-luna", "reasoningEffort": "high", "threadSource": sessionUIServiceName},
-			"modelProvider": "openai", "model": "gpt-6-luna", "reasoningEffort": "high", "approvalPolicy": "on-request",
+			"thread":        map[string]any{"id": "thread-1", "modelProvider": "openai", "model": "gpt-6.3-astra", "reasoningEffort": "medium", "threadSource": sessionUIServiceName},
+			"modelProvider": "openai", "model": "gpt-6.3-astra", "reasoningEffort": "medium", "approvalPolicy": "on-request",
 		})
 		secondTurn := readAppServerRequest(t, serverConn)
 		if secondTurn.Method != "turn/start" || secondTurn.Params["threadId"] != "thread-1" {
@@ -230,7 +230,7 @@ func TestSessionManagerCreateTurnApprovalResumeSecondTurnKeepsRoutePinned(t *tes
 	}()
 
 	ctx := testAppServerContext(t)
-	pin := RoutePin{Mode: "normal", Provider: "openai", Model: "gpt-6-luna", Effort: "high", Generation: 4}
+	pin := RoutePin{Mode: "normal", Provider: "openai", Model: "gpt-6.3-astra", Effort: "medium", Generation: 4}
 	session, err := manager.CreateThread(ctx, ThreadStartOptions{CWD: "C:/repo", ModelProvider: pin.Provider, Model: pin.Model, Effort: pin.Effort}, pin)
 	if err != nil {
 		t.Fatal(err)
@@ -296,7 +296,7 @@ func TestSessionManagerRecoversRoutePinsFromMarkedAppServerHistory(t *testing.T)
 		}
 		writeAppServerResponse(t, serverConn, request.ID, map[string]any{"data": []any{
 			map[string]any{"id": "fallback-thread", "modelProvider": "osc", "model": "muse-spark-1.3-contributor", "reasoningEffort": "xhigh", "threadSource": sessionUIServiceName, "createdAt": int64(1790000000)},
-			map[string]any{"id": "unrelated", "modelProvider": "openai", "model": "gpt-6-luna", "reasoningEffort": "high", "threadSource": "interactive"},
+			map[string]any{"id": "unrelated", "modelProvider": "openai", "model": "gpt-6.3-astra", "reasoningEffort": "medium", "threadSource": "interactive"},
 		}, "nextCursor": ""})
 		resume := readAppServerRequest(t, serverConn)
 		if resume.Method != "thread/resume" || resume.Params["threadId"] != "fallback-thread" {
@@ -330,8 +330,8 @@ func TestSessionManagerRejectsOverlappingTurnsUntilCompletionEvent(t *testing.T)
 		t.Fatal(err)
 	}
 	t.Cleanup(manager.Close)
-	thread := AppServerThread{ID: "thread-1", ModelProvider: "openai", Model: "gpt-6-luna", ReasoningEffort: stringPointer("high"), ThreadSource: stringPointer(sessionUIServiceName)}
-	session, err := manager.RegisterThread(thread, RoutePin{Mode: "normal", Provider: "openai", Model: "gpt-6-luna", Effort: "high"})
+	thread := AppServerThread{ID: "thread-1", ModelProvider: "openai", Model: "gpt-6.3-astra", ReasoningEffort: stringPointer("medium"), ThreadSource: stringPointer(sessionUIServiceName)}
+	session, err := manager.RegisterThread(thread, RoutePin{Mode: "normal", Provider: "openai", Model: "gpt-6.3-astra", Effort: "medium"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -402,10 +402,10 @@ func TestSessionManagerSurfacesUnexpectedAppServerDisconnectWithoutDroppingSessi
 			t.Cleanup(manager.Close)
 
 			thread := AppServerThread{
-				ID: "thread-1", ModelProvider: "openai", Model: "gpt-6-luna",
-				ReasoningEffort: stringPointer("high"), ThreadSource: stringPointer(sessionUIServiceName),
+				ID: "thread-1", ModelProvider: "openai", Model: "gpt-6.3-astra",
+				ReasoningEffort: stringPointer("medium"), ThreadSource: stringPointer(sessionUIServiceName),
 			}
-			session, err := manager.RegisterThread(thread, RoutePin{Mode: "normal", Provider: "openai", Model: "gpt-6-luna", Effort: "high"})
+			session, err := manager.RegisterThread(thread, RoutePin{Mode: "normal", Provider: "openai", Model: "gpt-6.3-astra", Effort: "medium"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -468,8 +468,8 @@ func TestSessionManagerQueueOverflowReservesTerminalErrorNotice(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(manager.Close)
-	thread := AppServerThread{ID: "thread-1", ModelProvider: "openai", Model: "gpt-6-luna", ReasoningEffort: stringPointer("high"), ThreadSource: stringPointer(sessionUIServiceName)}
-	session, err := manager.RegisterThread(thread, RoutePin{Mode: "normal", Provider: "openai", Model: "gpt-6-luna", Effort: "high"})
+	thread := AppServerThread{ID: "thread-1", ModelProvider: "openai", Model: "gpt-6.3-astra", ReasoningEffort: stringPointer("medium"), ThreadSource: stringPointer(sessionUIServiceName)}
+	session, err := manager.RegisterThread(thread, RoutePin{Mode: "normal", Provider: "openai", Model: "gpt-6.3-astra", Effort: "medium"})
 	if err != nil {
 		t.Fatal(err)
 	}
