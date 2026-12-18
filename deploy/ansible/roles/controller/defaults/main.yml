@@ -36,6 +36,13 @@ homelab_custody_check_enabled: false
 homelab_custody_check_unit: codex-custody-check
 homelab_custody_check_max_usage_pct: 80
 homelab_custody_prom_out: ""
+homelab_node_exporter_enabled: false
+homelab_node_exporter_bind_ip: ""
+homelab_node_exporter_textfile_dir: /var/lib/prometheus/node-exporter
+homelab_backup_enabled: false
+homelab_backup_unit: codex-controller-backup
+homelab_backup_dir: /var/backups/codex-homelab
+homelab_backup_retention_days: 14
 
 # Controller principals: name and scopes of each front service's credential.
 # Scopes: read task-write task-cancel attempt-write turn dispatch complete.

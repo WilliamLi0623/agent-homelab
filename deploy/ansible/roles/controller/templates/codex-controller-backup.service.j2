@@ -1,0 +1,14 @@
+[Unit]
+Description=Codex Controller online SQLite and custody backup
+After={{ homelab_controller_unit }}.service
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/install -d -m 0700 {{ homelab_backup_dir }}
+ExecStart=/usr/bin/sqlite3 /var/lib/codex-controller/controller.sqlite ".backup {{ homelab_backup_dir }}/controller.sqlite.latest"
+ExecStart=/usr/bin/tar --sort=name -czf {{ homelab_backup_dir }}/custody-latest.tar.gz -C /var/lib/codex-controller custody
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadOnlyPaths=/var/lib/codex-controller
+ReadWritePaths={{ homelab_backup_dir }}

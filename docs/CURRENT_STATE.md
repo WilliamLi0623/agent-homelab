@@ -1,5 +1,18 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-12-18 (5-language core guides, Alertmanager Telegram alerting, multi-repo onboarding, and DR backup verification)
+
+Recorded after merging PRs #265 (`8185c3b`), #266 (`badfdf8`), #267 (`52c53ab`), #268 (`d20f339`), #269 (`7759cbc`), and hardening backup/Ansible automation.
+
+- **5-language core documentation convergence (PRs #265, #267)**:
+  Synced all five root READMEs (`README.{md,zh-CN.md,zh-TW.md,ja.md,ko.md}`), updated `docs/architecture.md` (removing stale undeployed notes and reflecting live `k3s-pod` + TLS MCP + Prometheus/Alertmanager/Grafana), and created 5-language versions for `docs/architecture`, `docs/deploy/README`, `deploy/monitoring/README`, and `CONTRIBUTING`.
+- **Live Alertmanager -> Telegram alerting pipeline (PR #268)**:
+  Added `deploy/monitoring/alertmanager.example.yml` (`bot_token_file`, numeric `chat_id`), deployed `prometheus-alertmanager` bound to loopback on `<monitor-guest>` with DNS aligned, wired `alerting.alertmanagers` in Prometheus, and verified a live smoke delivery (`alertmanager_notifications_total{integration="telegram"}=1`, `failed=0`).
+- **Multi-repo worker image & second repository onboarding (`WilliamLi0623/BoPoMoFo`, PR #269)**:
+  Extended `tools/provisioning/worker_image_{derive,layers}.py`, `tools/provisioning/test_worker_image.py`, and `tools/ops/refresh-worker-image.sh` with validated `--extra-source` / `--extra-bundle` and `--k3s-vmid` support (`tools/ops/homelab-healthcheck.sh` also gained `--k3s-vmid` in PR #266). Built and deployed dual-repo image `localhost/codex-worker:main-7759cbc-go1275-git2561` (`sha256:727603d4fafab49924fa373a781394fdadba934fca611a4e389c5b73b2b26246`), updated K8s Secret `controller-revival-repository-policy`, passed 3x `bwrap` checks for both repos, completed a live TLS MCP E2E task on `WilliamLi0623/BoPoMoFo` (`task-7be61378fad820b924ddcea6539ab38d`, `SUCCEEDED`, `codex-publish` dry-run `HOMELAB_ONBOARDING_E2E.txt | 1 +`, `diff_truncated: false`), and pruned superseded worker images.
+- **Backup/DR drill & Ansible role alignment**:
+  Added `tools/ops/homelab-backup.sh` (hot `sqlite3 .backup`, `custody` archive, SHA-256 verification, `PRAGMA integrity_check`, custody `git fsck`), added optional `homelab_node_exporter_*` and `homelab_backup_*` support in `deploy/ansible/roles/controller`, and verified live scheduled backup + restore drill on the Proxmox host.
+
 ## Checkpoint: 2026-12-18 (UI console restoration & live Prometheus/Grafana monitoring deployment, PR #264)
 
 Recorded after restoring the live task console on `<controller-guest>`, merging PR #264 (`2e805cf`), and deploying Prometheus scraping, alerting rules, and Grafana dashboards across `<controller-guest>` and `<monitor-guest>`.

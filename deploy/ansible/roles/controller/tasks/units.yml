@@ -102,3 +102,65 @@
     enabled: true
     state: started
   when: homelab_custody_check_enabled | bool and homelab_manage_system | bool and homelab_guest_proof == '' and not ansible_check_mode
+
+- name: Create prometheus-node-exporter drop-in directory
+  ansible.builtin.file:
+    path: "{{ homelab_target_root }}/etc/systemd/system/prometheus-node-exporter.service.d"
+    state: directory
+    mode: "0755"
+    owner: "{{ homelab_file_owner }}"
+    group: "{{ homelab_file_group }}"
+  when: homelab_node_exporter_enabled | bool
+
+- name: Configure prometheus-node-exporter textfile collector drop-in
+  ansible.builtin.template:
+    src: node-exporter-textfile.conf.j2
+    dest: "{{ homelab_target_root }}/etc/systemd/system/prometheus-node-exporter.service.d/10-textfile.conf"
+    mode: "0644"
+    owner: "{{ homelab_file_owner }}"
+    group: "{{ homelab_file_group }}"
+  when: homelab_node_exporter_enabled | bool
+  notify: [Reload systemd, Restart node exporter]
+
+- name: Ensure prometheus-node-exporter textfile directory exists
+  ansible.builtin.file:
+    path: "{{ homelab_target_root }}{{ homelab_node_exporter_textfile_dir }}"
+    state: directory
+    mode: "0755"
+    owner: "{{ homelab_file_owner }}"
+    group: "{{ homelab_file_group }}"
+  when: homelab_node_exporter_enabled | bool
+
+- name: Enable and start prometheus-node-exporter
+  ansible.builtin.systemd_service:
+    name: prometheus-node-exporter
+    enabled: true
+    state: started
+  when: homelab_node_exporter_enabled | bool and homelab_manage_system | bool and homelab_guest_proof == '' and not ansible_check_mode
+
+- name: Install optional controller backup service unit
+  ansible.builtin.template:
+    src: codex-controller-backup.service.j2
+    dest: "{{ homelab_target_root }}/etc/systemd/system/{{ homelab_backup_unit }}.service"
+    mode: "0644"
+    owner: "{{ homelab_file_owner }}"
+    group: "{{ homelab_file_group }}"
+  when: homelab_backup_enabled | bool
+  notify: [Reload systemd]
+
+- name: Install optional controller backup timer unit
+  ansible.builtin.template:
+    src: codex-controller-backup.timer.j2
+    dest: "{{ homelab_target_root }}/etc/systemd/system/{{ homelab_backup_unit }}.timer"
+    mode: "0644"
+    owner: "{{ homelab_file_owner }}"
+    group: "{{ homelab_file_group }}"
+  when: homelab_backup_enabled | bool
+  notify: [Reload systemd]
+
+- name: Enable and start optional controller backup timer
+  ansible.builtin.systemd_service:
+    name: "{{ homelab_backup_unit }}.timer"
+    enabled: true
+    state: started
+  when: homelab_backup_enabled | bool and homelab_manage_system | bool and homelab_guest_proof == '' and not ansible_check_mode
