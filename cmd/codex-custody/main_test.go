@@ -112,6 +112,22 @@ func TestCodexCustodyStatusAndPruneSafety(t *testing.T) {
 	if err := run(ctx, []string{"--db", dbPath, "--custody-root", custodyRoot, "--confirm"}, noEnv, &pruneBuf, fixedNow); err == nil {
 		t.Fatalf("expected --confirm without --prune refusal")
 	}
+
+	// 5. --check-invariants passes when clean and --max-usage-pct fails when threshold is reached.
+	var invBuf bytes.Buffer
+	if err := run(ctx, []string{"--db", dbPath, "--custody-root", custodyRoot, "--quota-bytes", "10000", "--max-usage-pct", "50", "--check-invariants"}, noEnv, &invBuf, fixedNow); err != nil {
+		t.Fatalf("expected invariants & <50%% usage to pass, got %v", err)
+	}
+	var invOut outputSummary
+	if err := json.Unmarshal(invBuf.Bytes(), &invOut); err != nil {
+		t.Fatal(err)
+	}
+	if invOut.UnknownAttempts == nil || *invOut.UnknownAttempts != 0 || invOut.OpenRelease == nil || *invOut.OpenRelease != 0 {
+		t.Fatalf("expected zero invariants in summary, got %+v", invOut)
+	}
+	if err := run(ctx, []string{"--db", dbPath, "--custody-root", custodyRoot, "--quota-bytes", "10000", "--max-usage-pct", "30"}, noEnv, &invBuf, fixedNow); err == nil || !strings.Contains(err.Error(), "reached threshold") {
+		t.Fatalf("expected max-usage-pct failure, got %v", err)
+	}
 }
 
 func createCustodyTestTask(t *testing.T, st *store.Store, taskID string, finalState domain.TaskState) (string, workerprotocol.Spec) {

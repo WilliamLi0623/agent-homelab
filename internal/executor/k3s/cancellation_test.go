@@ -25,6 +25,7 @@ type stopPlatform struct {
 	podList               string
 	replacement           bool
 	labels                map[string]string
+	cancelState           string
 }
 
 func (p *stopPlatform) roundTrip(r *http.Request) (*http.Response, error) {
@@ -50,7 +51,15 @@ func (p *stopPlatform) roundTrip(r *http.Request) (*http.Response, error) {
 		return reply(202, wp.StopReceipt{Version: 1, Binding: p.request.Binding, OperationID: p.request.OperationID, PreviousRevision: p.request.PreviousRevision, Revision: p.request.Revision, State: wp.StopStopping})
 	case strings.Contains(r.URL.Path, "/v1/cancellations/"):
 		p.reads++
-		return reply(200, wp.StopReceipt{Version: 1, Binding: p.request.Binding, OperationID: p.request.OperationID, PreviousRevision: p.request.PreviousRevision, Revision: p.request.Revision, State: wp.StopQuiescent})
+		state := p.cancelState
+		if state == "" {
+			state = wp.StopQuiescent
+		}
+		rec := wp.StopReceipt{Version: 1, Binding: p.request.Binding, OperationID: p.request.OperationID, PreviousRevision: p.request.PreviousRevision, Revision: p.request.Revision, State: state}
+		if state == wp.StopUnknown {
+			rec.ErrorCode = "outcome_unknown"
+		}
+		return reply(200, rec)
 	case strings.HasSuffix(r.URL.Path, "/pods"):
 		return ambiguousReply(200, p.podList), nil
 	case strings.Contains(r.URL.Path, "/jobs/"):
@@ -434,4 +443,30 @@ func TestCancellationReviewPreflightFailureDoesNotConsumeStop(t *testing.T) {
 	want = append(want, base...)
 	want = append(want, "GET "+c.runtime.podProxyPath(p.input.PodName, "cancellations/"+m.ID)[len(c.runtime.config.BaseURL):])
 	assertCancellationCalls(t, calls, want)
+}
+
+func TestCancellationWorkerUnknownStopMarksMaintenanceUnknown(t *testing.T) {
+	t.Parallel()
+	c, db, m, p := stopFixture(t)
+	var calls []string
+	cancellationProbeTransport(c, p, &calls, "control", nil)
+
+	// First pass submits POST /stop -> StopStopping (leaves state=SUBMITTING).
+	if err := c.ReconcileMaintenance(context.Background(), m); !errors.Is(err, ErrUnknownUnresolved) {
+		t.Fatalf("first pass err = %v, want ErrUnknownUnresolved", err)
+	}
+	afterPost, err := db.GetCancellation(context.Background(), m.ID)
+	if err != nil || afterPost.State != "SUBMITTING" {
+		t.Fatalf("after stop POST = (%+v, %v), want SUBMITTING", afterPost, err)
+	}
+
+	// Second pass reads GET /v1/cancellations/{id} with State=UNKNOWN -> transitions SUBMITTED -> UNKNOWN.
+	p.cancelState = wp.StopUnknown
+	if err := c.ReconcileMaintenance(context.Background(), afterPost); !errors.Is(err, ErrUnknown) {
+		t.Fatalf("unknown stop read err = %v, want ErrUnknown", err)
+	}
+	afterUnknown, err := db.GetCancellation(context.Background(), m.ID)
+	if err != nil || afterUnknown.State != "UNKNOWN" {
+		t.Fatalf("after StopUnknown = (%+v, %v), want UNKNOWN", afterUnknown, err)
+	}
 }
