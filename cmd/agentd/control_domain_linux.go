@@ -79,6 +79,10 @@ func parseDomainStat(raw string) (int, byte, string, error) {
 	return pid, fields[0][0], fields[19], nil
 }
 
+func isProcessGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH)
+}
+
 // killDomainProcess binds a numeric observation to a pidfd and checks the birth
 // identity again before signalling, so a recycled PID is not acted on.
 func killDomainProcess(pid int) (bool, error) {
@@ -87,7 +91,7 @@ func killDomainProcess(pid int) (bool, error) {
 	}
 	path := filepath.Join("/proc", strconv.Itoa(pid), "stat")
 	raw, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
+	if isProcessGone(err) {
 		return false, nil
 	}
 	if err != nil {
@@ -98,7 +102,7 @@ func killDomainProcess(pid int) (bool, error) {
 		return false, errControl
 	}
 	fd, err := unix.PidfdOpen(pid, 0)
-	if errors.Is(err, unix.ESRCH) {
+	if isProcessGone(err) {
 		return false, nil
 	}
 	if err != nil {
@@ -106,7 +110,7 @@ func killDomainProcess(pid int) (bool, error) {
 	}
 	defer unix.Close(fd)
 	again, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
+	if isProcessGone(err) {
 		return false, nil
 	}
 	if err != nil {
@@ -120,6 +124,9 @@ func killDomainProcess(pid int) (bool, error) {
 	// the entire pinned thread group exited; leader state alone proves nothing.
 	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 	if _, err = unix.Poll(poll, 0); err != nil {
+		if isProcessGone(err) {
+			return false, nil
+		}
 		return false, err
 	}
 	if poll[0].Revents&(unix.POLLERR|unix.POLLNVAL) != 0 {
@@ -128,7 +135,7 @@ func killDomainProcess(pid int) (bool, error) {
 	if poll[0].Revents&(unix.POLLIN|unix.POLLHUP) != 0 {
 		return false, nil
 	}
-	if err = unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {
+	if err = unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil && !isProcessGone(err) {
 		return false, fmt.Errorf("stop owned process: %w", err)
 	}
 	return true, nil

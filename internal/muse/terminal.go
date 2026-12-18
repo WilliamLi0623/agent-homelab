@@ -87,10 +87,14 @@ func (t *Terminal) Run(parent context.Context, command string) (ToolResult, erro
 }
 
 func terminalCommand(ctx context.Context, command string) *exec.Cmd {
+	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
-		return exec.CommandContext(ctx, "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command)
+		cmd = exec.CommandContext(ctx, "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command)
+	} else {
+		cmd = exec.CommandContext(ctx, "/bin/sh", "-c", command)
 	}
-	return exec.CommandContext(ctx, "/bin/sh", "-c", command)
+	configureTerminalCommand(cmd)
+	return cmd
 }
 
 func isSafeTerminalCommand(command string) bool {
