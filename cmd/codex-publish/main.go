@@ -402,17 +402,21 @@ func loadGitHubToken(tokenFile string, getenv func(string) string) (string, erro
 		if err != nil {
 			return "", fmt.Errorf("read github token file: %w", err)
 		}
-		token := strings.TrimSpace(string(raw))
+		token := cleanToken(string(raw))
 		if token == "" {
 			return "", errors.New("github token file is empty")
 		}
 		return token, nil
 	}
-	token := strings.TrimSpace(getenv("GITHUB_TOKEN"))
+	token := cleanToken(getenv("GITHUB_TOKEN"))
 	if token == "" {
 		return "", errors.New("--github-token-file or GITHUB_TOKEN is required when --confirm is set")
 	}
 	return token, nil
+}
+
+func cleanToken(raw string) string {
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "\ufeff"))
 }
 
 func githubRemoteURL(baseURL, repository string) (string, error) {

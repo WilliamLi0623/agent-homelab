@@ -81,7 +81,14 @@ func (c *WorkerCoordinator) ReconcileMaintenance(ctx context.Context, m store.Ex
 		_ = c.database.MarkMaintenanceUnknown(context.WithoutCancel(ctx), m.ID)
 		return ErrUnknown
 	}
-	if receipt.ValidateFor(req) != nil || receipt.State != wp.StopQuiescent {
+	if err := receipt.ValidateFor(req); err != nil {
+		return ErrUnknownUnresolved
+	}
+	if receipt.State == wp.StopUnknown {
+		_ = c.database.MarkMaintenanceUnknown(context.WithoutCancel(ctx), m.ID)
+		return ErrUnknown
+	}
+	if receipt.State != wp.StopQuiescent {
 		return ErrUnknownUnresolved
 	}
 	return c.database.RecordMaintenanceQuiescence(ctx, m.ID, receipt)

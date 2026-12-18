@@ -264,6 +264,18 @@ func TestCodexPublishRefusals(t *testing.T) {
 		t.Fatalf("expected missing token refusal")
 	}
 
+	// UTF-8 BOM is stripped from both env and token file
+	if got, err := loadGitHubToken("", func(string) string { return "\ufeffbom_env_tok\r\n" }); err != nil || got != "bom_env_tok" {
+		t.Fatalf("BOM env token = (%q, %v), want bom_env_tok", got, err)
+	}
+	bomToken := filepath.Join(tmp, "bom-token")
+	if err := os.WriteFile(bomToken, []byte("\xef\xbb\xbfbom_file_tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := loadGitHubToken(bomToken, func(string) string { return "" }); err != nil || got != "bom_file_tok" {
+		t.Fatalf("BOM file token = (%q, %v), want bom_file_tok", got, err)
+	}
+
 	// Symlink token file refused
 	realToken := filepath.Join(tmp, "real-token")
 	if err := os.WriteFile(realToken, []byte("tok\n"), 0o600); err != nil {
