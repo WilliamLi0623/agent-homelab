@@ -50,6 +50,9 @@ or event text that comes from the Controller.
 | cleanup | cleanup | 清理 | 清理 | クリーンアップ | 정리 |
 | intake (task intake) | intake | 接收任务 | 接收任務 | タスクの受付 | 작업 접수 |
 | publish / publication | publish | 发布 | 發布 | 公開 | 게시 |
+| copy | copy | 复制 | 複製 | コピー | 복사 |
+| handoff (to human operator) | handoff | 交接 | 交接 | 引き継ぎ | 인수인계 |
+| filter | filter | 筛选 | 篩選 | 絞り込み | 필터 |
 | validate / validation | validation | 验证 | 驗證 | 検証 | 검증 |
 | credential(s) | credential | 凭据 | 憑證 | 認証情報 | 자격 증명 |
 | token | token | 令牌 | 權杖 | トークン | 토큰 |

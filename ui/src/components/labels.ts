@@ -43,6 +43,10 @@ export function stateKey(kind: StateKind, code: string): MessageKey | undefined 
   return Object.hasOwn(stateKeys[kind], code) ? stateKeys[kind][code] : undefined;
 }
 
+export function stateCodes(kind: StateKind): string[] {
+  return Object.keys(stateKeys[kind]);
+}
+
 const failureCodeKeys: Readonly<Record<string, MessageKey>> = {
   setup_failed: "failure.code.setup_failed",
   execution_failed: "failure.code.execution_failed",

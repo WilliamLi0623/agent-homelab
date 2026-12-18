@@ -1,13 +1,18 @@
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ControllerError, createTask, getUIStatus, listTasks } from "./api/controller";
 import type { Task } from "./types";
 import TaskDetail from "./components/TaskDetail";
 import StateBadge from "./components/StateBadge";
+import { formatHash, parseHash, type TaskFilterState } from "./hash";
 import { I18nProvider, useI18n } from "./i18n/context";
 import LanguageSwitcher from "./i18n/LanguageSwitcher";
 import type { Message } from "./i18n/types";
 
 const initialForm = { repository: "", base_ref: "main", objective: "" };
+const POLL_INTERVAL_MS = 15_000;
+const ACTIVE_STATES = new Set(["RECEIVED", "PLANNED", "WAITING_FOR_CAPACITY", "QUEUED", "DISPATCHED", "RUNNING", "VALIDATING", "PUBLISHING"]);
+const ATTENTION_STATES = new Set(["FAILED", "BLOCKED"]);
+const DONE_STATES = new Set(["SUCCEEDED", "CANCELLED"]);
 
 function makeIdempotencyKey(): string {
   return `ui-${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -32,41 +37,103 @@ export default function App() {
   return <I18nProvider titleKey="console.documentTitle"><TaskConsole /></I18nProvider>;
 }
 
+function matchesStateGroup(state: string, group: TaskFilterState): boolean {
+  if (group === "active") return ACTIVE_STATES.has(state);
+  if (group === "attention") return ATTENTION_STATES.has(state);
+  if (group === "done") return DONE_STATES.has(state);
+  return true;
+}
+
 function TaskConsole() {
   const { t, format } = useI18n();
+  const initialHash = useRef(parseHash(typeof window !== "undefined" ? window.location.hash : "")).current;
   const [tasks, setTasks] = useState<Task[]>([]);
-  const [selectedID, setSelectedID] = useState<string>();
+  const [selectedID, setSelectedID] = useState<string | undefined>(initialHash.task);
+  const [repoFilter, setRepoFilter] = useState(initialHash.repo ?? "");
+  const [stateFilter, setStateFilter] = useState<TaskFilterState>(initialHash.state ?? "all");
+  const [searchQuery, setSearchQuery] = useState(initialHash.q ?? "");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ControllerError>();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [form, setForm] = useState(initialForm);
   const [creating, setCreating] = useState(false);
   const [createdMessage, setCreatedMessage] = useState<Message>();
-  const [readOnly, setReadOnly] = useState(false);
+  const [readOnly, setReadOnly] = useState<boolean | undefined>(undefined);
+  const [intakePaused, setIntakePaused] = useState(false);
   const submission = useRef<SubmissionIntent | undefined>(undefined);
+  const hasLoadedTasks = useRef(false);
+
+  const loadTaskList = useCallback((initial = false) => {
+    return listTasks()
+      .then((next) => {
+        const ordered = next.slice().reverse();
+        hasLoadedTasks.current = true;
+        setTasks(ordered);
+        setSelectedID((current) => {
+          if (current && ordered.some((item) => item.id === current)) return current;
+          if (!initial && current) return current;
+          return ordered[0]?.id;
+        });
+      });
+  }, []);
 
   useEffect(() => {
     let active = true;
     getUIStatus()
       .then((status) => {
-        if (active) setReadOnly(Boolean(status.read_only));
+        if (!active) return;
+        setReadOnly(Boolean(status.read_only));
+        setIntakePaused(Boolean(status.intake_paused));
       })
       .catch(() => undefined);
-    listTasks()
-      .then((next) => {
-        if (active) {
-          setTasks(next);
-          setSelectedID(next[0]?.id);
-        }
-      })
+    loadTaskList(true)
       .catch((cause: unknown) => {
         if (active) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "error.task.loadList"));
       })
       .finally(() => active && setLoading(false));
+
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      void loadTaskList(false).catch(() => undefined);
+    }, POLL_INTERVAL_MS);
+
+    function handleVisibility() {
+      if (document.visibilityState === "visible") {
+        void loadTaskList(false).catch(() => undefined);
+      }
+    }
+
+    function handleHashChange() {
+      const parsed = parseHash(window.location.hash);
+      setRepoFilter(parsed.repo ?? "");
+      setStateFilter(parsed.state ?? "all");
+      setSearchQuery(parsed.q ?? "");
+      if (parsed.task) setSelectedID(parsed.task);
+    }
+
+    document.addEventListener("visibilitychange", handleVisibility);
+    window.addEventListener("hashchange", handleHashChange);
     return () => {
       active = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener("hashchange", handleHashChange);
     };
-  }, []);
+  }, [loadTaskList]);
+
+  useEffect(() => {
+    if (!hasLoadedTasks.current && !selectedID && !repoFilter && stateFilter === "all" && !searchQuery) return;
+    const nextHash = formatHash({
+      task: selectedID,
+      repo: repoFilter || undefined,
+      state: stateFilter,
+      q: searchQuery || undefined,
+    });
+    if (window.location.hash !== nextHash) {
+      const target = nextHash || `${window.location.pathname}${window.location.search}`;
+      window.history.replaceState(null, "", target);
+    }
+  }, [selectedID, repoFilter, stateFilter, searchQuery]);
 
   async function submitTask(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -95,8 +162,29 @@ function TaskConsole() {
     setTasks((current) => current.map((task) => task.id === updated.id ? updated : task));
   }
 
+  function scrollToSection(id: string) {
+    setMobileNavOpen(false);
+    document.getElementById(id)?.scrollIntoView?.({ behavior: "smooth" });
+  }
+
+  const repositories = useMemo(
+    () => Array.from(new Set(tasks.map((task) => task.repository))).sort(),
+    [tasks],
+  );
+
+  const visibleTasks = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    return tasks.filter((task) => {
+      if (repoFilter && task.repository !== repoFilter) return false;
+      if (!matchesStateGroup(task.state, stateFilter)) return false;
+      if (query && !task.objective.toLowerCase().includes(query) && !task.repository.toLowerCase().includes(query) && !task.id.toLowerCase().includes(query)) return false;
+      return true;
+    });
+  }, [tasks, repoFilter, stateFilter, searchQuery]);
+
   const active = tasks.filter((task) => ["RUNNING", "DISPATCHED", "VALIDATING", "PUBLISHING"].includes(task.state)).length;
   const attention = tasks.filter((task) => ["FAILED", "BLOCKED"].includes(task.state)).length;
+  const effectiveReadOnly = readOnly !== false;
 
   return (
     <div className="app-shell">
@@ -104,11 +192,11 @@ function TaskConsole() {
         <div className="brand"><span className="brand-mark" aria-hidden="true" /> <span>{t("console.brand")}</span></div>
         <button type="button" className="menu-button" aria-expanded={mobileNavOpen} aria-controls="main-nav" onClick={() => setMobileNavOpen((open) => !open)}>{t("console.menu")}</button>
         <nav id="main-nav" className={mobileNavOpen ? "main-nav is-open" : "main-nav"} aria-label={t("common.primaryNavigation")}>
-          <a href="#tasks" onClick={() => setMobileNavOpen(false)}>{t("console.nav.tasks")}</a>
-          {!readOnly && <a href="#new-task" onClick={() => setMobileNavOpen(false)}>{t("console.newTask")}</a>}
-          <a href="#operations" onClick={() => setMobileNavOpen(false)}>{t("console.nav.operations")}</a>
+          <button type="button" className="nav-link" onClick={() => scrollToSection("tasks")}>{t("console.nav.tasks")}</button>
+          {readOnly === false && <button type="button" className="nav-link" onClick={() => scrollToSection("new-task")}>{t("console.newTask")}</button>}
         </nav>
-        <span className="connection-status" aria-label={t("console.connection.label")}>{readOnly ? t("console.connection.readOnly") : t("console.connection.private")}</span>
+        {intakePaused && <span className="intake-paused">{t("console.intakePaused")}</span>}
+        <span className="connection-status" aria-label={t("console.connection.label")}>{effectiveReadOnly ? t("console.connection.readOnly") : t("console.connection.private")}</span>
         <LanguageSwitcher />
       </header>
 
@@ -117,34 +205,57 @@ function TaskConsole() {
           <div>
             <p className="eyebrow">{t("console.intro.eyebrow")}</p>
             <h1 id="page-title">{t("console.intro.title")}</h1>
-            <p className="intro-copy">{t("console.intro.copy")}</p>
+            <p className="intro-copy">{effectiveReadOnly ? t("console.intro.copyReadOnly") : t("console.intro.copy")}</p>
           </div>
-          {!readOnly && <a className="button button-primary" href="#new-task">{t("console.newTask")}</a>}
+          {readOnly === false && <button type="button" className="button button-primary" onClick={() => scrollToSection("new-task")}>{t("console.newTask")}</button>}
         </section>
 
-        {readOnly && <div className="notice notice-info" role="status">{t("console.readOnly.banner")}</div>}
+        {readOnly === true && <div className="notice notice-info" role="status">{t("console.readOnly.banner")}</div>}
 
         {error && <div className="notice notice-error" role="alert"><strong>{t("console.error.heading")}</strong><span>{t.message({ key: error.messageKey })}</span>{error.status > 0 && <code className="notice-code">{`${error.status} ${error.errorClass}`}</code>}</div>}
         {createdMessage && <div className="notice notice-success" role="status">{t.message(createdMessage)}</div>}
 
         <section className="metric-row" aria-label={t("console.summary.label")}>
-          <div><span className="metric-label">{t("console.summary.visible")}</span><strong className="metric-value">{format.number(tasks.length)}</strong></div>
+          <div><span className="metric-label">{t("console.summary.visible")}</span><strong className="metric-value">{format.number(visibleTasks.length)}</strong></div>
           <div><span className="metric-label">{t("console.summary.active")}</span><strong className="metric-value">{format.number(active)}</strong><span className="metric-hint">{t("console.summary.activeHint")}</span></div>
           <div><span className="metric-label">{t("console.summary.attention")}</span><strong className="metric-value">{format.number(attention)}</strong><span className="metric-hint">{t("console.summary.attentionHint")}</span></div>
         </section>
 
         <section id="tasks" className="workspace-grid">
           <div className="task-list-panel" aria-labelledby="task-list-title">
-            <div className="section-heading"><div><p className="eyebrow">{t("console.list.eyebrow")}</p><h2 id="task-list-title">{t("console.list.title")}</h2></div><span className="muted-label">{loading ? t("common.loading") : t("console.list.total", { count: tasks.length })}</span></div>
+            <div className="section-heading"><div><p className="eyebrow">{t("console.list.eyebrow")}</p><h2 id="task-list-title">{t("console.list.title")}</h2></div><span className="muted-label">{loading ? t("common.loading") : t("console.list.total", { count: visibleTasks.length })}</span></div>
+            <div className="task-filters" role="search" aria-label={t("console.filter.label")}>
+              <label className="task-filter">
+                <span>{t("console.filter.repository")}</span>
+                <select value={repoFilter} onChange={(event) => setRepoFilter(event.target.value)}>
+                  <option value="">{t("console.filter.allRepositories")}</option>
+                  {repositories.map((repo) => <option key={repo} value={repo}>{repo}</option>)}
+                </select>
+              </label>
+              <label className="task-filter">
+                <span>{t("console.filter.state")}</span>
+                <select value={stateFilter} onChange={(event) => setStateFilter(event.target.value as TaskFilterState)}>
+                  <option value="all">{t("console.filter.state.all")}</option>
+                  <option value="active">{t("console.filter.state.active")}</option>
+                  <option value="attention">{t("console.filter.state.attention")}</option>
+                  <option value="done">{t("console.filter.state.done")}</option>
+                </select>
+              </label>
+              <label className="task-filter task-filter--search">
+                <span>{t("console.filter.search")}</span>
+                <input type="search" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder={t("console.filter.searchPlaceholder")} />
+              </label>
+            </div>
             {loading && <p className="state-message" role="status">{t("console.list.loading")}</p>}
-            {!loading && tasks.length === 0 && <p className="state-message">{t("console.list.empty")}</p>}
-            {!loading && tasks.length > 0 && <ul className="task-list" role="list">{tasks.map((task) => <li key={task.id}><button type="button" className={task.id === selectedID ? "task-row is-selected" : "task-row"} onClick={() => setSelectedID(task.id)}><span className="task-row-main"><strong>{task.objective}</strong><span>{task.repository} · {task.base_ref}</span></span><StateBadge kind="task" code={task.state} /></button></li>)}</ul>}
+            {!loading && tasks.length === 0 && <p className="state-message">{effectiveReadOnly ? t("console.list.emptyReadOnly") : t("console.list.empty")}</p>}
+            {!loading && tasks.length > 0 && visibleTasks.length === 0 && <p className="state-message">{t("console.filter.noMatch")}</p>}
+            {!loading && visibleTasks.length > 0 && <ul className="task-list" role="list">{visibleTasks.map((task) => <li key={task.id}><button type="button" aria-current={task.id === selectedID ? "true" : undefined} className={task.id === selectedID ? "task-row is-selected" : "task-row"} onClick={() => setSelectedID(task.id)}><span className="task-row-main"><strong>{task.objective}</strong><span>{task.repository} · {task.base_ref}</span></span><StateBadge kind="task" code={task.state} /></button></li>)}</ul>}
           </div>
 
-          {selectedID ? <TaskDetail key={selectedID} taskID={selectedID} readOnly={readOnly} onTaskChanged={updateTask} /> : <aside className="task-detail-panel"><p className="state-message">{t("console.detail.placeholder")}</p></aside>}
+          {selectedID ? <TaskDetail key={selectedID} taskID={selectedID} readOnly={effectiveReadOnly} onTaskChanged={updateTask} /> : <aside className="task-detail-panel"><p className="state-message">{effectiveReadOnly ? t("console.detail.placeholderReadOnly") : t("console.detail.placeholder")}</p></aside>}
         </section>
 
-        {!readOnly && <section id="new-task" className="new-task-section" aria-labelledby="new-task-title">
+        {readOnly === false && <section id="new-task" className="new-task-section" aria-labelledby="new-task-title">
           <div className="section-heading"><div><p className="eyebrow">{t("console.form.eyebrow")}</p><h2 id="new-task-title">{t("console.newTask")}</h2></div></div>
           <form className="task-form" onSubmit={submitTask}>
             <label htmlFor="repository">{t("console.form.repository")}<input id="repository" name="repository" required value={form.repository} onChange={(event) => setForm({ ...form, repository: event.target.value })} placeholder={t("console.form.repositoryPlaceholder")} /></label>

@@ -79,6 +79,7 @@ describe("state labels that must not look alike", () => {
     ["state.attempt.STARTING", "state.attempt.RUNNING", "state.attempt.COMPLETED"],
     ["state.continuation.PENDING", "state.continuation.DELIVERED", "state.continuation.REJECTED", "state.continuation.UNKNOWN"],
     ["state.task.QUEUED", "state.task.DISPATCHED", "state.task.RUNNING", "state.task.SUCCEEDED", "state.task.BLOCKED", "state.task.FAILED"],
+    ["detail.stream.connecting", "detail.stream.live", "detail.stream.reconnecting", "detail.stream.ended", "detail.stream.failed", "detail.stream.sessionExpired"],
   ];
   it.each(SUPPORTED_LOCALES)("%s keeps each group distinct", (locale) => {
     const t = createTranslator(locale);
