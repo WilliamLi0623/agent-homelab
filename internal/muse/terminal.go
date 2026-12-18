@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ type Terminal struct {
 	MaxCommands    int
 	mu             sync.Mutex
 	commands       int
+	cacheRoot      string
 }
 
 func NewTerminal(workspace string) *Terminal {
@@ -51,7 +53,11 @@ func (t *Terminal) Run(parent context.Context, command string) (ToolResult, erro
 		return ToolResult{}, errors.New("terminal command limit reached")
 	}
 	t.commands++
+	cacheRoot, cacheErr := t.ensureCacheRootLocked()
 	t.mu.Unlock()
+	if cacheErr != nil {
+		return ToolResult{}, fmt.Errorf("prepare isolated terminal cache: %w", cacheErr)
+	}
 
 	ctx := parent
 	cancel := func() {}
@@ -61,7 +67,7 @@ func (t *Terminal) Run(parent context.Context, command string) (ToolResult, erro
 	defer cancel()
 	cmd := terminalCommand(ctx, command)
 	cmd.Dir = t.Workspace
-	cmd.Env = safeTerminalEnvironment(t.Workspace)
+	cmd.Env = safeTerminalEnvironment(t.Workspace, cacheRoot)
 	stdout := &limitedBuffer{limit: t.MaxOutputBytes}
 	stderr := &limitedBuffer{limit: t.MaxOutputBytes}
 	cmd.Stdout = stdout
@@ -105,12 +111,60 @@ func isSafeTerminalCommand(command string) bool {
 	return true
 }
 
-func safeTerminalEnvironment(workspace string) []string {
+func (t *Terminal) ensureCacheRootLocked() (string, error) {
+	if t.cacheRoot != "" {
+		return t.cacheRoot, nil
+	}
+	root, err := os.MkdirTemp("", "codex-terminal-home-*")
+	if err != nil {
+		return "", err
+	}
+	for _, sub := range []string{"home", "cache/go-build", "pkg/mod", "go", "tmp"} {
+		if err := os.MkdirAll(filepath.Join(root, sub), 0o700); err != nil {
+			_ = os.RemoveAll(root)
+			return "", err
+		}
+	}
+	t.cacheRoot = root
+	return root, nil
+}
+
+func safeTerminalEnvironment(workspace, cacheRoot string) []string {
+	homeDir := filepath.Join(cacheRoot, "home")
+	cacheDir := filepath.Join(cacheRoot, "cache")
+	goCache := filepath.Join(cacheDir, "go-build")
+	goModCache := filepath.Join(cacheRoot, "pkg", "mod")
+	goPath := filepath.Join(cacheRoot, "go")
+	tmpDir := filepath.Join(cacheRoot, "tmp")
 	if runtime.GOOS == "windows" {
-		values := []string{"Path=" + os.Getenv("Path"), "SystemRoot=" + os.Getenv("SystemRoot"), "TEMP=" + os.Getenv("TEMP"), "TMP=" + os.Getenv("TMP"), "USERPROFILE=" + workspace, "CODEX_WORKSPACE=" + workspace}
+		values := []string{
+			"Path=" + os.Getenv("Path"),
+			"SystemRoot=" + os.Getenv("SystemRoot"),
+			"TEMP=" + os.Getenv("TEMP"),
+			"TMP=" + os.Getenv("TMP"),
+			"USERPROFILE=" + homeDir,
+			"HOME=" + homeDir,
+			"XDG_CACHE_HOME=" + cacheDir,
+			"GOCACHE=" + goCache,
+			"GOMODCACHE=" + goModCache,
+			"GOPATH=" + goPath,
+			"GOTMPDIR=" + tmpDir,
+			"CODEX_WORKSPACE=" + workspace,
+		}
 		return appendGitIdentity(values)
 	}
-	values := []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + workspace, "LANG=C", "CODEX_WORKSPACE=" + workspace}
+	values := []string{
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"HOME=" + homeDir,
+		"XDG_CACHE_HOME=" + cacheDir,
+		"GOCACHE=" + goCache,
+		"GOMODCACHE=" + goModCache,
+		"GOPATH=" + goPath,
+		"GOTMPDIR=" + tmpDir,
+		"TMPDIR=" + tmpDir,
+		"LANG=C",
+		"CODEX_WORKSPACE=" + workspace,
+	}
 	return appendGitIdentity(values)
 }
 

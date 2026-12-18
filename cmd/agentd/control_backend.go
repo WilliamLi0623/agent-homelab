@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -353,7 +354,24 @@ func decodeNativeEvidence(raw []byte, out any, names ...string) error {
 func commitControlled(ctx context.Context, work, gitBinary string, spec wp.Spec, values map[string]string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	env := []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + work, "LANG=C", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1"}
+	scratchRoot, err := os.MkdirTemp("", "agentd-validation-*")
+	if err != nil {
+		return "", errControl
+	}
+	defer os.RemoveAll(scratchRoot)
+	for _, sub := range []string{"home", "cache/go-build", "pkg/mod", "go", "tmp"} {
+		if err := os.MkdirAll(filepath.Join(scratchRoot, sub), 0o700); err != nil {
+			return "", errControl
+		}
+	}
+	homeDir := filepath.Join(scratchRoot, "home")
+	cacheDir := filepath.Join(scratchRoot, "cache")
+	goCache := filepath.Join(cacheDir, "go-build")
+	goModCache := filepath.Join(scratchRoot, "pkg", "mod")
+	goPath := filepath.Join(scratchRoot, "go")
+	tmpDir := filepath.Join(scratchRoot, "tmp")
+
+	env := []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + homeDir, "LANG=C", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1"}
 	if name, email := values["CODEX_RESULT_AUTHOR_NAME"], values["CODEX_RESULT_AUTHOR_EMAIL"]; name != "" && email != "" && !strings.ContainsAny(name+email, "\x00\r\n") {
 		env = append(env, "GIT_AUTHOR_NAME="+name, "GIT_COMMITTER_NAME="+name, "GIT_AUTHOR_EMAIL="+email, "GIT_COMMITTER_EMAIL="+email)
 	}
@@ -379,7 +397,18 @@ func commitControlled(ctx context.Context, work, gitBinary string, spec wp.Spec,
 	}
 	validation := exec.CommandContext(ctx, spec.ValidationCommand[0], spec.ValidationCommand[1:]...)
 	validation.Dir = work
-	validation.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + work, "LANG=C", "LC_ALL=C"}
+	validation.Env = []string{
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"HOME=" + homeDir,
+		"XDG_CACHE_HOME=" + cacheDir,
+		"GOCACHE=" + goCache,
+		"GOMODCACHE=" + goModCache,
+		"GOPATH=" + goPath,
+		"GOTMPDIR=" + tmpDir,
+		"TMPDIR=" + tmpDir,
+		"LANG=C",
+		"LC_ALL=C",
+	}
 	configureControlProcess(validation)
 	if validation.Run() != nil {
 		return "", errValidation
