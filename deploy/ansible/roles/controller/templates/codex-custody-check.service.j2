@@ -1,0 +1,11 @@
+[Unit]
+Description=Codex Controller custody quota and database invariant check
+After={{ homelab_controller_unit }}.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/codex-custody --db /var/lib/codex-controller/controller.sqlite --execution-config /etc/codex-controller/execution.json --max-usage-pct {{ homelab_custody_check_max_usage_pct }} --check-invariants
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadOnlyPaths=/var/lib/codex-controller

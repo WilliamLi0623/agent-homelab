@@ -29,6 +29,13 @@ homelab_gateway_principals_file: ""
 homelab_gateway_tls_cert: ""
 homelab_gateway_tls_key: ""
 
+# Operator-only host CLIs and custody monitoring timer (disabled by default to
+# preserve compatibility with 3-binary release manifests).
+homelab_install_ops_clis: false
+homelab_custody_check_enabled: false
+homelab_custody_check_unit: codex-custody-check
+homelab_custody_check_max_usage_pct: 80
+
 # Controller principals: name and scopes of each front service's credential.
 # Scopes: read task-write task-cancel attempt-write turn dispatch complete.
 homelab_controller_principals:
