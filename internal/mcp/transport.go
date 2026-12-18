@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,9 +9,25 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
+
+type principalContextKey struct{}
+
+func withPrincipal(ctx context.Context, principal *Principal) context.Context {
+	return context.WithValue(ctx, principalContextKey{}, principal)
+}
+
+func principalFromContext(ctx context.Context) *Principal {
+	if ctx == nil {
+		return nil
+	}
+	p, _ := ctx.Value(principalContextKey{}).(*Principal)
+	return p
+}
 
 const (
 	defaultProtocolVersion = "2025-06-18"
@@ -37,7 +54,128 @@ type Transport struct {
 	Auth   Authenticator
 	// Audit receives one line per tools/call: principal name, tool name and
 	// outcome only. Nil disables the audit log.
-	Audit *log.Logger
+	Audit       *log.Logger
+	rateLimiter *gatewayRateLimiter
+}
+
+// GatewayRateLimitConfig separates read/cancel traffic from write/dispatch
+// mutations so throttled writes never starve read-back or cancellation.
+type GatewayRateLimitConfig struct {
+	ReadCancelRate           float64
+	ReadCancelBurst          int
+	ReadCancelMaxInFlight    int
+	WriteDispatchRate        float64
+	WriteDispatchBurst       int
+	WriteDispatchMaxInFlight int
+}
+
+// DefaultGatewayRateLimitConfig returns production defaults for per-principal
+// gateway rate limiting.
+func DefaultGatewayRateLimitConfig() GatewayRateLimitConfig {
+	return GatewayRateLimitConfig{
+		ReadCancelRate:           60,
+		ReadCancelBurst:          120,
+		ReadCancelMaxInFlight:    32,
+		WriteDispatchRate:        20,
+		WriteDispatchBurst:       40,
+		WriteDispatchMaxInFlight: 16,
+	}
+}
+
+func (t *Transport) EnableRateLimits(cfg GatewayRateLimitConfig) {
+	t.rateLimiter = newGatewayRateLimiter(cfg)
+}
+
+type gatewayBucketKey struct {
+	principal string
+	readClass bool
+}
+
+type gatewayBucketState struct {
+	tokens   float64
+	last     time.Time
+	inFlight int
+}
+
+type gatewayRateLimiter struct {
+	mu      sync.Mutex
+	cfg     GatewayRateLimitConfig
+	now     func() time.Time
+	buckets map[gatewayBucketKey]*gatewayBucketState
+}
+
+func newGatewayRateLimiter(cfg GatewayRateLimitConfig) *gatewayRateLimiter {
+	if cfg.ReadCancelRate <= 0 {
+		cfg.ReadCancelRate = 60
+	}
+	if cfg.ReadCancelBurst < 1 {
+		cfg.ReadCancelBurst = 120
+	}
+	if cfg.ReadCancelMaxInFlight < 1 {
+		cfg.ReadCancelMaxInFlight = 32
+	}
+	if cfg.WriteDispatchRate <= 0 {
+		cfg.WriteDispatchRate = 20
+	}
+	if cfg.WriteDispatchBurst < 1 {
+		cfg.WriteDispatchBurst = 40
+	}
+	if cfg.WriteDispatchMaxInFlight < 1 {
+		cfg.WriteDispatchMaxInFlight = 16
+	}
+	return &gatewayRateLimiter{cfg: cfg, now: time.Now, buckets: make(map[gatewayBucketKey]*gatewayBucketState)}
+}
+
+func isReadOrCancelTool(name string) bool {
+	switch name {
+	case "get_task", "list_tasks", "get_task_events", "get_task_by_idempotency_key", "list_task_attempts", "cancel_task":
+		return true
+	default:
+		return false
+	}
+}
+
+func (l *gatewayRateLimiter) allow(principal, toolName string) (func(), bool) {
+	if l == nil {
+		return func() {}, true
+	}
+	readClass := isReadOrCancelTool(toolName)
+	rate, burst, maxInFlight := l.cfg.WriteDispatchRate, l.cfg.WriteDispatchBurst, l.cfg.WriteDispatchMaxInFlight
+	if readClass {
+		rate, burst, maxInFlight = l.cfg.ReadCancelRate, l.cfg.ReadCancelBurst, l.cfg.ReadCancelMaxInFlight
+	}
+	key := gatewayBucketKey{principal: principal, readClass: readClass}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	state, ok := l.buckets[key]
+	if !ok {
+		state = &gatewayBucketState{tokens: float64(burst), last: now}
+		l.buckets[key] = state
+	} else if now.After(state.last) {
+		state.tokens += now.Sub(state.last).Seconds() * rate
+		if state.tokens > float64(burst) {
+			state.tokens = float64(burst)
+		}
+		state.last = now
+	}
+	if state.inFlight >= maxInFlight || state.tokens < 1.0 {
+		return nil, false
+	}
+	state.tokens -= 1.0
+	state.inFlight++
+	released := false
+	return func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if released {
+			return
+		}
+		released = true
+		if state.inFlight > 0 {
+			state.inFlight--
+		}
+	}, true
 }
 
 func NewTransport(server *Server, auth Authenticator) *Transport {
@@ -238,7 +376,15 @@ func (t *Transport) handle(request *http.Request, input rpcRequest, principal *P
 			t.audit(principal, params.Name, auditError)
 			return toolCallResult{IsError: true, Content: []toolContent{{Type: "text", Text: "tool result would exceed the response size limit"}}}, nil
 		}
-		value, err := t.Server.CallTool(request.Context(), params.Name, arguments)
+		if t.rateLimiter != nil {
+			release, allowed := t.rateLimiter.allow(principal.Name, params.Name)
+			if !allowed {
+				t.audit(principal, params.Name, auditDenied)
+				return nil, &rpcError{Code: -32002, Message: "Rate limit exceeded; retry after backoff"}
+			}
+			defer release()
+		}
+		value, err := t.Server.CallTool(withPrincipal(request.Context(), principal), params.Name, arguments)
 		if err != nil {
 			t.audit(principal, params.Name, auditError)
 			return toolCallResult{IsError: true, Content: []toolContent{{Type: "text", Text: toolErrorText(err)}}}, nil

@@ -190,8 +190,8 @@ func TestNewHandlerTrimsDefaultTokenLikeTheLoader(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeStore()
-	if got := len(listedTools(t, handler, testDefaultToken)); got != 10 {
-		t.Fatalf("trimmed default token lists %d tools, want 10", got)
+	if got := len(listedTools(t, handler, testDefaultToken)); got != 12 {
+		t.Fatalf("trimmed default token lists %d tools, want 12", got)
 	}
 }
 

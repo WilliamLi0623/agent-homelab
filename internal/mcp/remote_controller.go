@@ -134,7 +134,22 @@ func (c *RemoteController) CallTool(ctx context.Context, name string, args json.
 			seen[task.ID] = true
 		}
 		return out, nil
-	case "get_task", "get_task_events", "retry_task":
+	case "get_task_by_idempotency_key":
+		var in idempotencyKeyArguments
+		if remoteArgs(args, &in) != nil || strings.TrimSpace(in.IdempotencyKey) == "" {
+			return nil, ErrInvalidArguments
+		}
+		var out SubmitTaskResult
+		status, err := c.exchange(ctx, http.MethodGet, "/v1/tasks/by-idempotency-key?idempotency_key="+url.QueryEscape(in.IdempotencyKey), nil, &out)
+		if err != nil {
+			return nil, err
+		}
+		if status != http.StatusOK || !remoteTask(out.Task, "") || out.IdempotencyKey != in.IdempotencyKey {
+			return nil, invalidRemoteReply()
+		}
+		out.Created = false
+		return out, nil
+	case "get_task", "get_task_events", "list_task_attempts", "retry_task":
 		var in taskArguments
 		if remoteArgs(args, &in) != nil || !remoteID(in.TaskID) {
 			return nil, ErrInvalidArguments
@@ -149,6 +164,21 @@ func (c *RemoteController) CallTool(ctx context.Context, name string, args json.
 			}
 			if status != http.StatusOK || !remoteTask(out.Task, in.TaskID) {
 				return nil, invalidRemoteReply()
+			}
+			return out, nil
+		case "list_task_attempts":
+			var out ListAttemptsResult
+			status, err := c.exchange(ctx, http.MethodGet, path+"/attempts", nil, &out)
+			if err != nil {
+				return nil, err
+			}
+			if status != http.StatusOK || out.Attempts == nil {
+				return nil, invalidRemoteReply()
+			}
+			for _, attempt := range out.Attempts {
+				if !remoteID(attempt.ID) || attempt.Number < 1 || empty(attempt.State, attempt.ModelProfile) {
+					return nil, invalidRemoteReply()
+				}
 			}
 			return out, nil
 		case "get_task_events":
@@ -281,7 +311,11 @@ func (c *RemoteController) exchange(ctx context.Context, method, path string, in
 	if err != nil {
 		return 0, errors.New("cannot create Controller request")
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	token := c.token
+	if p := principalFromContext(ctx); p != nil && p.ControllerToken() != "" {
+		token = p.ControllerToken()
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
 	if input != nil {
 		req.Header.Set("Content-Type", "application/json")

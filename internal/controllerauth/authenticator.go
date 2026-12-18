@@ -41,10 +41,10 @@ type Authenticator struct {
 	compare     func([]byte, []byte) int
 }
 
-// KnownScope returns whether scope is one of the seven independent grants.
+// KnownScope returns whether scope is one of the eight independent grants.
 func KnownScope(scope string) bool {
 	switch scope {
-	case "read", "task-write", "task-cancel", "attempt-write", "turn", "dispatch", "complete":
+	case "read", "read-all", "task-write", "task-cancel", "attempt-write", "turn", "dispatch", "complete":
 		return true
 	}
 	return false

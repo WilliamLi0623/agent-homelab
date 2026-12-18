@@ -83,6 +83,7 @@ type Server struct {
 	mux                    *routeMux
 	requestAuth            *controllerauth.Authenticator
 	authAudit              *requestAuthAudit
+	rateLimiter            *principalRateLimiter
 	// intakePaused refuses every work-creating route (see intakeRoute). It
 	// is set from deployment configuration before serving and never cleared.
 	intakePaused atomic.Bool
@@ -260,6 +261,7 @@ func NewServerWithRoutingStateAndRoutesAndSessionRuntime(database *store.Store, 
 	server.route("GET /v1/status", authPrincipal, "read", server.status)
 	server.intakeRoute("POST /v1/tasks", authPrincipal, "task-write", server.createTask)
 	server.route("GET /v1/tasks", authPrincipal, "read", server.listTasks)
+	server.route("GET /v1/tasks/by-idempotency-key", authPrincipal, "read", server.getTaskByIdempotencyKey)
 	server.route("GET /v1/tasks/{id}", authPrincipal, "read", server.getTask)
 	server.route("GET /v1/tasks/{id}/attempts", authPrincipal, "read", server.listAttempts)
 	server.intakeRoute("POST /v1/tasks/{id}/messages", authPrincipal, "task-write", server.appendMessage)
@@ -342,6 +344,9 @@ func (s *Server) completeAttempt(writer http.ResponseWriter, request *http.Reque
 	}
 	taskID := request.PathValue("id")
 	attemptID := request.PathValue("attemptID")
+	if _, err := s.requireVisibleTask(writer, request, taskID, false); err != nil {
+		return
+	}
 	deterministicBranch := deterministicAttemptBranch(taskID, attemptID)
 	if supplied := strings.TrimSpace(input.Branch); supplied != "" && supplied != deterministicBranch {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "branch must match the deterministic attempt branch"})
@@ -420,13 +425,8 @@ func (s *Server) dispatchTask(writer http.ResponseWriter, request *http.Request)
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "attempt_id, prompt, and validation_command are required"})
 		return
 	}
-	task, err := s.store.GetTask(request.Context(), request.PathValue("id"))
-	if errors.Is(err, store.ErrTaskNotFound) {
-		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "task not found"})
-		return
-	}
+	task, err := s.requireVisibleTask(writer, request, request.PathValue("id"), false)
 	if err != nil {
-		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "load task failed"})
 		return
 	}
 	attempt, err := s.store.GetAttempt(request.Context(), task.ID, input.AttemptID)
@@ -692,6 +692,9 @@ func (s *Server) startAttempt(writer http.ResponseWriter, request *http.Request)
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "unsupported worker role"})
 		return
 	}
+	if _, err := s.requireVisibleTask(writer, request, request.PathValue("id"), false); err != nil {
+		return
+	}
 	var task domain.Task
 	var attempt domain.Attempt
 	if s.requireRoute {
@@ -722,6 +725,9 @@ func (s *Server) retryTask(writer http.ResponseWriter, request *http.Request) {
 	}
 	if _, err := workerRoleMarker(input.Profile, input.ModelProfile); err != nil {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "unsupported worker role"})
+		return
+	}
+	if _, err := s.requireVisibleTask(writer, request, request.PathValue("id"), false); err != nil {
 		return
 	}
 	var task domain.Task
@@ -778,6 +784,9 @@ func (s *Server) continueTask(writer http.ResponseWriter, request *http.Request)
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "attempt_id, body, and idempotency_key are required"})
 		return
 	}
+	if _, err := s.requireVisibleTask(writer, request, request.PathValue("id"), false); err != nil {
+		return
+	}
 
 	continuation, created, err := s.store.DeliverContinuation(request.Context(), request.PathValue("id"), strings.TrimSpace(input.AttemptID), strings.TrimSpace(input.IdempotencyKey), input.Body, s.messageSender.SendMessageForAttempt)
 	if errors.Is(err, store.ErrTaskNotFound) {
@@ -832,6 +841,9 @@ func (s *Server) appendMessage(writer http.ResponseWriter, request *http.Request
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "message body is required"})
 		return
 	}
+	if _, err := s.requireVisibleTask(writer, request, request.PathValue("id"), false); err != nil {
+		return
+	}
 	message, err := s.store.AppendUserMessage(request.Context(), request.PathValue("id"), input.Body)
 	if errors.Is(err, store.ErrTaskNotFound) {
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "task not found"})
@@ -845,6 +857,9 @@ func (s *Server) appendMessage(writer http.ResponseWriter, request *http.Request
 }
 
 func (s *Server) listMessages(writer http.ResponseWriter, request *http.Request) {
+	if _, err := s.requireVisibleTask(writer, request, request.PathValue("id"), true); err != nil {
+		return
+	}
 	messages, err := s.store.ListTaskMessages(request.Context(), request.PathValue("id"))
 	if errors.Is(err, store.ErrTaskNotFound) {
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "task not found"})
@@ -862,6 +877,9 @@ func (s *Server) listMessages(writer http.ResponseWriter, request *http.Request)
 }
 
 func (s *Server) listAttempts(writer http.ResponseWriter, request *http.Request) {
+	if _, err := s.requireVisibleTask(writer, request, request.PathValue("id"), true); err != nil {
+		return
+	}
 	attempts, err := s.store.ListAttempts(request.Context(), request.PathValue("id"))
 	if errors.Is(err, store.ErrTaskNotFound) {
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "task not found"})
@@ -885,6 +903,9 @@ func (s *Server) listAttempts(writer http.ResponseWriter, request *http.Request)
 }
 
 func (s *Server) listEvents(writer http.ResponseWriter, request *http.Request) {
+	if _, err := s.requireVisibleTask(writer, request, request.PathValue("id"), true); err != nil {
+		return
+	}
 	events, err := s.store.ListTaskEventsAfter(request.Context(), request.PathValue("id"), request.URL.Query().Get("after"))
 	if errors.Is(err, store.ErrTaskNotFound) {
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "task not found"})
@@ -906,11 +927,7 @@ func (s *Server) listEvents(writer http.ResponseWriter, request *http.Request) {
 }
 
 func (s *Server) streamEvents(writer http.ResponseWriter, request *http.Request) {
-	if _, err := s.store.GetTask(request.Context(), request.PathValue("id")); errors.Is(err, store.ErrTaskNotFound) {
-		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "task not found"})
-		return
-	} else if err != nil {
-		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "load task failed"})
+	if _, err := s.requireVisibleTask(writer, request, request.PathValue("id"), true); err != nil {
 		return
 	}
 	writer.Header().Set("Content-Type", "text/event-stream")
@@ -992,14 +1009,22 @@ func (s *Server) listTasks(writer http.ResponseWriter, request *http.Request) {
 	}
 	response := listTasksResponse{Tasks: make([]taskResponse, 0, len(tasks))}
 	for _, task := range tasks {
+		if !s.taskVisibleTo(request, task, true) {
+			continue
+		}
 		response.Tasks = append(response.Tasks, toTaskResponse(task))
 	}
 	writeJSON(writer, http.StatusOK, response)
 }
 
-func (s *Server) getTask(writer http.ResponseWriter, request *http.Request) {
-	task, err := s.store.GetTask(request.Context(), request.PathValue("id"))
-	if errors.Is(err, store.ErrTaskNotFound) {
+func (s *Server) getTaskByIdempotencyKey(writer http.ResponseWriter, request *http.Request) {
+	key := request.URL.Query().Get("idempotency_key")
+	if strings.TrimSpace(key) == "" {
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "idempotency_key is required"})
+		return
+	}
+	task, err := s.store.GetTaskByIdempotencyKey(request.Context(), key)
+	if errors.Is(err, store.ErrTaskNotFound) || (err == nil && !s.taskVisibleTo(request, task, true)) {
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "task not found"})
 		return
 	}
@@ -1007,7 +1032,42 @@ func (s *Server) getTask(writer http.ResponseWriter, request *http.Request) {
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "get task failed"})
 		return
 	}
+	writeJSON(writer, http.StatusOK, createTaskResponse{Task: toTaskResponse(task), IdempotencyKey: key})
+}
+
+func (s *Server) getTask(writer http.ResponseWriter, request *http.Request) {
+	task, err := s.requireVisibleTask(writer, request, request.PathValue("id"), true)
+	if err != nil {
+		return
+	}
 	writeJSON(writer, http.StatusOK, createTaskResponse{Task: toTaskResponse(task)})
+}
+
+func (s *Server) taskVisibleTo(request *http.Request, task domain.Task, allowReadAll bool) bool {
+	if s.requestAuth == nil {
+		return true
+	}
+	p := principalFromContext(request.Context())
+	if p == nil {
+		return false
+	}
+	if task.OwnerPrincipal == "" || task.OwnerPrincipal == p.Name() {
+		return true
+	}
+	return allowReadAll && p.Allows("read-all")
+}
+
+func (s *Server) requireVisibleTask(writer http.ResponseWriter, request *http.Request, taskID string, allowReadAll bool) (domain.Task, error) {
+	task, err := s.store.GetTask(request.Context(), taskID)
+	if errors.Is(err, store.ErrTaskNotFound) || (err == nil && !s.taskVisibleTo(request, task, allowReadAll)) {
+		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "task not found"})
+		return domain.Task{}, store.ErrTaskNotFound
+	}
+	if err != nil {
+		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "load task failed"})
+		return domain.Task{}, err
+	}
+	return task, nil
 }
 
 func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
@@ -1032,7 +1092,13 @@ func (s *Server) status(writer http.ResponseWriter, request *http.Request) {
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "read controller status failed"})
 		return
 	}
-	writeJSON(writer, http.StatusOK, statusResponse{Controller: "ok", Tasks: len(tasks), IntakePaused: s.IntakePaused()})
+	visibleCount := 0
+	for _, task := range tasks {
+		if s.taskVisibleTo(request, task, true) {
+			visibleCount++
+		}
+	}
+	writeJSON(writer, http.StatusOK, statusResponse{Controller: "ok", Tasks: visibleCount, IntakePaused: s.IntakePaused()})
 }
 
 func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
@@ -1051,6 +1117,11 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 	}
 
 	task := domain.NewTask(newTaskID(), input.Repository, input.BaseRef, input.Objective, input.IdempotencyKey)
+	if s.requestAuth != nil {
+		if p := principalFromContext(request.Context()); p != nil {
+			task.OwnerPrincipal = p.Name()
+		}
+	}
 	persisted, created, err := s.store.CreateTask(request.Context(), task)
 	if errors.Is(err, store.ErrIdempotencyConflict) {
 		writeJSON(writer, http.StatusConflict, map[string]string{"error": "idempotency key belongs to a different request"})

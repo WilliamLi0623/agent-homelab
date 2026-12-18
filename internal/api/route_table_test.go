@@ -37,7 +37,7 @@ func TestAuthRouteTableGolden(t *testing.T) {
 	t.Parallel()
 	want := []Route{
 		{"GET /v1/health", authPublic, ""}, {"GET /v1/ready", authPublic, ""}, {"GET /v1/status", authPrincipal, "read"},
-		{"POST /v1/tasks", authPrincipal, "task-write"}, {"GET /v1/tasks", authPrincipal, "read"}, {"GET /v1/tasks/{id}", authPrincipal, "read"},
+		{"POST /v1/tasks", authPrincipal, "task-write"}, {"GET /v1/tasks", authPrincipal, "read"}, {"GET /v1/tasks/by-idempotency-key", authPrincipal, "read"}, {"GET /v1/tasks/{id}", authPrincipal, "read"},
 		{"GET /v1/tasks/{id}/attempts", authPrincipal, "read"}, {"POST /v1/tasks/{id}/messages", authPrincipal, "task-write"}, {"POST /v1/tasks/{id}/turns", authPrincipal, "turn"},
 		{"GET /v1/tasks/{id}/messages", authPrincipal, "read"}, {"GET /v1/tasks/{id}/events", authPrincipal, "read"}, {"GET /v1/tasks/{id}/events/stream", authPrincipal, "read"},
 		{"POST /v1/tasks/{id}/cancel", authPrincipal, "task-cancel"}, {"POST /v1/tasks/{id}/cancellations", authPrincipal, "task-cancel"}, {"POST /v1/tasks/{id}/attempts", authPrincipal, "attempt-write"}, {"POST /v1/tasks/{id}/dispatch", authPrincipal, "dispatch"},

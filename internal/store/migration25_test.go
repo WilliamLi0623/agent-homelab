@@ -76,6 +76,7 @@ var releasedMigrationDigests = map[int]string{
 	23:                 "0e1ce5a0f889ec1704e2aa2468bb6b8e050fd2a8b958d37a6bc09b82449d2938",
 	24:                 "fbde1a080dda91c587b8653f63b2995b4ea2e245e3d77a318392d5ea14168ba3",
 	migration25Version: "c3d0a509c148fb7854e83655ac0b562d500f196e34c983a716688d52458d5231",
+	migration26Version: "1718a2c898bdbc478b44459691b46b760c725e1f141ff1039cbe8bb181867852",
 }
 
 func migrationTextDigest(statements []string) string {
