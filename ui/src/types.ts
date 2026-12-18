@@ -62,3 +62,22 @@ export interface CreateTaskInput {
   objective: string;
   idempotency_key: string;
 }
+
+export interface UIStatus {
+  controller: string;
+  tasks: number;
+  intake_paused: boolean;
+  read_only: boolean;
+}
+
+export interface AttemptDiff {
+  task_id: string;
+  attempt_id: string;
+  custody_reference: string;
+  branch: string;
+  base_commit: string;
+  commit_sha: string;
+  stat: string;
+  diff: string;
+  truncated?: boolean;
+}

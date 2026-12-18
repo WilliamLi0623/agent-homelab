@@ -21,6 +21,8 @@ export const en = {
   "console.newTask": "New task",
   "console.connection.label": "Controller connection status",
   "console.connection.private": "Private console",
+  "console.connection.readOnly": "Read-only console",
+  "console.readOnly.banner": "Read-only mode: Hermes Kanban schedules tasks; this console displays durable state and custody diffs.",
   "console.intro.eyebrow": "Controller / operator view",
   "console.intro.title": "Tasks",
   "console.intro.copy": "Create work, follow durable state, and continue an existing attempt without exposing infrastructure credentials.",
@@ -77,6 +79,13 @@ export const en = {
   "detail.attemptCreated": "Attempt {number} created.",
   "detail.continuationUnknown": "Continuation outcome is unknown. Retry checks the same request.",
   "detail.continuationState": "Continuation status: {state}.",
+  "detail.custody.title": "Custody diff",
+  "detail.custody.commit": "Commit {sha}",
+  "detail.custody.baseCommit": "Base {sha}",
+  "detail.custody.reference": "Receipt {ref}",
+  "detail.custody.loading": "Loading custody diff…",
+  "detail.custody.unavailable": "Custody diff is unavailable for this attempt.",
+  "detail.custody.truncated": "Showing a bounded excerpt; the full patch exceeded the display limit.",
 
   // Cancellation notices
   "cancel.attempt.pending": "Attempt {id}: cancellation is pending; work is not yet confirmed stopped.",
@@ -173,6 +182,7 @@ export const en = {
   "error.controller.unavailable": "The Controller is temporarily unavailable.",
   "error.controller.unverifiedCancellation": "The Controller returned an unverified cancellation response.",
   "error.intakePaused": "Task intake is paused by the operator.",
+  "error.readOnly": "This console is in read-only mode.",
   "error.tooLarge": "The request is too large to send.",
   "error.request": "The request could not be completed.",
 

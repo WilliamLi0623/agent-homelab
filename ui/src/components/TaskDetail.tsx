@@ -1,7 +1,7 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
-import { cancelTask, cancellationIntentFor, continueTask, ControllerError, getTask, getTaskAttempts, getTaskEvents, getTaskMessages, retryTask, startTaskAttempt } from "../api/controller";
+import { cancelTask, cancellationIntentFor, continueTask, ControllerError, getAttemptDiff, getTask, getTaskAttempts, getTaskEvents, getTaskMessages, retryTask, startTaskAttempt } from "../api/controller";
 import { subscribeToTaskEvents } from "../api/events";
-import type { Task, TaskAttempt, TaskEvent, TaskMessage } from "../types";
+import type { AttemptDiff, Task, TaskAttempt, TaskEvent, TaskMessage } from "../types";
 import type { CancellationIdentity } from "../api/controller";
 import { useI18n } from "../i18n/context";
 import type { Message } from "../i18n/types";
@@ -10,6 +10,7 @@ import StateBadge from "./StateBadge";
 
 interface TaskDetailProps {
   taskID: string;
+  readOnly?: boolean;
   onTaskChanged(task: Task): void;
 }
 
@@ -88,13 +89,15 @@ function settleDeliveredContinuation(taskID: string, intent: ContinuationIntent)
   });
 }
 
-export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
+export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: TaskDetailProps) {
   const { t, format } = useI18n();
   const localiseNotice = useLocalisedNotice();
   const [task, setTask] = useState<Task>();
   const [attempts, setAttempts] = useState<TaskAttempt[]>([]);
   const [messages, setMessages] = useState<TaskMessage[]>([]);
   const [events, setEvents] = useState<TaskEvent[]>([]);
+  const [diff, setDiff] = useState<AttemptDiff>();
+  const [diffLoading, setDiffLoading] = useState(false);
   const [body, setBodyState] = useState(() => pendingContinuations.get(taskID)?.draft ?? "");
   const [loading, setLoading] = useState(true);
   const [working, setWorking] = useState(false);
@@ -156,6 +159,25 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
     setAttempts(nextAttempts);
     setMessages(nextMessages);
     setEvents(nextEvents);
+    const completed = nextAttempts
+      .filter((item) => item.state === "COMPLETED")
+      .reduce<TaskAttempt | undefined>((latest, item) => !latest || item.number > latest.number ? item : latest, undefined);
+    if (completed) {
+      setDiffLoading(true);
+      getAttemptDiff(requestedID, completed.id)
+        .then((nextDiff) => {
+          if (mounted.current && requestedID === currentTaskID.current) setDiff(nextDiff);
+        })
+        .catch(() => {
+          if (mounted.current && requestedID === currentTaskID.current) setDiff(undefined);
+        })
+        .finally(() => {
+          if (mounted.current && requestedID === currentTaskID.current) setDiffLoading(false);
+        });
+    } else {
+      setDiff(undefined);
+      setDiffLoading(false);
+    }
   }
 
   useEffect(() => {
@@ -307,18 +329,40 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
       <dl className="detail-list"><div><dt>{t("detail.repository")}</dt><dd>{task.repository}</dd></div><div><dt>{t("detail.baseRef")}</dt><dd>{task.base_ref}</dd></div><div><dt>{t("detail.execution")}</dt><dd>{task.execution_class}</dd></div><div><dt>{t("detail.taskId")}</dt><dd className="mono">{task.id}</dd></div></dl>
 
       <section className="detail-section" aria-labelledby="attempts-title"><div className="subsection-heading"><h3 id="attempts-title">{t("detail.attempts")}</h3><span className="muted-label">{format.number(attempts.length)}</span></div>
-        {attempts.length === 0 && <form className="inline-form" onSubmit={submitAttempt}><label htmlFor="attempt-profile">{t("console.form.workerRole")}<output id="attempt-profile" aria-readonly="true">{t("console.form.workerRoleAutomatic")}</output></label><button className="button button-primary" disabled={working}>{t("detail.startAttempt")}</button></form>}
+        {!readOnly && attempts.length === 0 && <form className="inline-form" onSubmit={submitAttempt}><label htmlFor="attempt-profile">{t("console.form.workerRole")}<output id="attempt-profile" aria-readonly="true">{t("console.form.workerRoleAutomatic")}</output></label><button className="button button-primary" disabled={working}>{t("detail.startAttempt")}</button></form>}
         {attempts.length > 0 && <ol className="attempt-list">{attempts.map((attempt) => <li key={attempt.id}><span><strong>{t("detail.attemptNumber", { number: attempt.number })}</strong><small className="mono">{t("detail.historicalProfile", { profile: formatHistoricalAttemptProfile(attempt.model_profile) })}</small><AttemptFailure code={attempt.failure_code} detail={attempt.failure_detail} /></span><StateBadge kind="attempt" code={attempt.state} /></li>)}</ol>}
       </section>
 
+      {latestAttempt?.state === "COMPLETED" && (
+        <section className="detail-section" aria-labelledby="custody-title">
+          <div className="subsection-heading">
+            <h3 id="custody-title">{t("detail.custody.title")}</h3>
+            {diff?.custody_reference && <span className="muted-label mono">{t("detail.custody.reference", { ref: diff.custody_reference })}</span>}
+          </div>
+          {diffLoading && <p className="state-message">{t("detail.custody.loading")}</p>}
+          {!diffLoading && !diff && <p className="state-message">{t("detail.custody.unavailable")}</p>}
+          {diff && (
+            <div className="custody-diff">
+              <div className="custody-meta mono">
+                <span>{t("detail.custody.commit", { sha: diff.commit_sha })}</span>
+                <span>{t("detail.custody.baseCommit", { sha: diff.base_commit })}</span>
+              </div>
+              {diff.stat && <pre className="diff-stat">{diff.stat}</pre>}
+              {diff.diff && <pre className="diff-preview">{diff.diff}</pre>}
+              {diff.truncated && <p className="helper-text">{t("detail.custody.truncated")}</p>}
+            </div>
+          )}
+        </section>
+      )}
+
       <section className="detail-section" aria-labelledby="messages-title"><div className="subsection-heading"><h3 id="messages-title">{t("detail.conversation")}</h3><span className="muted-label">{t("detail.messageCount", { count: messages.length })}</span></div>
         <div className="message-list">{messages.length === 0 ? <p className="state-message">{t("detail.noMessages")}</p> : messages.map((message) => <article className={`message message-${message.role}`} key={message.id}><div className="message-meta">{message.role} · <time dateTime={message.created_at} title={format.relativeTime(message.created_at)}>{format.dateTime(message.created_at)}</time></div><p>{message.body}</p></article>)}</div>
-        {latestAttempt && !terminalAttemptStates.has(latestAttempt.state) && <form className="continuation-form" onSubmit={submitContinuation}><label htmlFor="continuation-body">{t("detail.continueLabel")}<textarea id="continuation-body" rows={3} value={body} onChange={(event) => setBody(event.target.value)} placeholder={t("detail.continuePlaceholder")} /></label><button className="button button-primary" disabled={!canContinue || working}>{working ? t("common.sending") : t("detail.sendContinuation")}</button></form>}
+        {!readOnly && latestAttempt && !terminalAttemptStates.has(latestAttempt.state) && <form className="continuation-form" onSubmit={submitContinuation}><label htmlFor="continuation-body">{t("detail.continueLabel")}<textarea id="continuation-body" rows={3} value={body} onChange={(event) => setBody(event.target.value)} placeholder={t("detail.continuePlaceholder")} /></label><button className="button button-primary" disabled={!canContinue || working}>{working ? t("common.sending") : t("detail.sendContinuation")}</button></form>}
       </section>
 
       <section className="detail-section" aria-labelledby="events-title"><div className="subsection-heading"><h3 id="events-title">{t("detail.events")}</h3><span className="muted-label">{t("detail.liveCursor")}</span></div><ol className="event-list">{events.length === 0 ? <li className="state-message">{t("detail.noEvents")}</li> : events.slice().reverse().map((event) => <li key={event.id}><span className="event-dot" aria-hidden="true" /><span><strong className="mono">{event.type}</strong><small><time dateTime={event.created_at} title={format.relativeTime(event.created_at)}>{format.dateTime(event.created_at)}</time></small></span></li>)}</ol></section>
 
-      <div className="guarded-actions"><button className="button button-quiet" disabled={working || terminalTaskStates.has(task.state)} onClick={() => void cancelCurrentAttempt()}>{t("common.cancel")}</button><button className="button button-quiet" disabled={working || !["FAILED", "BLOCKED", "CANCELLED"].includes(task.state)} onClick={() => void retryShownTask()}>{t("common.retry")}</button></div>
+      {!readOnly && <div className="guarded-actions"><button className="button button-quiet" disabled={working || terminalTaskStates.has(task.state)} onClick={() => void cancelCurrentAttempt()}>{t("common.cancel")}</button><button className="button button-quiet" disabled={working || !["FAILED", "BLOCKED", "CANCELLED"].includes(task.state)} onClick={() => void retryShownTask()}>{t("common.retry")}</button></div>}
     </aside>
   );
 }
