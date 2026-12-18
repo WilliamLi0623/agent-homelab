@@ -153,4 +153,25 @@ describe("task console Phase 1 list, hash, polling, and filters", () => {
     const oldRow = screen.getByRole("button", { name: /Old task/ });
     expect(oldRow.getAttribute("aria-current")).toBe("true");
   });
+
+  it("supports / to focus search and j/k keyboard navigation across task rows", async () => {
+    const queue = installBrowserFakes();
+    render(<App />);
+    await flush();
+    queue.reply("GET", "/ui/api/status", { controller: "ok", tasks: 2, intake_paused: false, read_only: true });
+    queue.reply("GET", "/ui/api/tasks", { tasks: [oldest, newest] });
+    await flush();
+
+    fireEvent.keyDown(window, { key: "j" });
+    await flush();
+    const rows = screen.getAllByRole("button").filter((el) => el.classList.contains("task-row"));
+    expect(rows[1].getAttribute("aria-current")).toBe("true");
+
+    fireEvent.keyDown(window, { key: "k" });
+    await flush();
+    expect(rows[0].getAttribute("aria-current")).toBe("true");
+
+    fireEvent.keyDown(window, { key: "/" });
+    expect(document.activeElement).toBe(screen.getByLabelText("Search"));
+  });
 });
