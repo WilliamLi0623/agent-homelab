@@ -78,6 +78,7 @@ type config struct {
 	attemptID       string
 	confirm         bool
 	reconcile       bool
+	draft           bool
 	tokenFile       string
 	gitBaseURL      string
 	githubAPIURL    string
@@ -95,6 +96,7 @@ type executionFileConfig struct {
 type outputSummary struct {
 	Mode               string                   `json:"mode"`
 	Confirmed          bool                     `json:"confirmed"`
+	Draft              bool                     `json:"draft,omitempty"`
 	TaskID             string                   `json:"task_id"`
 	AttemptID          string                   `json:"attempt_id"`
 	Repository         string                   `json:"repository"`
@@ -237,6 +239,7 @@ func run(ctx context.Context, args []string, deps dependencies) error {
 	summary := outputSummary{
 		Mode:               "dry-run",
 		Confirmed:          cfg.confirm,
+		Draft:              cfg.draft,
 		TaskID:             task.ID,
 		AttemptID:          attempt.ID,
 		Repository:         in.Spec.Repository,
@@ -276,6 +279,7 @@ func run(ctx context.Context, args []string, deps dependencies) error {
 			BaseURL: cfg.githubAPIURL,
 			Token:   token,
 			HTTP:    safehttp.NoRedirect(deps.httpClient),
+			Draft:   cfg.draft,
 		},
 	}
 	pub := publication.Publisher{Remote: remote}
@@ -329,6 +333,7 @@ func parseFlags(args []string, getenv func(string) string) (config, error) {
 	fs.StringVar(&cfg.attemptID, "attempt", "", "Attempt ID (defaults to latest attempt)")
 	fs.BoolVar(&cfg.confirm, "confirm", false, "Actually push branch and open/reuse PR (default false: dry-run)")
 	fs.BoolVar(&cfg.reconcile, "reconcile", false, "Reconcile existing remote branch without pushing (requires --confirm)")
+	fs.BoolVar(&cfg.draft, "draft", false, "Create pull request as a draft PR when opening a new PR")
 	fs.StringVar(&cfg.tokenFile, "github-token-file", "", "Path to file containing GitHub token (<= 0640)")
 	fs.StringVar(&cfg.gitBaseURL, "git-base-url", cfg.gitBaseURL, "Git remote base URL")
 	fs.StringVar(&cfg.githubAPIURL, "github-api-url", cfg.githubAPIURL, "GitHub REST API base URL")
