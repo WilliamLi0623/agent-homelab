@@ -1,5 +1,21 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-12-18 (Ops hardening, Draft PR E2E, Hermes gateway activation, chaos drills, legacy cleanup)
+
+Recorded after merging PR #258 (`9a8eae7`) and PR #259 (`4598563`) and completing full operational verification across `<controller-guest>`, `<k3s-worker-vm>`, `<build-guest>`, and `<hermes-guest>`.
+
+- **Hermes gateway active & verified (`<hermes-guest>`)**:
+  Cleaned stale `gateway.lock` / `gateway_state.json`, installed and started `hermes-gateway-7944f2ae.service` (`enabled`, running), and verified a live non-interactive conversational MCP turn (`get_task` returning `SUCCEEDED` for `task-26bd29364383a497fc55062ff20eba24`).
+- **Real GitHub Draft PR publication E2E (`cmd/codex-publish --draft`, PR #258)**:
+  Added `--draft` to `internal/publication` and `cmd/codex-publish`, deployed to `<controller-guest>`, and verified live against GitHub using a transient token via stdin (never written to disk): `--confirm --draft` pushed `00370a0fb413495abd149f86bc06ec4de8c9cf68` from verified custody and opened Draft PR #260 (`isDraft: true`, `remote_state: PR_READY`), `--confirm --reconcile --draft` idempotently returned #260, and the test Draft PR + remote branch were then closed cleanly.
+- **Operator custody & refresh automation (PR #258)**:
+  Added `cmd/codex-custody` (deployed on `<controller-guest>`) with JSON quota inspection and exclusive `flock`-synchronized `--prune` (`--confirm=false` dry-run default preserving unsettled/live keys, non-terminal tasks, `--older-than`, and `--keep-latest`). Added parameterized `tools/ops/refresh-worker-image.sh` (including `--add-repo`) and `tools/ops/homelab-healthcheck.sh` installed on the Proxmox host.
+- **Chaos drills & worker cancellation fix (PR #259, `4598563`)**:
+  - **Mid-run Controller restart drill (`task-f4a853f38cc03ce5fb37c8f4af3a59d9`)**: restarted `codex-controller-v3` while the task was `RUNNING` on `<k3s-worker-vm>`; Controller resumed observation without duplicate Jobs or `UNKNOWN`, converging cleanly (`VALIDATING -> PUBLISHING -> SUCCEEDED` / `COMPLETED`, `handles_for_attempt=1`, `CHAOS_RESTART_E2E.txt | 1 +`).
+  - **Mid-run `cancel_task` drill & bug fix (`task-08c1d80f802f2d25beb37493a702f539`)**: initial `cancel_task` testing uncovered two cancellation bugs (`cmd/agentd/control_domain_linux.go` failing on `unix.ESRCH` during `/proc/<pid>/stat` read, and `internal/muse/terminal.go` missing process-group `Setpgid` + `SIGKILL` `Cancel`). Fixed in PR #259, rebuilt & rolled out `localhost/codex-worker@sha256:92b1e07bad0602e45f66f1beffd1e092c3bb74ea9361e279f092cbec83edefa9` (`4598563`), and re-verified live mid-run `cancel_task`: `RUNNING -> CANCELLED` (`attempt=CANCELLED`) settled automatically in `10.2s` with `capacity_nodes=0`, `unknown_attempts=0`, `open_release=0`, and an empty `codex` Namespace.
+- **Legacy LXC K3s & dynamic LXC cleanup executed (owner-authorized)**:
+  Preserved reusable base layers under `/pool/workerimg-base` (`base-image.tar`, `git-layer.tar`, `worker-repository-policy.json`, SHA-256 verified) and destroyed/purged decommissioned legacy LXCs (`220`, `3004`, `3005`, `3006`, `3013`, `3090`, `3900`, `3901`, `3902`), legacy build caches (`/pool/workerimg-20261207`, `/pool/workerimg-20261213`), and superseded `<controller-guest>` revival binary directories. Protected guests (`3990`, `4000–4002`, `5101`, `101`, `210`, `221`, `230`, `231`, `240–242`), backups, Proxmox tokens, and physical ZFS pool topology remain intact.
+
 ## Checkpoint: 2026-12-18 (Worker cache isolation, operator publish CLI, clean Go E2E)
 
 Recorded after merging PR #255 (`559bffa`) and PR #256 (`f81183e`) and verifying live execution across `<controller-guest>`, `<k3s-worker-vm>`, `<build-guest>`, and `<hermes-guest>`.
