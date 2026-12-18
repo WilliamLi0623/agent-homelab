@@ -152,6 +152,7 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 			closeStore()
 			return nil, nil, err
 		}
+		server.EnablePrincipalRateLimits(api.DefaultPrincipalRateLimitConfig())
 		applyIntakePause(intakePaused, server)
 		return server, closeStore, nil
 	}
@@ -294,6 +295,7 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 		closeStore()
 		return nil, nil, err
 	}
+	server.EnablePrincipalRateLimits(api.DefaultPrincipalRateLimitConfig())
 	// The operator-only Session runtime routes are opt-in. A configured token
 	// that cannot be honoured is a deployment error, not a silent downgrade.
 	if operatorToken := os.Getenv("CODEX_SESSION_OPERATOR_TOKEN"); operatorToken != "" {

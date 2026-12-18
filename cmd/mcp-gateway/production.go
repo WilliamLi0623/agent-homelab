@@ -39,10 +39,20 @@ func newProductionHandler(config gatewayConfig) (http.Handler, func(), error) {
 			if subtle.ConstantTimeCompare(upstream[:], credential.TokenSHA256[:]) == 1 {
 				return nil, nil, errors.New("gateway principal must not reuse the Controller credential")
 			}
+			if credential.ControllerToken != "" {
+				credSum := sha256.Sum256([]byte(credential.ControllerToken))
+				for _, peer := range credentials {
+					if subtle.ConstantTimeCompare(credSum[:], peer.TokenSHA256[:]) == 1 {
+						return nil, nil, errors.New("gateway principal must not reuse a Controller principal credential")
+					}
+				}
+			}
 		}
 		auth.principals = credentials
 	}
-	return mcp.NewTransport(server, productionAuthenticator{auth}), func() {}, nil
+	transport := mcp.NewTransport(server, productionAuthenticator{auth})
+	transport.EnableRateLimits(mcp.DefaultGatewayRateLimitConfig())
+	return transport, func() {}, nil
 }
 
 type productionAuthenticator struct{ bearerAuthenticator }

@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -31,6 +32,8 @@ type gatewayConfig struct {
 	// PrincipalsFile optionally names a JSON file of named principals; see
 	// docs/integrations/hermes.md. Empty means the single default principal.
 	PrincipalsFile string
+	TLSCertFile    string
+	TLSKeyFile     string
 }
 
 func main() {
@@ -39,9 +42,11 @@ func main() {
 	authToken := flag.String("token", "", "Bearer token; defaults to MCP_GATEWAY_TOKEN")
 	controllerURL := flag.String("controller", "", "Controller URL; defaults to MCP_GATEWAY_CONTROLLER_URL")
 	controllerToken := flag.String("controller-token", "", "Controller service token; defaults to MCP_GATEWAY_CONTROLLER_TOKEN")
+	tlsCert := flag.String("tls-cert", "", "TLS certificate PEM file; defaults to MCP_GATEWAY_TLS_CERT")
+	tlsKey := flag.String("tls-key", "", "TLS private key PEM file; defaults to MCP_GATEWAY_TLS_KEY")
 	flag.Parse()
 
-	config, err := loadGatewayConfig(func(name string) string { return os.Getenv(name) }, *listenAddress, *databasePath, *authToken, *controllerURL, *controllerToken)
+	config, err := loadGatewayConfig(func(name string) string { return os.Getenv(name) }, *listenAddress, *databasePath, *authToken, *controllerURL, *controllerToken, *tlsCert, *tlsKey)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -52,6 +57,14 @@ func main() {
 	defer closeStore()
 
 	server := newGatewayHTTPServer(config.ListenAddress, handler)
+	if config.TLSCertFile != "" {
+		server.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		log.Printf("MCP gateway TLS listening on %s", config.ListenAddress)
+		if err := server.ListenAndServeTLS(config.TLSCertFile, config.TLSKeyFile); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+		return
+	}
 	log.Printf("MCP gateway listening on %s", config.ListenAddress)
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
@@ -109,7 +122,25 @@ func loadGatewayConfig(getenv func(string) string, flagListen, flagDatabase, fla
 		controllerToken = getenv("MCP_GATEWAY_CONTROLLER_TOKEN")
 	}
 	principalsFile := strings.TrimSpace(getenv("MCP_GATEWAY_PRINCIPALS_FILE"))
-	return gatewayConfig{ListenAddress: listenAddress, DatabasePath: databasePath, AuthToken: authToken, ControllerURL: controllerURL, ControllerToken: controllerToken, PrincipalsFile: principalsFile}, nil
+	var flagTLSCert, flagTLSKey string
+	if len(controllerFlags) > 2 {
+		flagTLSCert = controllerFlags[2]
+	}
+	if len(controllerFlags) > 3 {
+		flagTLSKey = controllerFlags[3]
+	}
+	tlsCert := strings.TrimSpace(flagTLSCert)
+	if tlsCert == "" {
+		tlsCert = strings.TrimSpace(getenv("MCP_GATEWAY_TLS_CERT"))
+	}
+	tlsKey := strings.TrimSpace(flagTLSKey)
+	if tlsKey == "" {
+		tlsKey = strings.TrimSpace(getenv("MCP_GATEWAY_TLS_KEY"))
+	}
+	if (tlsCert == "") != (tlsKey == "") {
+		return gatewayConfig{}, fmt.Errorf("MCP_GATEWAY_TLS_CERT and MCP_GATEWAY_TLS_KEY must be set together")
+	}
+	return gatewayConfig{ListenAddress: listenAddress, DatabasePath: databasePath, AuthToken: authToken, ControllerURL: controllerURL, ControllerToken: controllerToken, PrincipalsFile: principalsFile, TLSCertFile: tlsCert, TLSKeyFile: tlsKey}, nil
 }
 
 func validatePrivateListenAddress(address string) error {

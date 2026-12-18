@@ -53,9 +53,11 @@ type ToolAnnotations struct {
 // work and discard its unsealed workspace during cleanup; its durable request
 // identity makes an exact replay idempotent.
 var toolAnnotations = map[string]ToolAnnotations{
-	"get_task":        {ReadOnlyHint: true, IdempotentHint: true},
-	"list_tasks":      {ReadOnlyHint: true, IdempotentHint: true},
-	"get_task_events": {ReadOnlyHint: true, IdempotentHint: true},
+	"get_task":                    {ReadOnlyHint: true, IdempotentHint: true},
+	"get_task_by_idempotency_key": {ReadOnlyHint: true, IdempotentHint: true},
+	"list_tasks":                  {ReadOnlyHint: true, IdempotentHint: true},
+	"list_task_attempts":          {ReadOnlyHint: true, IdempotentHint: true},
+	"get_task_events":             {ReadOnlyHint: true, IdempotentHint: true},
 	"submit_task":     {IdempotentHint: true},
 	"continue_task":   {IdempotentHint: true},
 	"send_message":    {},
@@ -75,10 +77,16 @@ type Task struct {
 }
 
 type Attempt struct {
-	ID           string `json:"id"`
-	Number       int    `json:"number"`
-	ModelProfile string `json:"model_profile"`
-	State        string `json:"state"`
+	ID            string `json:"id"`
+	Number        int    `json:"number"`
+	ModelProfile  string `json:"model_profile"`
+	State         string `json:"state"`
+	FailureCode   string `json:"failure_code,omitempty"`
+	FailureDetail string `json:"failure_detail,omitempty"`
+}
+
+type ListAttemptsResult struct {
+	Attempts []Attempt `json:"attempts"`
 }
 
 type Message struct {
@@ -206,7 +214,9 @@ func (s *Server) Tools() []Tool {
 		)),
 		tool("start_attempt", "Create the initial append-only Attempt for a task.", objectSchema([]string{"task_id"}, map[string]any{"task_id": stringSchema(), "profile": stringSchema()})),
 		tool("get_task", "Get the current observable state of one task.", taskIDSchema()),
+		tool("get_task_by_idempotency_key", "Look up an existing Controller task by its original submission idempotency key without creating or modifying state.", objectSchema([]string{"idempotency_key"}, map[string]any{"idempotency_key": stringSchema()})),
 		tool("list_tasks", "List Controller tasks in creation order.", objectSchema(nil, map[string]any{})),
+		tool("list_task_attempts", "List attempts recorded under a task in attempt-number order.", taskIDSchema()),
 		tool("send_message", "Append a user follow-up message to an existing task.", objectSchema(
 			[]string{"task_id", "body"}, map[string]any{"task_id": stringSchema(), "body": stringSchema()},
 		)),
@@ -287,6 +297,47 @@ func (s *Server) CallTool(ctx context.Context, name string, arguments json.RawMe
 			return nil, err
 		}
 		return GetTaskResult{Task: taskView(task)}, nil
+
+	case "get_task_by_idempotency_key":
+		var input idempotencyKeyArguments
+		if err := decodeArguments(arguments, &input); err != nil {
+			return nil, err
+		}
+		if empty(input.IdempotencyKey) {
+			return nil, fmt.Errorf("%w: idempotency_key is required", ErrInvalidArguments)
+		}
+		task, err := s.store.GetTaskByIdempotencyKey(ctx, input.IdempotencyKey)
+		if err != nil {
+			return nil, err
+		}
+		return SubmitTaskResult{Task: taskView(task), Created: false, IdempotencyKey: input.IdempotencyKey}, nil
+
+	case "list_task_attempts":
+		var input taskArguments
+		if err := decodeArguments(arguments, &input); err != nil {
+			return nil, err
+		}
+		if empty(input.TaskID) {
+			return nil, fmt.Errorf("%w: task_id is required", ErrInvalidArguments)
+		}
+		attempts, err := s.store.ListAttempts(ctx, input.TaskID)
+		if err != nil {
+			return nil, err
+		}
+		failures, err := s.store.ListAttemptTurnFailures(ctx, input.TaskID)
+		if err != nil {
+			return nil, err
+		}
+		out := ListAttemptsResult{Attempts: make([]Attempt, 0, len(attempts))}
+		for _, a := range attempts {
+			view := attemptView(a)
+			if failure, ok := failures[a.ID]; ok {
+				view.FailureCode = failure.Code
+				view.FailureDetail = failure.Detail
+			}
+			out.Attempts = append(out.Attempts, view)
+		}
+		return out, nil
 
 	case "list_tasks":
 		var input struct{}
@@ -439,6 +490,10 @@ type cancelTaskArguments struct {
 
 type taskArguments struct {
 	TaskID string `json:"task_id"`
+}
+
+type idempotencyKeyArguments struct {
+	IdempotencyKey string `json:"idempotency_key"`
 }
 
 type dispatchTaskArguments struct {
