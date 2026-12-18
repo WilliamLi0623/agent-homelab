@@ -212,7 +212,7 @@ public_hosts = {
     "wrangler.cattle.io",
     # Public K3s documentation and exact Kubernetes API/label identifiers.
     "docs.k3s.io", "addons.k3s.cattle.io", "helmcharts.helm.cattle.io",
-    "node-role.kubernetes.io", "storage.k8s.io", "apiregistration.k8s.io",
+    "node-role.kubernetes.io", "node.k8s.io", "storage.k8s.io", "apiregistration.k8s.io",
 }
 # Bare DNS names: common public suffixes and private DNS suffixes. Arbitrary
 # suffixes in URLs/configuration are caught separately. This remains a heuristic.
