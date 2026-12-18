@@ -1,0 +1,431 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/WilliamLi0623/agent-homelab/internal/controllercustody"
+	"github.com/WilliamLi0623/agent-homelab/internal/domain"
+	"github.com/WilliamLi0623/agent-homelab/internal/publication"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/workerprotocol"
+)
+
+type fakeCustody struct {
+	receipt controllercustody.Receipt
+	diff    controllercustody.AttemptDiff
+}
+
+func (f *fakeCustody) Read(context.Context, workerprotocol.Spec, workerprotocol.Binding, int64) (controllercustody.Receipt, error) {
+	return f.receipt, nil
+}
+
+func (f *fakeCustody) ReadDiff(context.Context, workerprotocol.Spec, workerprotocol.Binding, int64, int) (controllercustody.AttemptDiff, error) {
+	return f.diff, nil
+}
+
+func TestCodexPublishDryRunConfirmAndReconcile(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	bareRemote := filepath.Join(tmp, "remote.git")
+	custodyBare := filepath.Join(tmp, "custody-bare.git")
+	work := filepath.Join(tmp, "work")
+	runGit(t, tmp, "init", "--bare", bareRemote)
+	runGit(t, tmp, "init", "--initial-branch=main", work)
+	runGit(t, work, "config", "user.name", "Test User")
+	runGit(t, work, "config", "user.email", "test@example.invalid")
+
+	if err := os.WriteFile(filepath.Join(work, "README.md"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, work, "add", "README.md")
+	runGit(t, work, "commit", "-m", "base")
+	baseCommit := strings.TrimSpace(runGit(t, work, "rev-parse", "HEAD"))
+
+	if err := os.WriteFile(filepath.Join(work, "CHANGE.txt"), []byte("clean\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, work, "add", "CHANGE.txt")
+	runGit(t, work, "commit", "-m", "change")
+	resultCommit := strings.TrimSpace(runGit(t, work, "rev-parse", "HEAD"))
+	runGit(t, work, "clone", "--bare", work, custodyBare)
+
+	dbPath := filepath.Join(tmp, "controller.sqlite")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	task := domain.NewTask("task-pub-1", "octocat/demo", "main", "Publish clean change", "idem-pub-1")
+	attempt, binding, sealed, custodyRef := setupCompletedPublishFixture(t, st, task, baseCommit, resultCommit)
+	st.Close()
+
+	tokenFile := filepath.Join(tmp, "gh-token")
+	if err := os.WriteFile(tokenFile, []byte("ghs_test_secret_token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var prCreated bool
+	var capturedAuth string
+	var capturedPayload map[string]any
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedAuth = r.Header.Get("Authorization")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/octocat/demo/pulls":
+			w.Header().Set("Content-Type", "application/json")
+			if prCreated {
+				_ = json.NewEncoder(w).Encode([]map[string]any{{
+					"number":   42,
+					"html_url": "https://example.invalid/octocat/demo/pull/42",
+					"head":     map[string]any{"ref": workerprotocol.ExpectedBranch(task.ID, attempt.ID)[len("refs/heads/"):]},
+					"base":     map[string]any{"ref": "main"},
+				}})
+				return
+			}
+			_, _ = w.Write([]byte("[]"))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/octocat/demo/pulls":
+			prCreated = true
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &capturedPayload)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number":   42,
+				"html_url": "https://example.invalid/octocat/demo/pull/42",
+				"head":     map[string]any{"ref": capturedPayload["head"]},
+				"base":     map[string]any{"ref": capturedPayload["base"]},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer api.Close()
+
+	fc := &fakeCustody{
+		receipt: controllercustody.Receipt{
+			Version:    1,
+			Reference:  custodyRef,
+			SpecSHA256: binding.SpecSHA256,
+			Revision:   1,
+			Sealed:     sealed,
+		},
+		diff: controllercustody.AttemptDiff{
+			Branch:     workerprotocol.ExpectedBranch(task.ID, attempt.ID),
+			BaseCommit: baseCommit,
+			CommitSHA:  resultCommit,
+			Stat:       "CHANGE.txt | 1 +\n1 file changed, 1 insertion(+)",
+			Truncated:  false,
+		},
+	}
+
+	makeDeps := func(out *bytes.Buffer, remote string) dependencies {
+		return dependencies{
+			openStore: store.Open,
+			openCustody: func(string, string, uint32, ...controllercustody.Limits) (custodyReader, error) {
+				return fc, nil
+			},
+			custodyRepoDir: func(string, string, int64) string { return custodyBare },
+			remoteURL:      func(string, string) (string, error) { return remote, nil },
+			httpClient:     api.Client(),
+			getenv:         func(string) string { return "" },
+			stdout:         out,
+		}
+	}
+
+	expectedBranch := "codex/" + task.ID + "/" + attempt.ID
+
+	// 1. Dry-run leaves remote untouched and outputs verified JSON.
+	var dryOut bytes.Buffer
+	err = run(ctx, []string{
+		"--db", dbPath,
+		"--custody-root", tmp,
+		"--task", task.ID,
+	}, makeDeps(&dryOut, bareRemote))
+	if err != nil {
+		t.Fatalf("dry-run failed: %v", err)
+	}
+	var drySummary outputSummary
+	if err := json.Unmarshal(dryOut.Bytes(), &drySummary); err != nil {
+		t.Fatalf("decode dry-run json: %v (%s)", err, dryOut.String())
+	}
+	if drySummary.Mode != "dry-run" || drySummary.Confirmed || drySummary.CommitSHA != resultCommit || drySummary.Branch != expectedBranch || drySummary.CustodyReference != custodyRef {
+		t.Fatalf("unexpected dry-run summary: %+v", drySummary)
+	}
+	if check := exec.Command("git", "-C", bareRemote, "rev-parse", "--verify", "refs/heads/"+drySummary.Branch).Run(); check == nil {
+		t.Fatalf("dry-run unexpectedly pushed branch to bareRemote")
+	}
+
+	// 2. Confirm pushes commit from bare custody repo and creates PR via API.
+	var pubOut bytes.Buffer
+	err = run(ctx, []string{
+		"--db", dbPath,
+		"--custody-root", tmp,
+		"--task", task.ID,
+		"--confirm",
+		"--github-token-file", tokenFile,
+		"--github-api-url", api.URL,
+	}, makeDeps(&pubOut, bareRemote))
+	if err != nil {
+		t.Fatalf("publish failed: %v", err)
+	}
+	if capturedAuth != "Bearer ghs_test_secret_token" {
+		t.Fatalf("unexpected auth header: %q", capturedAuth)
+	}
+	if capturedPayload["head"] != expectedBranch || capturedPayload["base"] != "main" {
+		t.Fatalf("unexpected PR payload: %+v", capturedPayload)
+	}
+	gotSHA := strings.TrimSpace(runGit(t, bareRemote, "rev-parse", "refs/heads/"+expectedBranch))
+	if gotSHA != resultCommit {
+		t.Fatalf("remote branch SHA = %s, want %s", gotSHA, resultCommit)
+	}
+	var pubSummary outputSummary
+	if err := json.Unmarshal(pubOut.Bytes(), &pubSummary); err != nil {
+		t.Fatal(err)
+	}
+	if pubSummary.RemoteState != string(publication.StatePRReady) || pubSummary.PullRequest == nil || pubSummary.PullRequest.Number != 42 {
+		t.Fatalf("unexpected publish summary: %+v", pubSummary)
+	}
+
+	// 3. Reconcile finds existing PR without calling git push (even with invalid remote path).
+	var recOut bytes.Buffer
+	err = run(ctx, []string{
+		"--db", dbPath,
+		"--custody-root", tmp,
+		"--task", task.ID,
+		"--confirm",
+		"--reconcile",
+		"--github-token-file", tokenFile,
+		"--github-api-url", api.URL,
+	}, makeDeps(&recOut, filepath.Join(tmp, "nonexistent-remote.git")))
+	if err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	var recSummary outputSummary
+	if err := json.Unmarshal(recOut.Bytes(), &recSummary); err != nil {
+		t.Fatal(err)
+	}
+	if recSummary.Mode != "reconcile" || recSummary.RemoteState != string(publication.StatePRReady) || recSummary.PullRequest == nil || recSummary.PullRequest.Number != 42 {
+		t.Fatalf("unexpected reconcile summary: %+v", recSummary)
+	}
+}
+
+func TestCodexPublishRefusals(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	dbPath := filepath.Join(tmp, "controller.sqlite")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := domain.NewTask("task-refuse-1", "octocat/demo", "main", "Incomplete task", "idem-refuse-1")
+	if _, _, err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	// --reconcile without --confirm
+	err = run(ctx, []string{"--db", dbPath, "--custody-root", tmp, "--task", task.ID, "--reconcile"}, defaultDependencies())
+	if err == nil || !strings.Contains(err.Error(), "--reconcile requires --confirm") {
+		t.Fatalf("expected --reconcile refusal, got %v", err)
+	}
+
+	// Non-SUCCEEDED task refused
+	err = run(ctx, []string{"--db", dbPath, "--custody-root", tmp, "--task", task.ID}, defaultDependencies())
+	if err == nil || !strings.Contains(err.Error(), "only SUCCEEDED tasks") {
+		t.Fatalf("expected non-SUCCEEDED refusal, got %v", err)
+	}
+
+	// Non-HTTPS git base URL & non-loopback HTTP API URL refused
+	if _, err := githubRemoteURL("http://github.com", "octocat/demo"); err == nil {
+		t.Fatalf("expected non-HTTPS git base URL refusal")
+	}
+	if err := validateAPIBaseURL("http://example.invalid"); err == nil {
+		t.Fatalf("expected non-loopback HTTP API URL refusal")
+	}
+
+	// Missing token when --confirm=true
+	if _, err := loadGitHubToken("", func(string) string { return "" }); err == nil {
+		t.Fatalf("expected missing token refusal")
+	}
+
+	// Symlink token file refused
+	realToken := filepath.Join(tmp, "real-token")
+	if err := os.WriteFile(realToken, []byte("tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symToken := filepath.Join(tmp, "sym-token")
+	if err := os.Symlink(realToken, symToken); err == nil {
+		if _, err := loadGitHubToken(symToken, func(string) string { return "" }); err == nil {
+			t.Fatalf("expected symlink token refusal")
+		}
+	}
+
+	// Overly permissive token file refused on POSIX
+	if runtime.GOOS != "windows" {
+		wideToken := filepath.Join(tmp, "wide-token")
+		if err := os.WriteFile(wideToken, []byte("tok\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadGitHubToken(wideToken, func(string) string { return "" }); err == nil {
+			t.Fatalf("expected 0644 token refusal")
+		}
+	}
+}
+
+func setupCompletedPublishFixture(t *testing.T, st *store.Store, task domain.Task, baseCommit, resultCommit string) (domain.Attempt, workerprotocol.Binding, workerprotocol.SealedResult, string) {
+	t.Helper()
+	ctx := context.Background()
+
+	if _, _, err := st.CreateTask(ctx, task); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	_, attempt, err := st.StartAttempt(ctx, task.ID, "default")
+	if err != nil {
+		t.Fatalf("StartAttempt: %v", err)
+	}
+	for _, s := range []domain.TaskState{domain.TaskWaitingForCapacity, domain.TaskQueued, domain.TaskDispatched} {
+		if err := st.AdvanceTaskState(ctx, task.ID, s); err != nil {
+			t.Fatalf("AdvanceTaskState(%s): %v", s, err)
+		}
+	}
+	if err := st.AdvanceAttemptLifecycle(ctx, task.ID, attempt.ID, domain.TaskRunning, domain.AttemptStarting); err != nil {
+		t.Fatalf("AdvanceAttemptLifecycle(STARTING): %v", err)
+	}
+	if err := st.AdvanceAttemptLifecycle(ctx, task.ID, attempt.ID, domain.TaskRunning, domain.AttemptRunning); err != nil {
+		t.Fatalf("AdvanceAttemptLifecycle(RUNNING): %v", err)
+	}
+
+	branch := workerprotocol.ExpectedBranch(task.ID, attempt.ID)
+	validationCmd := []string{"go", "test", "./..."}
+	if _, _, err := st.EnsureAttemptExecutionSpec(ctx, store.AttemptExecutionSpec{
+		ID:                "spec-" + attempt.ID,
+		TaskID:            task.ID,
+		AttemptID:         attempt.ID,
+		Branch:            branch,
+		ValidationCommand: validationCmd,
+	}); err != nil {
+		t.Fatalf("EnsureAttemptExecutionSpec: %v", err)
+	}
+
+	spec := workerprotocol.Spec{
+		Version:             workerprotocol.Version,
+		TaskID:              task.ID,
+		AttemptID:           attempt.ID,
+		Repository:          task.Repository,
+		RepositoryIdentity:  "sha256:" + strings.Repeat("a", 64),
+		RequestedRef:        task.BaseRef,
+		CanonicalRef:        "refs/heads/" + task.BaseRef,
+		BaseCommit:          baseCommit,
+		ObjectFormat:        "sha1",
+		Branch:              branch,
+		ValidationCommand:   validationCmd,
+		InitialPromptSHA256: workerprotocol.Hash([]byte(task.Objective)),
+		RouteSHA256:         strings.Repeat("b", 64),
+	}
+	if _, _, err := st.PinExecutionInput(ctx, spec, task.Objective, "key-1", strings.Repeat("e", 64)); err != nil {
+		t.Fatalf("PinExecutionInput: %v", err)
+	}
+	if _, _, err := st.RecordExecutionHandle(ctx, task.ID, attempt.ID, "k3s-pod", "job-1", "RUNNING"); err != nil {
+		t.Fatalf("RecordExecutionHandle: %v", err)
+	}
+	pinned, err := st.PinExecutionTarget(ctx, task.ID, attempt.ID, "job-1", "job-uid-1", "pod-1", "pod-uid-1")
+	if err != nil {
+		t.Fatalf("PinExecutionTarget: %v", err)
+	}
+	turn, _, err := st.BeginInitialTurn(ctx, task.ID, attempt.ID)
+	if err != nil {
+		t.Fatalf("BeginInitialTurn: %v", err)
+	}
+	exitZero := 0
+	if err := st.SettleExecutionTurn(ctx, workerprotocol.TurnReceipt{
+		Version:            workerprotocol.Version,
+		Binding:            pinned.Binding,
+		OperationID:        turn.Request.OperationID,
+		Revision:           turn.Request.Revision,
+		State:              workerprotocol.Succeeded,
+		ThreadID:           "thread-1",
+		CommitSHA:          resultCommit,
+		ValidationExitCode: &exitZero,
+	}); err != nil {
+		t.Fatalf("SettleExecutionTurn: %v", err)
+	}
+	sealReq, _, err := st.BeginExecutionSeal(ctx, task.ID, attempt.ID, turn.Request.Revision)
+	if err != nil {
+		t.Fatalf("BeginExecutionSeal: %v", err)
+	}
+	sealed := workerprotocol.SealedResult{
+		Version:            workerprotocol.Version,
+		Binding:            pinned.Binding,
+		Revision:           sealReq.Revision,
+		TurnID:             sealReq.TurnID,
+		SealID:             sealReq.OperationID,
+		State:              workerprotocol.Succeeded,
+		ValidationExitCode: 0,
+		ValidationSHA256:   spec.ValidationDigest(),
+		Artifact: workerprotocol.Artifact{
+			Base:         baseCommit,
+			Result:       resultCommit,
+			ObjectFormat: "sha1",
+			Ref:          branch,
+			SHA256:       strings.Repeat("d", 64),
+			Size:         128,
+		},
+	}
+	if err := st.SettleExecutionSeal(ctx, sealed); err != nil {
+		t.Fatalf("SettleExecutionSeal: %v", err)
+	}
+	receipt := controllercustody.Receipt{
+		Version:    1,
+		SpecSHA256: pinned.Binding.SpecSHA256,
+		Revision:   sealReq.Revision,
+		Sealed:     sealed,
+	}
+	rawReceipt, err := json.Marshal(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(rawReceipt)
+	custodyRef := "lc-" + hex.EncodeToString(sum[:])
+
+	if err := st.RecordExecutionCustody(ctx, sealed, custodyRef); err != nil {
+		t.Fatalf("RecordExecutionCustody: %v", err)
+	}
+	if _, err := st.RecordVerifiedCompletion(ctx, task.ID, attempt.ID, branch, validationCmd, resultCommit, custodyRef); err != nil {
+		t.Fatalf("RecordVerifiedCompletion: %v", err)
+	}
+	if err := st.AdvanceTaskState(ctx, task.ID, domain.TaskValidating); err != nil {
+		t.Fatalf("AdvanceTaskState(VALIDATING): %v", err)
+	}
+	if err := st.AdvanceTaskState(ctx, task.ID, domain.TaskPublishing); err != nil {
+		t.Fatalf("AdvanceTaskState(PUBLISHING): %v", err)
+	}
+	if err := st.FinalizeAttemptSuccess(ctx, task.ID, attempt.ID); err != nil {
+		t.Fatalf("FinalizeAttemptSuccess: %v", err)
+	}
+	return attempt, pinned.Binding, sealed, custodyRef
+}
+
+func runGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+	return string(out)
+}
