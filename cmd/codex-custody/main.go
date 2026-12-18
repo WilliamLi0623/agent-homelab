@@ -35,6 +35,7 @@ type config struct {
 	quotaBytes      int64
 	maxUsagePct     float64
 	checkInvariants bool
+	promOut         string
 	prune           bool
 	olderThan       time.Duration
 	keepLatest      int
@@ -58,6 +59,8 @@ type dbBinding struct {
 type dbInvariants struct {
 	UnknownAttempts int
 	OpenRelease     int
+	CapacityNodes   int
+	TaskCounts      map[string]int
 }
 
 type keyRecord struct {
@@ -85,6 +88,7 @@ type outputSummary struct {
 	ReclaimedBytes  int64       `json:"reclaimed_bytes"`
 	UnknownAttempts *int        `json:"unknown_attempts,omitempty"`
 	OpenRelease     *int        `json:"open_release,omitempty"`
+	CapacityNodes   *int        `json:"capacity_nodes,omitempty"`
 	Candidates      []keyRecord `json:"candidates,omitempty"`
 	Keys            []keyRecord `json:"keys,omitempty"`
 }
@@ -137,7 +141,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 		cfg.quotaBytes = defaultQuotaBytes
 	}
 
-	bindings, inv, err := loadBindingsAndInvariants(ctx, cfg.dbPath, cfg.checkInvariants)
+	bindings, inv, err := loadBindingsAndInvariants(ctx, cfg.dbPath, cfg.checkInvariants || cfg.promOut != "")
 	if err != nil {
 		return err
 	}
@@ -181,9 +185,15 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 	if cfg.checkInvariants {
 		summary.UnknownAttempts = &inv.UnknownAttempts
 		summary.OpenRelease = &inv.OpenRelease
+		summary.CapacityNodes = &inv.CapacityNodes
 	}
 
 	if !cfg.prune {
+		if cfg.promOut != "" {
+			if err := writePromMetrics(cfg.promOut, summary, inv, nowFn().UTC()); err != nil {
+				return err
+			}
+		}
 		if err := writeJSON(stdout, summary); err != nil {
 			return err
 		}
@@ -235,6 +245,11 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 	summary.SettledKeys -= summary.DeletedKeys
 	summary.UsagePercent = roundTwoDecimals(float64(summary.TotalBytes) * 100 / float64(cfg.quotaBytes))
 
+	if cfg.promOut != "" {
+		if err := writePromMetrics(cfg.promOut, summary, inv, nowFn().UTC()); err != nil {
+			return err
+		}
+	}
 	if err := writeJSON(stdout, summary); err != nil {
 		return err
 	}
@@ -270,6 +285,7 @@ func parseFlags(args []string, getenv func(string) string) (config, error) {
 	fs.Int64Var(&cfg.quotaBytes, "quota-bytes", 0, "Custody byte quota override")
 	fs.Float64Var(&cfg.maxUsagePct, "max-usage-pct", 0, "Fail if custody usage reaches this percentage (0 disables)")
 	fs.BoolVar(&cfg.checkInvariants, "check-invariants", false, "Verify SQLite unknown_attempts=0 and open_release=0")
+	fs.StringVar(&cfg.promOut, "prom-out", "", "Optional path to atomically write Prometheus textfile metrics")
 	fs.BoolVar(&cfg.prune, "prune", false, "Identify (and with --confirm, remove) stale settled custody keys")
 	fs.DurationVar(&cfg.olderThan, "older-than", cfg.olderThan, "Minimum age of settled keys eligible for pruning")
 	fs.IntVar(&cfg.keepLatest, "keep-latest", cfg.keepLatest, "Minimum number of newest settled keys to retain")
@@ -280,12 +296,12 @@ func parseFlags(args []string, getenv func(string) string) (config, error) {
 	return cfg, nil
 }
 
-func loadBindingsAndInvariants(ctx context.Context, dbPath string, checkInvariants bool) (map[string]dbBinding, dbInvariants, error) {
+func loadBindingsAndInvariants(ctx context.Context, dbPath string, loadInvariants bool) (map[string]dbBinding, dbInvariants, error) {
 	out := make(map[string]dbBinding)
-	var inv dbInvariants
+	inv := dbInvariants{TaskCounts: make(map[string]int)}
 	if dbPath == "" {
-		if checkInvariants {
-			return nil, inv, errors.New("--check-invariants requires a valid --db path")
+		if loadInvariants {
+			return nil, inv, errors.New("--check-invariants and --prom-out require a valid --db path")
 		}
 		return out, inv, nil
 	}
@@ -319,12 +335,31 @@ func loadBindingsAndInvariants(ctx context.Context, dbPath string, checkInvarian
 	if err := rows.Err(); err != nil {
 		return nil, inv, fmt.Errorf("iterate execution inputs: %w", err)
 	}
-	if checkInvariants {
+	if loadInvariants {
 		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM task_attempts WHERE state='UNKNOWN'`).Scan(&inv.UnknownAttempts); err != nil {
 			return nil, inv, fmt.Errorf("query unknown_attempts: %w", err)
 		}
 		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM release_progress WHERE state!='COMPLETED'`).Scan(&inv.OpenRelease); err != nil {
 			return nil, inv, fmt.Errorf("query open_release: %w", err)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM capacity_nodes`).Scan(&inv.CapacityNodes); err != nil {
+			return nil, inv, fmt.Errorf("query capacity_nodes: %w", err)
+		}
+		taskRows, err := db.QueryContext(ctx, `SELECT state, count(*) FROM tasks GROUP BY state`)
+		if err != nil {
+			return nil, inv, fmt.Errorf("query task counts: %w", err)
+		}
+		defer taskRows.Close()
+		for taskRows.Next() {
+			var state string
+			var cnt int
+			if err := taskRows.Scan(&state, &cnt); err != nil {
+				return nil, inv, fmt.Errorf("scan task count: %w", err)
+			}
+			inv.TaskCounts[state] = cnt
+		}
+		if err := taskRows.Err(); err != nil {
+			return nil, inv, fmt.Errorf("iterate task counts: %w", err)
 		}
 	}
 	return out, inv, nil
@@ -431,4 +466,61 @@ func writeJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
+}
+
+func writePromMetrics(path string, s outputSummary, inv dbInvariants, ts time.Time) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create prom dir: %w", err)
+	}
+	var b strings.Builder
+	b.WriteString("# HELP codex_controller_custody_bytes Total retained bytes in Controller custody root.\n")
+	b.WriteString("# TYPE codex_controller_custody_bytes gauge\n")
+	fmt.Fprintf(&b, "codex_controller_custody_bytes %d\n", s.TotalBytes)
+	b.WriteString("# HELP codex_controller_custody_quota_bytes Configured custody byte quota.\n")
+	b.WriteString("# TYPE codex_controller_custody_quota_bytes gauge\n")
+	fmt.Fprintf(&b, "codex_controller_custody_quota_bytes %d\n", s.QuotaBytes)
+	b.WriteString("# HELP codex_controller_custody_usage_percent Percentage of custody quota used.\n")
+	b.WriteString("# TYPE codex_controller_custody_usage_percent gauge\n")
+	fmt.Fprintf(&b, "codex_controller_custody_usage_percent %.2f\n", s.UsagePercent)
+	b.WriteString("# HELP codex_controller_custody_keys Number of custody keys by settled state.\n")
+	b.WriteString("# TYPE codex_controller_custody_keys gauge\n")
+	fmt.Fprintf(&b, "codex_controller_custody_keys{state=\"settled\"} %d\n", s.SettledKeys)
+	fmt.Fprintf(&b, "codex_controller_custody_keys{state=\"live\"} %d\n", s.LiveKeys)
+	b.WriteString("# HELP codex_controller_unknown_attempts Attempts currently in UNKNOWN state.\n")
+	b.WriteString("# TYPE codex_controller_unknown_attempts gauge\n")
+	fmt.Fprintf(&b, "codex_controller_unknown_attempts %d\n", inv.UnknownAttempts)
+	b.WriteString("# HELP codex_controller_open_release Non-completed release_progress rows.\n")
+	b.WriteString("# TYPE codex_controller_open_release gauge\n")
+	fmt.Fprintf(&b, "codex_controller_open_release %d\n", inv.OpenRelease)
+	b.WriteString("# HELP codex_controller_capacity_nodes Active capacity_nodes rows.\n")
+	b.WriteString("# TYPE codex_controller_capacity_nodes gauge\n")
+	fmt.Fprintf(&b, "codex_controller_capacity_nodes %d\n", inv.CapacityNodes)
+	b.WriteString("# HELP codex_controller_tasks_total Controller tasks by lifecycle state.\n")
+	b.WriteString("# TYPE codex_controller_tasks_total gauge\n")
+	states := make([]string, 0, len(inv.TaskCounts))
+	for st := range inv.TaskCounts {
+		states = append(states, st)
+	}
+	sort.Strings(states)
+	for _, st := range states {
+		fmt.Fprintf(&b, "codex_controller_tasks_total{state=%q} %d\n", st, inv.TaskCounts[st])
+	}
+	b.WriteString("# HELP codex_controller_custody_check_timestamp_seconds Unix timestamp of last custody metric check.\n")
+	b.WriteString("# TYPE codex_controller_custody_check_timestamp_seconds gauge\n")
+	fmt.Fprintf(&b, "codex_controller_custody_check_timestamp_seconds %d\n", ts.Unix())
+
+	tmp := fmt.Sprintf("%s.tmp.%d", path, os.Getpid())
+	if err := os.WriteFile(tmp, []byte(b.String()), 0o644); err != nil {
+		return fmt.Errorf("write temp prom file: %w", err)
+	}
+	if err := os.Chmod(tmp, 0o644); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("chmod temp prom file: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("rename temp prom file: %w", err)
+	}
+	return nil
 }

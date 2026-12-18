@@ -1,0 +1,47 @@
+groups:
+  - name: codex-homelab-controller
+    rules:
+      - alert: CodexControllerTargetDown
+        expr: up{job="codex-controller"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Codex Controller node_exporter target unreachable"
+          description: "Prometheus cannot scrape {{ $labels.instance }} for 5m."
+
+      - alert: CodexControllerMetricsStale
+        expr: (time() - codex_controller_custody_check_timestamp_seconds) > 900
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Codex Controller custody check metrics are stale"
+          description: "codex-custody-check timer has not updated metrics for >15m."
+
+      - alert: CodexCustodyHighUsage
+        expr: codex_controller_custody_usage_percent >= 80
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Codex Controller custody disk quota above 80%"
+          description: "Custody usage is {{ $value }}%; review and run codex-custody --prune --confirm."
+
+      - alert: CodexUnknownAttemptsPresent
+        expr: codex_controller_unknown_attempts > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Codex Controller has unsettled UNKNOWN attempts"
+          description: "{{ $value }} attempt(s) in UNKNOWN state require operator reconciliation."
+
+      - alert: CodexOpenReleaseStuck
+        expr: codex_controller_open_release > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Codex Controller has non-completed release_progress rows"
+          description: "{{ $value }} release_progress row(s) have remained non-COMPLETED for 10m."
