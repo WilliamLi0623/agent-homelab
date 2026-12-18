@@ -1,14 +1,24 @@
+**English** · [简体中文](architecture.zh-CN.md) · [繁體中文](architecture.zh-TW.md) · [日本語](architecture.ja.md) · [한국어](architecture.ko.md)
+
 # Architecture
 
-## D40 direction
+## D40 direction (live baseline)
 
-Hermes Kanban owns scheduling, card priority and control. The Controller
-(LXC210) owns execution and alone provisions and releases workers, starts and
-cancels runs, and collects results. Hermes reaches it at task level through the
-MCP gateway. Each card attempt maps to one Controller task and mirrors its
-execution state. The connection is undeployed. See the
-[D40 decision](design/controller-kanban-boundary-owner-decision-20261110.md)
-and [draft mapping](design/hermes-controller-card-task-mapping.md).
+Hermes Kanban owns scheduling, card priority and control (`hermes-gateway` on
+`<hermes-guest>`). The Controller (`<controller-guest>`) owns execution alone
+and starts/cancels runs, observes progress, and collects verified Git bundle
+custody. Hermes reaches the Controller at task level over an authenticated
+private TLS MCP gateway (`https://<controller-guest>:8090/mcp`, 8-tool execution
+allowlist), while the read-only task UI (`codex-task-ui-bff` + React SPA behind
+Cloudflare Access) exposes status and diffs without mutation access. Live
+workers execute in `CODEX_CAPACITY_MODE=k3s-pod` as short-lived, isolated
+Kubernetes Pods with Kueue admission on a dedicated KVM K3s worker VM;
+operator host CLIs (`cmd/codex-publish`, `cmd/codex-custody`) handle controlled
+branch/Draft-PR publication and quota/invariant/Prometheus textfile exports
+scraped by Prometheus + Alertmanager + Grafana (`deploy/monitoring`). See
+[Current state](CURRENT_STATE.md), the
+[D40 decision](design/controller-kanban-boundary-owner-decision-20261110.md), and
+[draft mapping](design/hermes-controller-card-task-mapping.md).
 
 ## Superseded documents
 
