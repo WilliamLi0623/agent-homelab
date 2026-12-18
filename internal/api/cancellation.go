@@ -81,7 +81,13 @@ func (s *Server) requestCancellation(w http.ResponseWriter, r *http.Request, com
 			writeJSON(w, 503, map[string]string{"error": "task cancellation is not configured"})
 			return
 		}
+		if _, err := s.requireVisibleTask(w, r, r.PathValue("id"), false); err != nil {
+			return
+		}
 		s.cancelLegacyTask(w, r)
+		return
+	}
+	if _, err := s.requireVisibleTask(w, r, r.PathValue("id"), false); err != nil {
 		return
 	}
 	cancellation, err := s.canceller.RequestCancellation(r.Context(), r.PathValue("id"), input)

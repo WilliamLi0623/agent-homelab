@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net"
@@ -10,6 +11,16 @@ import (
 
 	"github.com/WilliamLi0623/agent-homelab/internal/controllerauth"
 )
+
+type principalContextKey struct{}
+
+func principalFromContext(ctx context.Context) *controllerauth.Principal {
+	if ctx == nil {
+		return nil
+	}
+	p, _ := ctx.Value(principalContextKey{}).(*controllerauth.Principal)
+	return p
+}
 
 type authClass string
 
@@ -74,6 +85,15 @@ func (s *Server) route(pattern string, class authClass, scope string, next http.
 				writeJSON(w, code, map[string]string{"error": outcome})
 				return
 			}
+			if s.rateLimiter != nil {
+				release, allowed := s.rateLimiter.allow(p.Name(), rateClassFor(scope))
+				if !allowed {
+					writeRateLimited(w)
+					return
+				}
+				defer release()
+			}
+			r = r.WithContext(context.WithValue(r.Context(), principalContextKey{}, p))
 		}
 		next(w, r)
 	})

@@ -33,6 +33,7 @@ type Task struct {
 	BaseRef        string
 	Objective      string
 	IdempotencyKey string
+	OwnerPrincipal string
 	ExecutionClass ExecutionClass
 	State          TaskState
 }

@@ -170,8 +170,8 @@ func TestBearerAuthenticatorResolvesNamedPrincipals(t *testing.T) {
 	if got := strings.Join(listedTools(t, handler, testHermesToken), ","); got != "get_task,list_tasks" {
 		t.Fatalf("hermes tools = %s", got)
 	}
-	if got := len(listedTools(t, handler, testDefaultToken)); got != 10 {
-		t.Fatalf("default token tools = %d, want all 10", got)
+	if got := len(listedTools(t, handler, testDefaultToken)); got != 12 {
+		t.Fatalf("default token tools = %d, want all 12", got)
 	}
 	denied := postMCP(handler, testHermesToken, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"submit_task","arguments":{"repository":"r","base_ref":"main","objective":"o","idempotency_key":"k"}}}`)
 	if !strings.Contains(denied.Body.String(), `"error"`) || strings.Contains(denied.Body.String(), `"result"`) {
@@ -269,8 +269,8 @@ func TestNewHandlerWithoutPrincipalsFileKeepsSingleDefaultPrincipal(t *testing.T
 		t.Fatal(err)
 	}
 	defer closeStore()
-	if got := len(listedTools(t, handler, testDefaultToken)); got != 10 {
-		t.Fatalf("default tools = %d, want 10", got)
+	if got := len(listedTools(t, handler, testDefaultToken)); got != 12 {
+		t.Fatalf("default tools = %d, want 12", got)
 	}
 	if postMCP(handler, testHermesToken, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`).Code != http.StatusUnauthorized {
 		t.Fatal("unknown token accepted without a principals file")
