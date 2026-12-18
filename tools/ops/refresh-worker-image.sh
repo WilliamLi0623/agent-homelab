@@ -249,6 +249,7 @@ python3 "$WORK_DIR/src/tools/provisioning/worker_image_derive.py" \
   --git-version "$GIT_VER" | tee "$WORK_DIR/derive.json"
 
 MANIFEST="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["manifest"])' "$WORK_DIR/derive.json")"
+REFERENCE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["reference"])' "$WORK_DIR/derive.json")"
 python3 "$WORK_DIR/src/tools/provisioning/worker_image_rootfs.py" \
   --archive "$WORK_DIR/worker-image.tar" \
   --manifest "$MANIFEST" \
@@ -276,6 +277,7 @@ for target in "${SELF_TEST_TARGETS[@]}"; do
 done
 printf '%s\n' "$HEAD" > "$WORK_DIR/head.txt"
 printf '%s\n' "$MANIFEST" > "$WORK_DIR/manifest.txt"
+printf '%s\n' "$REFERENCE" > "$WORK_DIR/reference.txt"
 EOF
 
 pct pull "$BUILD_CTID" "${WORK_DIR}/worker-image.tar" "${OUT_DIR}/worker-image.tar"
@@ -284,6 +286,7 @@ pct pull "$BUILD_CTID" "${WORK_DIR}/codex-publish" "${OUT_DIR}/codex-publish"
 pct pull "$BUILD_CTID" "${WORK_DIR}/codex-custody" "${OUT_DIR}/codex-custody"
 HEAD_SHA="$(pct exec "$BUILD_CTID" -- cat "${WORK_DIR}/head.txt")"
 MANIFEST_DIGEST="$(pct exec "$BUILD_CTID" -- cat "${WORK_DIR}/manifest.txt")"
+IMAGE_REF="$(pct exec "$BUILD_CTID" -- cat "${WORK_DIR}/reference.txt")"
 TAR_SHA="$(sha256sum "${OUT_DIR}/worker-image.tar" | awk '{print $1}')"
 
 pct push "$CONTROLLER_CTID" "$BUNDLE_PATH" "/tmp/refresh-main-$$.bundle" --perms 0644
@@ -312,14 +315,15 @@ sleep 1
 
 FETCH_ORIGIN="http:""//${PVE_BIND_IP}:${SERVE_PORT}"
 K3S_IMPORT_CMD="set -euo pipefail
-  curl -fsS --max-time 60 ${FETCH_ORIGIN}/worker-image.tar -o /tmp/worker-image-refresh.ta
+  curl -fsS --max-time 60 ${FETCH_ORIGIN}/worker-image.tar -o /tmp/worker-image-refresh.tar
   echo '${TAR_SHA}  /tmp/worker-image-refresh.tar' | sha256sum -c
-  sudo k3s ctr -n k8s.io images import --all-platforms /tmp/worker-image-refresh.ta
-  rm -f /tmp/worker-image-refresh.ta
-  sudo k3s crictl inspecti localhost/codex-worker@${MANIFEST_DIGEST} >/dev/null"
+  sudo k3s ctr -n k8s.io images import --all-platforms /tmp/worker-image-refresh.tar
+  rm -f /tmp/worker-image-refresh.tar
+  sudo k3s ctr -n k8s.io images tag --force '${IMAGE_REF}' 'localhost/codex-worker@${MANIFEST_DIGEST}'
+  sudo k3s crictl inspecti 'localhost/codex-worker@${MANIFEST_DIGEST}' >/dev/null"
 
 if [ -n "$K3S_VMID" ]; then
-  QM_RES="$(qm guest exec "$K3S_VMID" -- bash -c "$K3S_IMPORT_CMD")"
+  QM_RES="$(qm guest exec "$K3S_VMID" --timeout 180 -- bash -c "$K3S_IMPORT_CMD")"
   python3 - "$QM_RES" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
