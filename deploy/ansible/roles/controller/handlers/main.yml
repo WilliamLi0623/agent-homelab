@@ -28,3 +28,9 @@
     name: "{{ homelab_ui_unit }}"
     state: restarted
   when: homelab_manage_system | bool
+
+- name: Restart node exporter
+  ansible.builtin.systemd_service:
+    name: prometheus-node-exporter
+    state: restarted
+  when: homelab_manage_system | bool
