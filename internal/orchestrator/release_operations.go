@@ -138,25 +138,29 @@ func (o *ReleaseOperations) Drain(ctx context.Context, node capacity.Node) error
 // deterministic Job and its Pods without inventing a Pod identity. Every other
 // input is returned unchanged and keeps the strict pin rules.
 func (o *ReleaseOperations) neverStartedCleanupPin(ctx context.Context, in store.ExecutionInput) (store.ExecutionInput, error) {
-	if !in.CancelRequested || in.Revision != 1 || in.JobID != "" || in.Binding.JobUID != "" || in.PodName != "" || in.Binding.PodUID != "" || in.SealID != "" || in.Sealed != nil {
-		return in, nil
+	return neverStartedCleanupPinForStore(ctx, o.inputs, in), nil
+}
+
+func neverStartedCleanupPinForStore(ctx context.Context, inputs *store.Store, in store.ExecutionInput) store.ExecutionInput {
+	if inputs == nil || !in.CancelRequested || in.Revision != 1 || in.JobID != "" || in.Binding.JobUID != "" || in.PodName != "" || in.Binding.PodUID != "" || in.SealID != "" || in.Sealed != nil {
+		return in
 	}
-	m, err := o.inputs.GetExecutionMaintenance(ctx, in.Spec.TaskID, in.Spec.AttemptID)
+	m, err := inputs.GetExecutionMaintenance(ctx, in.Spec.TaskID, in.Spec.AttemptID)
 	if err != nil {
-		return in, nil
+		return in
 	}
 	if m.ID != in.CancellationID || m.State != "SETTLED" || !m.TerminalRecorded || m.Revision != in.Revision || m.PreviousRevision != 0 || m.StopRequest != nil || m.AbsenceBinding != nil {
-		return in, nil
+		return in
 	}
-	if _, err := o.inputs.GetExecutionTurn(ctx, in.Spec.TaskID, in.Spec.AttemptID, 1); !errors.Is(err, store.ErrExecutionProtocolNotFound) {
-		return in, nil
+	if _, err := inputs.GetExecutionTurn(ctx, in.Spec.TaskID, in.Spec.AttemptID, 1); !errors.Is(err, store.ErrExecutionProtocolNotFound) {
+		return in
 	}
-	if err := o.inputs.MaintenanceAllowsRelease(ctx, in.Spec.TaskID, in.Spec.AttemptID); err != nil {
-		return in, nil
+	if err := inputs.MaintenanceAllowsRelease(ctx, in.Spec.TaskID, in.Spec.AttemptID); err != nil {
+		return in
 	}
 	pin := in
 	pin.Revision = m.PreviousRevision
-	return pin, nil
+	return pin
 }
 
 func (o *ReleaseOperations) RemoveNode(ctx context.Context, node capacity.Node) error {

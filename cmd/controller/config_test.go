@@ -391,3 +391,59 @@ func TestLoadEnvironmentConfigRejectsPartialSessionRuntimeConfig(t *testing.T) {
 		t.Fatal("partial Session runtime config was accepted")
 	}
 }
+
+func TestLoadEnvironmentConfigK3sPodModeWithoutProxmoxWorkerSettings(t *testing.T) {
+	clearControllerEnvironment(t)
+	t.Setenv("CODEX_CAPACITY_MODE", "k3s-pod")
+	t.Setenv("KUBERNETES_BASE_URL", "https://kubernetes.example:6443")
+	t.Setenv("KUBERNETES_NAMESPACE", "codex")
+	t.Setenv("KUBERNETES_TOKEN", "kubernetes-token")
+	t.Setenv("KUBERNETES_WORKER_IMAGE", "localhost/codex-worker:latest")
+	t.Setenv("KUBERNETES_SERVICE_ACCOUNT", "codex-worker")
+	t.Setenv("KUBERNETES_NODE_SELECTOR", "codex.homelab/role=worker")
+	t.Setenv("KUBERNETES_EPHEMERAL_STORAGE_LIMIT", "8Gi")
+	t.Setenv("KUBERNETES_ACTIVE_DEADLINE_SECONDS", "1800")
+
+	cfg, err := loadEnvironmentConfig()
+	if err != nil {
+		t.Fatalf("loadEnvironmentConfig() in k3s-pod mode error = %v", err)
+	}
+	if cfg.CapacityMode != capacityModeK3sPod {
+		t.Fatalf("CapacityMode = %q, want %q", cfg.CapacityMode, capacityModeK3sPod)
+	}
+	if !cfg.Kubernetes.HardenedPodSecurity {
+		t.Fatal("HardenedPodSecurity = false, want true by default in k3s-pod mode")
+	}
+	if cfg.Kubernetes.NodeSelector["codex.homelab/role"] != "worker" || cfg.Kubernetes.EphemeralStorageLimit != "8Gi" || cfg.Kubernetes.ActiveDeadlineSeconds != 1800 {
+		t.Fatalf("Kubernetes config = %+v", cfg.Kubernetes)
+	}
+}
+
+func TestLoadEnvironmentConfigRejectsInvalidCapacityModeAndPodSettings(t *testing.T) {
+	setControllerEnvironment(t)
+	t.Setenv("CODEX_CAPACITY_MODE", "invalid-mode")
+	if _, err := loadEnvironmentConfig(); err == nil {
+		t.Fatal("invalid CODEX_CAPACITY_MODE was accepted")
+	}
+
+	setControllerEnvironment(t)
+	t.Setenv("CODEX_CAPACITY_MODE", "k3s-pod")
+	t.Setenv("KUBERNETES_NODE_SELECTOR", "bad_entry_no_equals")
+	if _, err := loadEnvironmentConfig(); err == nil {
+		t.Fatal("malformed KUBERNETES_NODE_SELECTOR was accepted")
+	}
+
+	setControllerEnvironment(t)
+	t.Setenv("CODEX_CAPACITY_MODE", "k3s-pod")
+	t.Setenv("KUBERNETES_ACTIVE_DEADLINE_SECONDS", "0")
+	if _, err := loadEnvironmentConfig(); err == nil {
+		t.Fatal("non-positive KUBERNETES_ACTIVE_DEADLINE_SECONDS was accepted")
+	}
+
+	setControllerEnvironment(t)
+	t.Setenv("CODEX_CAPACITY_MODE", "k3s-pod")
+	t.Setenv("KUBERNETES_POD_HARDENING", "maybe")
+	if _, err := loadEnvironmentConfig(); err == nil {
+		t.Fatal("invalid KUBERNETES_POD_HARDENING was accepted")
+	}
+}

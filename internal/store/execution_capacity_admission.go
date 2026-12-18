@@ -4,7 +4,95 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"time"
 )
+
+// ClaimStaticCapacity reserves an attempt capacity ledger slot without dynamic
+// VM/LXC provisioning and records READY admission atomically.
+func (s *Store) ClaimStaticCapacity(ctx context.Context, request CapacityClaimRequest) (CapacityClaim, bool, error) {
+	if err := s.validateCapacityRequest(request); err != nil {
+		return CapacityClaim{}, false, err
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxCapacityClaimRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return CapacityClaim{}, false, err
+		}
+		claim, created, err := s.claimStaticCapacityOnce(ctx, request)
+		if err == nil {
+			return claim, created, nil
+		}
+		if !retryableCapacityClaimError(err, request) {
+			return CapacityClaim{}, false, err
+		}
+		lastErr = err
+	}
+	if err := ctx.Err(); err != nil {
+		return CapacityClaim{}, false, err
+	}
+	return CapacityClaim{}, false, fmt.Errorf("capacity claim retry limit reached: %w", lastErr)
+}
+
+func (s *Store) claimStaticCapacityOnce(ctx context.Context, request CapacityClaimRequest) (CapacityClaim, bool, error) {
+	s.capacityMu.Lock()
+	defer s.capacityMu.Unlock()
+
+	tx, finish, err := s.beginImmediate(ctx)
+	if err != nil {
+		return CapacityClaim{}, false, fmt.Errorf("begin static capacity claim: %w", err)
+	}
+	defer finish(false)
+
+	if err := checkExecutionEvidence(ctx, tx, request.TaskID, request.AttemptID); err != nil {
+		return CapacityClaim{}, false, err
+	}
+	existing, err := scanCapacityClaim(tx.QueryRowContext(ctx, `
+		SELECT id, task_id, attempt_id, vmid, generation, priority, state, created_at
+		FROM capacity_nodes WHERE task_id = ? AND attempt_id = ?`, request.TaskID, request.AttemptID))
+	if err == nil {
+		if err := s.validateStoredCapacityClaim(existing); err != nil {
+			return CapacityClaim{}, false, err
+		}
+		if existing.Generation != request.Generation || existing.Priority != request.Priority || (request.VMID != 0 && existing.VMID != request.VMID) {
+			return CapacityClaim{}, false, ErrCapacityClaimConflict
+		}
+		return existing, false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return CapacityClaim{}, false, fmt.Errorf("read capacity claim: %w", err)
+	}
+	if err := checkAttemptNotUnknown(ctx, tx, request.TaskID, request.AttemptID); err != nil {
+		return CapacityClaim{}, false, err
+	}
+	var released int
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM release_progress WHERE task_id = ? AND attempt_id = ?)`, request.TaskID, request.AttemptID).Scan(&released); err != nil {
+		return CapacityClaim{}, false, fmt.Errorf("read release progress for capacity claim: %w", err)
+	}
+	if released != 0 {
+		return CapacityClaim{}, false, ErrCapacityAttemptReleased
+	}
+
+	vmid, err := s.nextCapacityVMID(ctx, tx, request.VMID, nil)
+	if err != nil {
+		return CapacityClaim{}, false, err
+	}
+	createdAt := time.Now().UTC().Format(time.RFC3339Nano)
+	id := newStoreID("capacity-claim")
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO capacity_nodes(id, vmid, generation, task_id, attempt_id, priority, state, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, id, vmid, request.Generation, request.TaskID, request.AttemptID, request.Priority, CapacityClaimed, createdAt); err != nil {
+		return CapacityClaim{}, false, fmt.Errorf("insert capacity claim: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO execution_capacity_admissions(task_id,attempt_id,phase) VALUES(?,?,'READY')`, request.TaskID, request.AttemptID); err != nil {
+		return CapacityClaim{}, false, fmt.Errorf("record ready capacity admission: %w", err)
+	}
+	claim := CapacityClaim{ID: id, TaskID: request.TaskID, AttemptID: request.AttemptID, VMID: vmid, Generation: request.Generation, Priority: request.Priority, State: CapacityClaimed, CreatedAt: createdAt}
+	if err := finish(true); err != nil {
+		return CapacityClaim{}, false, fmt.Errorf("commit static capacity claim: %w", err)
+	}
+	return claim, true, nil
+}
 
 // BeginCapacityMutation joins provisioning and cancellation on one database
 // writer lock. No caller may submit a clone/start from an earlier preflight.
