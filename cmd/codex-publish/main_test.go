@@ -49,10 +49,10 @@ func TestCodexPublishDryRunConfirmAndReconcile(t *testing.T) {
 	runGit(t, work, "config", "user.name", "Test User")
 	runGit(t, work, "config", "user.email", "test@example.invalid")
 
-	if err := os.WriteFile(filepath.Join(work, "README.md"), []byte("hello\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(work, "BASE.txt"), []byte("hello\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runGit(t, work, "add", "README.md")
+	runGit(t, work, "add", "BASE.txt")
 	runGit(t, work, "commit", "-m", "base")
 	baseCommit := strings.TrimSpace(runGit(t, work, "rev-parse", "HEAD"))
 
