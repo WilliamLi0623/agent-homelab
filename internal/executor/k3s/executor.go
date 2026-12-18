@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/WilliamLi0623/agent-homelab/internal/domain"
 	"github.com/WilliamLi0623/agent-homelab/internal/modelrouter"
 	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
@@ -159,6 +160,20 @@ type Executor struct {
 	submitted map[string]*modelrouter.ResolvedRoute
 }
 
+type lifecycleStore interface {
+	AdvanceAttemptLifecycle(context.Context, string, string, domain.TaskState, domain.AttemptState) error
+}
+
+func (e *Executor) advanceLifecycle(ctx context.Context, taskID, attemptID string, targetTask domain.TaskState, targetAttempt domain.AttemptState) {
+	if ls, ok := e.handles.(lifecycleStore); ok {
+		_ = ls.AdvanceAttemptLifecycle(ctx, taskID, attemptID, targetTask, targetAttempt)
+		return
+	}
+	if e.control != nil {
+		e.control.advanceLifecycle(ctx, taskID, attemptID, targetTask, targetAttempt)
+	}
+}
+
 func New(runtime Runtime, handles HandleStore) *Executor {
 	return &Executor{runtime: runtime, handles: handles}
 }
@@ -209,8 +224,10 @@ func (e *Executor) CreateJob(ctx context.Context, request JobRequest) (Job, erro
 		if handle.Unresolved() {
 			return Job{}, ErrUnknownUnresolved
 		}
+		e.advanceLifecycle(ctx, request.TaskID, request.AttemptID, domain.TaskDispatched, "")
 		return jobFromHandle(handle, request), nil
 	}
+	e.advanceLifecycle(ctx, request.TaskID, request.AttemptID, domain.TaskQueued, "")
 	if e.submitted == nil {
 		e.submitted = map[string]*modelrouter.ResolvedRoute{}
 	}
@@ -262,6 +279,7 @@ func (e *Executor) CreateJob(ctx context.Context, request JobRequest) (Job, erro
 		// that, so the caller keeps the claim and nothing is replayed.
 		return Job{}, fmt.Errorf("%w: record K3s execution handle: %w", ErrUnknown, err)
 	}
+	e.advanceLifecycle(fenceCtx, request.TaskID, request.AttemptID, domain.TaskDispatched, "")
 	return job, nil
 }
 
@@ -351,6 +369,7 @@ func (e *Executor) reconcileCreate(ctx context.Context, handle store.ExecutionHa
 	if err := e.handles.ResolveExecutionOperation(ctx, handle.AttemptID, handle.OperationID, job.ID, handleState(job.State)); err != nil {
 		return Job{}, err
 	}
+	e.advanceLifecycle(ctx, handle.TaskID, handle.AttemptID, domain.TaskDispatched, "")
 	return job, nil
 }
 
