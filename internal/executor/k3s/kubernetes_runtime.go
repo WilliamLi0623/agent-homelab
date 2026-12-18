@@ -25,6 +25,7 @@ var ErrWorkerNotReady = errors.New("Kubernetes worker Pod is not ready")
 var ErrResultProtocol = errors.New("agentd result protocol is invalid")
 var ErrExecutionNotFound = errors.New("Kubernetes execution Job not found")
 var labelValuePattern = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$`)
+var labelPrefixPattern = regexp.MustCompile(`^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?)*$`)
 var resourceQuantityPattern = regexp.MustCompile(`^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+|n|u|m|k|M|G|T|P|E|Ki|Mi|Gi|Ti|Pi|Ei)?$`)
 
 type KubernetesConfig struct {
@@ -51,6 +52,10 @@ type KubernetesConfig struct {
 	MemoryRequest           string
 	CPULimit                string
 	MemoryLimit             string
+	NodeSelector            map[string]string
+	EphemeralStorageLimit   string
+	ActiveDeadlineSeconds   int64
+	HardenedPodSecurity     bool
 	HTTPClient              *http.Client
 	DrainTimeout            time.Duration
 	DrainPollInterval       time.Duration
@@ -99,6 +104,15 @@ func (c KubernetesConfig) ValidateConfig() error {
 	}
 	if c.Namespace == "" || c.WorkerImage == "" || c.ServiceAccount == "" || c.Token == "" {
 		return errors.New("Kubernetes namespace, worker image, service account, and token are required")
+	}
+	if err := validateNodeSelector(c.NodeSelector); err != nil {
+		return err
+	}
+	if c.EphemeralStorageLimit != "" && !resourceQuantityPattern.MatchString(c.EphemeralStorageLimit) {
+		return fmt.Errorf("invalid Kubernetes ephemeral-storage limit quantity %q", c.EphemeralStorageLimit)
+	}
+	if c.ActiveDeadlineSeconds < 0 {
+		return errors.New("Kubernetes activeDeadlineSeconds must not be negative")
 	}
 	if c.QueueName == "" {
 		if c.CPURequest != "" || c.MemoryRequest != "" || c.CPULimit != "" || c.MemoryLimit != "" {
@@ -346,11 +360,29 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 	resources := map[string]any{
 		"requests": map[string]string{"cpu": r.config.CPURequest, "memory": r.config.MemoryRequest},
 	}
-	if r.config.CPULimit != "" {
-		resources["limits"] = map[string]string{"cpu": r.config.CPULimit, "memory": r.config.MemoryLimit}
+	if r.config.CPULimit != "" || r.config.EphemeralStorageLimit != "" {
+		limits := map[string]string{}
+		if r.config.CPULimit != "" {
+			limits["cpu"] = r.config.CPULimit
+			limits["memory"] = r.config.MemoryLimit
+		}
+		if r.config.EphemeralStorageLimit != "" {
+			limits["ephemeral-storage"] = r.config.EphemeralStorageLimit
+		}
+		resources["limits"] = limits
 	}
 	if r.config.QueueName != "" {
 		container["resources"] = resources
+	}
+	if r.config.HardenedPodSecurity {
+		container["securityContext"] = map[string]any{
+			"allowPrivilegeEscalation": false,
+			"capabilities":             map[string]any{"drop": []string{"ALL"}},
+		}
+	}
+	emptyDir := map[string]any{}
+	if r.config.EphemeralStorageLimit != "" {
+		emptyDir["sizeLimit"] = r.config.EphemeralStorageLimit
 	}
 	podSpec := map[string]any{
 		"hostPID":                      false,
@@ -360,15 +392,28 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 		"serviceAccountName":           r.config.ServiceAccount,
 		"volumes": []any{map[string]any{
 			"name":     "attempt-workspace",
-			"emptyDir": map[string]any{},
+			"emptyDir": emptyDir,
 		}},
 		"containers": []any{container},
+	}
+	if r.config.HardenedPodSecurity {
+		podSpec["hostNetwork"] = false
+		podSpec["hostIPC"] = false
+		podSpec["securityContext"] = map[string]any{
+			"seccompProfile": map[string]any{"type": "RuntimeDefault"},
+		}
 	}
 	if request.Protocol != nil {
 		podSpec["volumes"] = append(podSpec["volumes"].([]any), map[string]any{"name": "worker-repository-policy", "secret": map[string]any{"secretName": r.config.WorkerPolicySecretName, "defaultMode": 0600, "items": []any{map[string]any{"key": r.config.WorkerPolicySecretKey, "path": "policy.json", "mode": 0600}}}})
 	}
 	if request.NodeName != "" {
 		podSpec["nodeName"] = request.NodeName
+	} else if len(r.config.NodeSelector) > 0 {
+		selector := make(map[string]string, len(r.config.NodeSelector))
+		for k, v := range r.config.NodeSelector {
+			selector[k] = v
+		}
+		podSpec["nodeSelector"] = selector
 	}
 	annotations := map[string]string{}
 	if route != nil {
@@ -376,17 +421,21 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 		sum := sha256.Sum256(encoded)
 		annotations[routeLabelPrefix+"fingerprint"] = hex.EncodeToString(sum[:])
 	}
+	jobSpec := map[string]any{
+		"backoffLimit": 0,
+		"template": map[string]any{
+			"metadata": map[string]any{"labels": labels, "annotations": annotations},
+			"spec":     podSpec,
+		},
+	}
+	if r.config.ActiveDeadlineSeconds > 0 {
+		jobSpec["activeDeadlineSeconds"] = r.config.ActiveDeadlineSeconds
+	}
 	body := map[string]any{
 		"apiVersion": "batch/v1",
 		"kind":       "Job",
 		"metadata":   map[string]any{"name": name, "labels": labels, "annotations": annotations},
-		"spec": map[string]any{
-			"backoffLimit": 0,
-			"template": map[string]any{
-				"metadata": map[string]any{"labels": labels, "annotations": annotations},
-				"spec":     podSpec,
-			},
-		},
+		"spec":       jobSpec,
 	}
 	if secretName != "" {
 		containerEnv := container["env"].([]any)
@@ -1050,6 +1099,32 @@ func sameLabels(got, want map[string]string) bool {
 }
 func validLabelValue(value string) bool {
 	return len(value) <= 63 && labelValuePattern.MatchString(value)
+}
+
+func validLabelKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	prefix, name, hasSlash := strings.Cut(key, "/")
+	if !hasSlash {
+		return len(key) <= 63 && labelValuePattern.MatchString(key)
+	}
+	if prefix == "" || len(prefix) > 253 || !labelPrefixPattern.MatchString(prefix) {
+		return false
+	}
+	return name != "" && len(name) <= 63 && labelValuePattern.MatchString(name)
+}
+
+func validateNodeSelector(selector map[string]string) error {
+	for k, v := range selector {
+		if !validLabelKey(k) {
+			return fmt.Errorf("invalid Kubernetes nodeSelector key %q", k)
+		}
+		if !validLabelValue(v) {
+			return fmt.Errorf("invalid Kubernetes nodeSelector value %q for key %q", v, k)
+		}
+	}
+	return nil
 }
 func jobState(active, succeeded, failed int) JobState {
 	if succeeded > 0 {
