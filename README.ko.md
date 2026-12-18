@@ -43,7 +43,7 @@ flowchart LR
 - OpenSSH `ssh-keygen`(로컬 테스트 픽스처에 사용)
 - Node.js 22 및 npm(작업 콘솔용)
 
-Linux 전용 동작은 Linux 환경에서 실행해야 합니다. 시스템 전체를 실행하려면 Proxmox VE 호스트, K3s 워커 VM, 빌드된 워커 이미지, 비공개 배포 설정이 필요합니다(Ansible 역할 및 수동 사전 조건은 [docs/deploy/README.md](docs/deploy/README.md) 및 [`deploy/ansible`](deploy/ansible) 참고).
+Linux 전용 동작은 Linux 환경에서 실행해야 합니다. 시스템 전체를 실행하려면 Proxmox VE 호스트, K3s 워커 VM, 빌드된 워커 이미지, 비공개 배포 설정이 필요합니다(Ansible 역할 및 수동 사전 조건은 [docs/deploy/README.ko.md](docs/deploy/README.ko.md) 및 [`deploy/ansible`](deploy/ansible) 참고).
 
 ## 빠른 시작
 
@@ -110,7 +110,7 @@ npm --prefix ui run dev
 
 ## 기여하기
 
-시작하기 전에 [CONTRIBUTING.md](CONTRIBUTING.md)를 읽어 주세요. 모든 변경 사항은 위의 머지 게이트를 통과해야 하며, 모든 커밋에는 GitHub noreply 이메일 주소를 사용해야 합니다. [AGENTS.md](AGENTS.md)에는 유지관리자의 코딩 에이전트를 위한 지침이 정리되어 있습니다.
+시작하기 전에 [CONTRIBUTING.ko.md](CONTRIBUTING.ko.md)를 읽어 주세요. 모든 변경 사항은 위의 머지 게이트를 통과해야 하며, 모든 커밋에는 GitHub noreply 이메일 주소를 사용해야 합니다. [AGENTS.md](AGENTS.md)에는 유지관리자의 코딩 에이전트를 위한 지침이 정리되어 있습니다.
 
 ## 라이선스
 

@@ -43,7 +43,7 @@ flowchart LR
 - OpenSSH `ssh-keygen`（ローカルのテストフィクスチャで使用）
 - Node.js 22 と npm（タスクコンソール用）
 
-Linux 固有の挙動は Linux 上での実行が必要です。システム自体を稼働させるには、Proxmox VE ホスト、K3s ワーカー VM、ビルド済みワーカーイメージ、およびプライベートなデプロイ設定が必要です（Ansible ロールと手動前提条件は [docs/deploy/README.md](docs/deploy/README.md) と [`deploy/ansible`](deploy/ansible) を参照）。
+Linux 固有の挙動は Linux 上での実行が必要です。システム自体を稼働させるには、Proxmox VE ホスト、K3s ワーカー VM、ビルド済みワーカーイメージ、およびプライベートなデプロイ設定が必要です（Ansible ロールと手動前提条件は [docs/deploy/README.ja.md](docs/deploy/README.ja.md) と [`deploy/ansible`](deploy/ansible) を参照）。
 
 ## クイックスタート
 
@@ -110,7 +110,7 @@ npm --prefix ui run dev
 
 ## コントリビュート
 
-作業を始める前に [CONTRIBUTING.md](CONTRIBUTING.md) をお読みください。すべての変更は上記のマージゲートを通過する必要があり、各コミットには GitHub の noreply メールアドレスを使用します。メンテナのコーディングエージェント向け指示は [AGENTS.md](AGENTS.md) にあります。
+作業を始める前に [CONTRIBUTING.ja.md](CONTRIBUTING.ja.md) をお読みください。すべての変更は上記のマージゲートを通過する必要があり、各コミットには GitHub の noreply メールアドレスを使用します。メンテナのコーディングエージェント向け指示は [AGENTS.md](AGENTS.md) にあります。
 
 ## ライセンス
 
