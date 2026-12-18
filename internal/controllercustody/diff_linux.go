@@ -52,7 +52,7 @@ func (s *Store) ReadDiff(ctx context.Context, spec workerprotocol.Spec, binding 
 		return AttemptDiff{}, err
 	}
 	revRange := spec.BaseCommit + ".." + receipt.Sealed.Artifact.Result
-	stat, err := s.git(ctx, dir, "repo.git", "diff", "--stat", "--no-ext-diff", "--no-color", revRange)
+	stat, statTruncated, err := s.gitBounded(ctx, dir, "repo.git", 16<<10, "diff", "--stat", "--no-ext-diff", "--no-color", revRange)
 	if err != nil {
 		return AttemptDiff{}, err
 	}
@@ -66,7 +66,7 @@ func (s *Store) ReadDiff(ctx context.Context, spec workerprotocol.Spec, binding 
 		CommitSHA:  receipt.Sealed.Artifact.Result,
 		Stat:       stat,
 		Diff:       diffText,
-		Truncated:  truncated,
+		Truncated:  truncated || statTruncated,
 	}, nil
 }
 

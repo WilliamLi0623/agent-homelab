@@ -1,5 +1,56 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-12-18 (Full P0–P3 rollout: D40 Hermes connection, real-time state, read-only UI, Go 1.27.5 image)
+
+Recorded on 2026-12-18 after merging PRs #249–#253 and completing live rollout
+and verification across `<controller-guest>`, `<k3s-worker-vm>`, `<build-guest>`,
+and `<hermes-guest>`.
+
+- **P0 — KVM K3s Pod migration & Kueue sync (PR #249, PR #250)**:
+  `<controller-guest>` runs in `CODEX_CAPACITY_MODE=k3s-pod` against a
+  dedicated KVM K3s `v1.37.0+k3s1` + Kueue `v0.19.5` worker VM with `PROXMOX_TOKEN=""`
+  (closing D40 Condition 2), `ephemeral-storage: 32Gi` synced in
+  `deploy/kueue/codex-queues.yaml`, Finding (b) pull race eliminated, and
+  #196 LXC addon tolerations no longer required on the active cluster.
+- **P1.1 — Finding (a) state lag closed (PR #251)**:
+  Forward-only non-terminal lifecycle progression (`AdvanceAttemptLifecycle` /
+  `AdvanceTaskState`) emits real-time intermediate task/attempt states
+  (`WAITING_FOR_CAPACITY -> QUEUED -> DISPATCHED/STARTING -> RUNNING/RUNNING -> VALIDATING -> PUBLISHING -> SUCCEEDED/COMPLETED`)
+  and was live-observed during execution.
+- **P1.2 & P1.4 — D40 contract & Hermes TLS MCP live connection (PR #252)**:
+  Controller database upgraded cleanly to schema version 26 (`task_ownership`).
+  Added cross-principal task isolation, `read-all` scope,
+  `GET /v1/tasks/by-idempotency-key`, per-principal rate limits preserving
+  read/cancel headroom, `get_task_by_idempotency_key` & `list_task_attempts`
+  MCP tools, per-principal `controller_token_file` upstream auth, and native
+  TLS on `cmd/mcp-gateway`.
+  `<hermes-guest>` is connected to the private TLS MCP gateway with an 8-tool
+  allowlist (`hermes mcp list`: `8 selected`, enabled), private CA trust, and
+  firewall rules blocking `<hermes-guest>` from direct Controller, K3s, and
+  Proxmox VE API ports. Live E2E submitted from `<hermes-guest>` succeeded with
+  real-time progression and clean Kubernetes/SQLite settlement.
+- **P1.3 & P2.2 — Read-only Task Console & Custody Diff preview (PR #253)**:
+  `ui-service` principal narrowed to `["read", "read-all"]` and
+  `codex-task-ui-bff` configured with `TASK_UI_READ_ONLY=true` (enforcing the
+  2026-12-11 scheduler-only task creation decision; `POST` routes fail closed
+  with `403 read_only_mode`). Added `GET /v1/tasks/{id}/attempts/{attemptID}/diff`
+  backed by `controllercustody.Store.ReadDiff` and read-only diff preview in
+  `ui/` across all 5 locales.
+- **P2.1 — Build guest & worker image upgraded to Go `1.27.5` on `main`**:
+  `<build-guest>` upgraded to official `go1.27.5` (SHA-256 verified), bare
+  mirror updated to latest `main`, new `codex-agentd` + 14-layer OCI worker
+  image built and verified offline through Gates G0–G7, imported into
+  `<k3s-worker-vm>` containerd, and activated on `<controller-guest>`. Live E2E
+  task executing `go test ./internal/domain/...` against `base_ref: "main"`
+  succeeded cleanly with verified custody and zero leftover Pods/claims.
+- **P3 — Non-destructive Ansible updates**:
+  `deploy/ansible/roles/controller` and `docs/deploy/README.md` support
+  `k3s-pod`, `TASK_UI_READ_ONLY`, and private TLS MCP gateway configuration.
+- **Preserved / Deferred Destructive Cleanups (Owner-Gated)**:
+  Legacy `<k3s-control-guest>` (stopped, `onboot=0`), legacy templates/guests
+  (`3900–3902`, `3004–3090`), backups, Proxmox tokens, and physical ZFS pool
+  topology remain untouched pending separate explicit owner authorization.
+
 ## Checkpoint: 2026-12-18 (Option B migration to dedicated KVM K3s Pod workers)
 
 Recorded following owner approval and execution of PR #249 (`e060d64` / merge
