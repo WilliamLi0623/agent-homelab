@@ -35,6 +35,7 @@ homelab_install_ops_clis: false
 homelab_custody_check_enabled: false
 homelab_custody_check_unit: codex-custody-check
 homelab_custody_check_max_usage_pct: 80
+homelab_custody_prom_out: ""
 
 # Controller principals: name and scopes of each front service's credential.
 # Scopes: read task-write task-cancel attempt-write turn dispatch complete.
