@@ -63,10 +63,11 @@ superseded documents of earlier designs.
 
 What works today (verified live on the maintainer homelab):
 
-- **Controller & K3s Pod execution (`k3s-pod` + Kueue)**: runs coding tasks in short-lived Kubernetes Pods on a dedicated KVM K3s worker VM, handles mid-run Controller restarts cleanly, cancels process groups (`cancel_task` -> `CANCELLED`), collects verified Git bundle custody, and tears down finished Pods/Jobs automatically.
+- **Controller & K3s Pod execution (`k3s-pod` + Kueue)**: runs coding tasks in short-lived Kubernetes Pods on a dedicated KVM K3s worker VM (with optional `KUBERNETES_RUNTIME_CLASS_NAME` isolation), handles mid-run Controller restarts cleanly, cancels process groups (`cancel_task` -> `CANCELLED`), collects verified Git bundle custody, tears down finished Pods/Jobs automatically, and supports dual-tier model routing (`worker` -> `glm-5.3-flash`, `worker-strong` -> `muse-ember-1.1` / `muse-spark-1.3-contributor` / `gpt-6.3-astra`).
+- **Repository `WORKFLOW.md` & read-only host toolchains**: enforces repo-owned `WORKFLOW.md` validation/profile/toolchain contracts against `CODEX_WORKFLOW_ALLOWLIST_FILE` (allowing MCP `dispatch_task` to omit `validation_command`), mounts read-only host toolchains (`/opt/codex-toolchains`, surfaced on `/v1/status` `toolchains`), and wires offline per-attempt `PUB_CACHE`/`FLUTTER_ROOT` without baking SDKs into the worker image.
 - **Hermes TLS MCP integration**: `hermes-gateway` connects over private authenticated TLS (`https://<controller-guest>:8090/mcp`) with the 8-tool execution allowlist (`submit_task`, `start_attempt`, `dispatch_task`, `cancel_task`, `get_task`, `get_task_by_idempotency_key`, `list_task_attempts`, `get_task_events`).
-- **Read-only task console (`codex-task-ui-bff` + `ui/dist`)**: serves the React console, `/ui/api/status`, and attempt diffs while rejecting writes (`403 read_only_mode`).
-- **Operator custody, publication & monitoring**: `cmd/codex-publish` (including `--draft` PR workflows), `cmd/codex-custody` (JSON quota + `flock` pruning + `--prom-out` Prometheus metrics), `tools/ops/` (`homelab-healthcheck.sh`, `refresh-worker-image.sh`), and `deploy/monitoring/` (5 alert rules + Grafana overview dashboard, port `9100` firewalled to the monitoring guest).
+- **Read-only task console (`codex-task-ui-bff` + `ui/dist`)**: serves the React console, `/ui/api/status`, and attempt diffs + published PR links while rejecting writes (`403 read_only_mode`).
+- **Operator custody, publication & monitoring**: `cmd/codex-publish` (`--confirm --draft` + SQLite `git_publications` write-back), `cmd/codex-custody` (JSON quota + `flock` pruning + `--prom-out` Prometheus metrics), `tools/ops/` (`homelab-healthcheck.sh`, `refresh-worker-image.sh`, `sync-homelab-repos.sh`), and `deploy/monitoring/` (5 alert rules + Grafana overview dashboard, port `9100` firewalled to the monitoring guest).
 
 Earlier designs are frozen and kept for reference: dynamic Proxmox LXC workers, a worker path without a Controller (`homelab-ops-mcp`, `homelab-run-agent`), and older Session tooling.
 The project's canonical status, decisions and open gates are in
@@ -142,7 +143,7 @@ section of the self-hosted UI guide.
 | `cmd/responses-bridge` | Authenticated standalone Responses API bridge |
 | `cmd/homelab-ops-mcp`, `cmd/homelab-run-agent` | Frozen worker path without a Controller (preserved) |
 | `deploy/`, `deploy/monitoring/` | Ansible roles, systemd units, K3s/Kueue manifests, Prometheus alerts & Grafana dashboard |
-| `tools/`, `tools/ops/`, `tests/` | Image refresh, healthcheck scripts, provisioning tools and Python contract tests |
+| `tools/`, `tools/ops/`, `tests/` | Image refresh, repo mirror sync, healthcheck scripts, provisioning tools and Python contract tests |
 | `docs/` | Architecture, design records, runbooks and the [project board](docs/CURRENT_STATE.md) |
 
 Component READMEs under `cmd/`, `deploy/`, `tools/`, `tests/` and `docs/` hold

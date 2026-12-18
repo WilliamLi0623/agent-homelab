@@ -164,6 +164,56 @@ func BuildWorkerPath(rawToolchainPaths string) string {
 	return strings.Join(parts, ":")
 }
 
+const defaultToolchainHostRoot = "/opt/codex-toolchains"
+
+// PreparePubCache prepares a writable per-attempt PUB_CACHE directory and links
+// read-only shared package caches (hosted, hosted-hashes, git) when present
+// under /opt/codex-toolchains/pub-cache so offline `dart pub get --offline`
+// can still write active_roots without mutating host storage or pubspec.lock.
+func PreparePubCache(defaultPubCache string) string {
+	return preparePubCacheFrom(defaultToolchainHostRoot, defaultPubCache)
+}
+
+func preparePubCacheFrom(toolchainRoot, defaultPubCache string) string {
+	if defaultPubCache == "" {
+		return ""
+	}
+	hostPubCache := filepath.Join(toolchainRoot, "pub-cache")
+	info, err := os.Stat(hostPubCache)
+	if err != nil || !info.IsDir() {
+		return defaultPubCache
+	}
+	if err := os.MkdirAll(defaultPubCache, 0o755); err != nil {
+		return defaultPubCache
+	}
+	for _, sub := range []string{"hosted", "hosted-hashes", "git"} {
+		src := filepath.Join(hostPubCache, sub)
+		if _, err := os.Stat(src); err != nil {
+			continue
+		}
+		dst := filepath.Join(defaultPubCache, sub)
+		if _, err := os.Lstat(dst); os.IsNotExist(err) {
+			_ = os.Symlink(src, dst)
+		}
+	}
+	return defaultPubCache
+}
+
+// ResolveFlutterRoot returns the read-only host Flutter SDK root when mounted
+// under /opt/codex-toolchains/flutter, or "" when absent.
+func ResolveFlutterRoot() string {
+	return resolveFlutterRootFrom(defaultToolchainHostRoot)
+}
+
+func resolveFlutterRootFrom(toolchainRoot string) string {
+	candidate := filepath.Join(toolchainRoot, "flutter")
+	info, err := os.Stat(candidate)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	return candidate
+}
+
 func safeTerminalEnvironment(workspace, cacheRoot string) []string {
 	homeDir := filepath.Join(cacheRoot, "home")
 	cacheDir := filepath.Join(cacheRoot, "cache")
@@ -171,7 +221,7 @@ func safeTerminalEnvironment(workspace, cacheRoot string) []string {
 	goModCache := filepath.Join(cacheRoot, "pkg", "mod")
 	goPath := filepath.Join(cacheRoot, "go")
 	tmpDir := filepath.Join(cacheRoot, "tmp")
-	pubCache := filepath.Join(cacheDir, "pub-cache")
+	pubCache := PreparePubCache(filepath.Join(cacheDir, "pub-cache"))
 	if runtime.GOOS == "windows" {
 		values := []string{
 			"Path=" + os.Getenv("Path"),
@@ -188,6 +238,9 @@ func safeTerminalEnvironment(workspace, cacheRoot string) []string {
 			"PUB_CACHE=" + pubCache,
 			"CODEX_WORKSPACE=" + workspace,
 		}
+		if flutterRoot := ResolveFlutterRoot(); flutterRoot != "" {
+			values = append(values, "FLUTTER_ROOT="+flutterRoot)
+		}
 		return appendGitIdentity(values)
 	}
 	values := []string{
@@ -202,6 +255,9 @@ func safeTerminalEnvironment(workspace, cacheRoot string) []string {
 		"PUB_CACHE=" + pubCache,
 		"LANG=C",
 		"CODEX_WORKSPACE=" + workspace,
+	}
+	if flutterRoot := ResolveFlutterRoot(); flutterRoot != "" {
+		values = append(values, "FLUTTER_ROOT="+flutterRoot)
 	}
 	return appendGitIdentity(values)
 }

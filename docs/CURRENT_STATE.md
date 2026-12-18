@@ -1,5 +1,14 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-12-18 (Offline `PUB_CACHE`/`FLUTTER_ROOT` wiring, `sync-homelab-repos.sh`, Draft PR #277 publication verification, and 5-language README sync)
+
+- **Verified real Draft PR publication & write-back**:
+  Published `task-a058df603289de5ad93dc1742a027149` (`WORKFLOW.md` auto-selected validation) via `codex-publish --confirm --draft` as `WilliamLi0623/agent-homelab#277`, confirming SQLite `git_publications` persistence (`PR_READY`) and BFF `/ui/api/tasks/.../attempts/.../diff` write-back.
+- **Airgapped per-attempt `PUB_CACHE` symlink + `FLUTTER_ROOT` detection**:
+  Added `muse.PreparePubCache` and `muse.ResolveFlutterRoot` across `internal/muse/terminal.go` and `cmd/agentd/control_backend.go` so read-only host `/opt/codex-toolchains/pub-cache/{hosted,hosted-hashes,git}` caches symlink cleanly into each worker attempt's writable `PUB_CACHE` (allowing `dart pub get --offline` to write `active_roots` without mutating host storage or `pubspec.lock`).
+- **Operator mirror/image sync CLI & 5-language README sync**:
+  Added `tools/ops/sync-homelab-repos.sh` (supporting fast `--mirrors-only` bare-repo sync as well as full worker image refresh) and synced all five root READMEs (`README.{md,zh-CN.md,zh-TW.md,ja.md,ko.md}`).
+
 ## Checkpoint: 2026-12-18 (Repository WORKFLOW.md, MCP optional validation, Ansible role sync, and `muse-ember-1.1` strong-tier readiness)
 
 - **Repository `WORKFLOW.md` & MCP gateway pass-through**:
