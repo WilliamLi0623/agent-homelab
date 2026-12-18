@@ -169,47 +169,84 @@ func TestPhase2WorkflowContractDispatchAndRejection(t *testing.T) {
 func TestPhase2SSEHeartbeatAndUppercaseTerminal(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	dbPath := filepath.Join(t.TempDir(), "controller.sqlite")
-	db, err := store.Open(dbPath)
+
+	// 1. Verify heartbeat ': ping\n\n' on idle stream and clean close on cancel.
+	db1, err := store.Open(filepath.Join(t.TempDir(), "sse-ping.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-
-	task, _, err := db.CreateTask(ctx, domain.NewTask("task-sse-1", "owner/repo", "main", "SSE check", "idem-sse-1"))
+	defer db1.Close()
+	task1, _, err := db1.CreateTask(ctx, domain.NewTask("task-sse-ping", "owner/repo", "main", "SSE ping", "idem-sse-ping"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := NewServer(db)
-	server.sseHeartbeat = 20 * time.Millisecond
+	srv1 := NewServer(db1)
+	srv1.sseHeartbeat = 20 * time.Millisecond
+	ts1 := httptest.NewServer(srv1)
+	defer ts1.Close()
 
-	ts := httptest.NewServer(server)
-	defer ts.Close()
-
-	streamCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	req, _ := http.NewRequestWithContext(streamCtx, http.MethodGet, ts.URL+"/v1/tasks/"+task.ID+"/events/stream", nil)
-	resp, err := ts.Client().Do(req)
+	streamCtx1, cancel1 := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel1()
+	req1, _ := http.NewRequestWithContext(streamCtx1, http.MethodGet, ts1.URL+"/v1/tasks/"+task1.ID+"/events/stream", nil)
+	resp1, err := ts1.Client().Do(req1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
-
 	time.AfterFunc(80*time.Millisecond, func() {
-		raw, openErr := sql.Open("sqlite", dbPath)
-		if openErr != nil {
-			return
-		}
-		defer raw.Close()
-		_, _ = raw.Exec("INSERT INTO task_events(id, task_id, event_type, payload_json, created_at) VALUES ('ev-upper-1', ?, 'task.SUCCEEDED', '{}', ?)", task.ID, time.Now().UTC().Format(time.RFC3339Nano))
+		_, _ = db1.CancelTask(context.Background(), task1.ID)
 	})
-	var buf bytes.Buffer
-	_, _ = buf.ReadFrom(resp.Body)
-	body := buf.String()
-	if !strings.Contains(body, ": ping\n\n") {
-		t.Fatalf("expected SSE heartbeat ': ping', got: %q", body)
+	var buf1 bytes.Buffer
+	_, _ = buf1.ReadFrom(resp1.Body)
+	resp1.Body.Close()
+	if !strings.Contains(buf1.String(), ": ping\n\n") {
+		t.Fatalf("expected SSE heartbeat ': ping', got: %q", buf1.String())
 	}
-	if !strings.Contains(body, "event: task.SUCCEEDED") {
-		t.Fatalf("expected uppercase terminal event task.SUCCEEDED, got: %q", body)
+
+	// 2. Verify uppercase terminal states (e.g. task.SUCCEEDED) terminate SSE streams.
+	for _, ev := range []string{"task.SUCCEEDED", "task.FAILED", "task.BLOCKED", "task.CANCELLED"} {
+		if !isTerminalEvent(ev) {
+			t.Fatalf("isTerminalEvent(%q) = false, want true", ev)
+		}
+	}
+	dbPath2 := filepath.Join(t.TempDir(), "sse-upper.sqlite")
+	db2, err := store.Open(dbPath2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task2, _, err := db2.CreateTask(ctx, domain.NewTask("task-sse-upper", "owner/repo", "main", "SSE upper", "idem-sse-upper"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db2.Close()
+
+	raw, err := sql.Open("sqlite", dbPath2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec("INSERT INTO task_events(id, task_id, event_type, payload_json, created_at) VALUES ('ev-upper-1', ?, 'task.SUCCEEDED', '{}', ?)", task2.ID, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	_ = raw.Close()
+
+	db2Reopened, err := store.Open(dbPath2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2Reopened.Close()
+	ts2 := httptest.NewServer(NewServer(db2Reopened))
+	defer ts2.Close()
+
+	streamCtx2, cancel2 := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel2()
+	req2, _ := http.NewRequestWithContext(streamCtx2, http.MethodGet, ts2.URL+"/v1/tasks/"+task2.ID+"/events/stream", nil)
+	resp2, err := ts2.Client().Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf2 bytes.Buffer
+	_, _ = buf2.ReadFrom(resp2.Body)
+	resp2.Body.Close()
+	if !strings.Contains(buf2.String(), "event: task.SUCCEEDED") {
+		t.Fatalf("expected uppercase terminal event task.SUCCEEDED, got: %q", buf2.String())
 	}
 }

@@ -17,8 +17,8 @@ func TestMigration26OwnerPrincipalAndIdempotencyLookup(t *testing.T) {
 	if err := s.db.QueryRowContext(ctx, "SELECT MAX(version) FROM schema_migrations").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != migration26Version {
-		t.Fatalf("schema version = %d, want %d", version, migration26Version)
+	if version < migration26Version {
+		t.Fatalf("schema version = %d, want >= %d", version, migration26Version)
 	}
 
 	taskA := domain.NewTask("own-a", "owner/repo", "main", "goal", "key-shared")

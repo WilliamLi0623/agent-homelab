@@ -766,7 +766,7 @@ func (s *Server) startAttempt(writer http.ResponseWriter, request *http.Request)
 		writeJSON(writer, http.StatusConflict, map[string]string{"error": "attempt cannot be started"})
 		return
 	}
-	writeJSON(writer, http.StatusCreated, retryTaskResponse{Task: toTaskResponse(task), Attempt: s.toAttemptResponse(request.Context(), task.ID, attempt, store.AttemptTurnFailure{})})
+	writeJSON(writer, http.StatusCreated, retryTaskResponse{Task: s.toTaskResponseForTask(request.Context(), task), Attempt: s.toAttemptResponse(request.Context(), task.ID, attempt, store.AttemptTurnFailure{})})
 }
 func (s *Server) retryTask(writer http.ResponseWriter, request *http.Request) {
 	var input startAttemptRequest
@@ -803,7 +803,7 @@ func (s *Server) retryTask(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 	writeJSON(writer, http.StatusCreated, retryTaskResponse{
-		Task:    toTaskResponse(task),
+		Task:    s.toTaskResponseForTask(request.Context(), task),
 		Attempt: s.toAttemptResponse(request.Context(), task.ID, attempt, store.AttemptTurnFailure{}),
 	})
 }
@@ -818,7 +818,7 @@ func (s *Server) cancelLegacyTask(writer http.ResponseWriter, request *http.Requ
 		writeJSON(writer, http.StatusConflict, map[string]string{"error": "task cannot be cancelled"})
 		return
 	}
-	writeJSON(writer, http.StatusOK, createTaskResponse{Task: toTaskResponse(task)})
+	writeJSON(writer, http.StatusOK, createTaskResponse{Task: s.toTaskResponseForTask(request.Context(), task)})
 }
 
 func (s *Server) continueTask(writer http.ResponseWriter, request *http.Request) {
@@ -1177,12 +1177,13 @@ func (s *Server) listTasks(writer http.ResponseWriter, request *http.Request) {
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "list tasks failed"})
 		return
 	}
+	metaByID, _ := s.store.ListTaskMetadata(request.Context())
 	response := listTasksResponse{Tasks: make([]taskResponse, 0, len(tasks))}
 	for _, task := range tasks {
 		if !s.taskVisibleTo(request, task, true) {
 			continue
 		}
-		response.Tasks = append(response.Tasks, toTaskResponse(task))
+		response.Tasks = append(response.Tasks, toTaskResponseWithMeta(task, metaByID[task.ID]))
 	}
 	writeJSON(writer, http.StatusOK, response)
 }
@@ -1202,7 +1203,7 @@ func (s *Server) getTaskByIdempotencyKey(writer http.ResponseWriter, request *ht
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "get task failed"})
 		return
 	}
-	writeJSON(writer, http.StatusOK, createTaskResponse{Task: toTaskResponse(task), IdempotencyKey: key})
+	writeJSON(writer, http.StatusOK, createTaskResponse{Task: s.toTaskResponseForTask(request.Context(), task), IdempotencyKey: key})
 }
 
 func (s *Server) getTask(writer http.ResponseWriter, request *http.Request) {
@@ -1210,7 +1211,7 @@ func (s *Server) getTask(writer http.ResponseWriter, request *http.Request) {
 	if err != nil {
 		return
 	}
-	writeJSON(writer, http.StatusOK, createTaskResponse{Task: toTaskResponse(task)})
+	writeJSON(writer, http.StatusOK, createTaskResponse{Task: s.toTaskResponseForTask(request.Context(), task)})
 }
 
 func (s *Server) taskVisibleTo(request *http.Request, task domain.Task, allowReadAll bool) bool {
@@ -1305,7 +1306,7 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 	if created {
 		status = http.StatusCreated
 	}
-	writeJSON(writer, status, createTaskResponse{Task: toTaskResponse(persisted), IdempotencyKey: persisted.IdempotencyKey})
+	writeJSON(writer, status, createTaskResponse{Task: s.toTaskResponseForTask(request.Context(), persisted), IdempotencyKey: persisted.IdempotencyKey})
 }
 
 // workerRoleMarker accepts the fixed worker role or strong dual-tier marker
@@ -1415,9 +1416,25 @@ func toTaskResponse(task domain.Task) taskResponse {
 		Objective:      task.Objective,
 		ExecutionClass: string(task.ExecutionClass),
 		State:          string(task.State),
-		CreatedAt:      task.CreatedAt,
 		IdempotencyKey: task.IdempotencyKey,
 	}
+}
+
+func toTaskResponseWithMeta(task domain.Task, meta store.TaskMetadata) taskResponse {
+	resp := toTaskResponse(task)
+	resp.CreatedAt = meta.CreatedAt
+	if resp.IdempotencyKey == "" {
+		resp.IdempotencyKey = meta.IdempotencyKey
+	}
+	return resp
+}
+
+func (s *Server) toTaskResponseForTask(ctx context.Context, task domain.Task) taskResponse {
+	meta, err := s.store.GetTaskMetadata(ctx, task.ID)
+	if err != nil {
+		return toTaskResponse(task)
+	}
+	return toTaskResponseWithMeta(task, meta)
 }
 
 func isTerminalReconciliationOutcome(state domain.AttemptState) bool {
