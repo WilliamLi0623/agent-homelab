@@ -52,3 +52,23 @@ func TestGitHubClientCreatesPRWithToken(t *testing.T) {
 		t.Fatalf("CreatePullRequest() = %+v, %v", pr, err)
 	}
 }
+
+func TestGitHubClientCreatesDraftPR(t *testing.T) {
+	var gotPayload map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&gotPayload); err != nil {
+			t.Fatal(err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"number":5,"html_url":"https://example/pr/5","head":{"ref":"codex/task-1"},"base":{"ref":"main"}}`))
+	}))
+	defer server.Close()
+
+	pr, err := (GitHubClient{BaseURL: server.URL, Token: "secret", HTTP: server.Client(), Draft: true}).CreatePullRequest(context.Background(), "owner/repo", "codex/task-1", "main", "title", "body")
+	if err != nil || pr.Number != 5 {
+		t.Fatalf("CreatePullRequest(Draft:true) = %+v, %v", pr, err)
+	}
+	if draft, ok := gotPayload["draft"].(bool); !ok || !draft {
+		t.Fatalf("payload = %#v, want draft=true", gotPayload)
+	}
+}

@@ -168,13 +168,14 @@ func TestCodexPublishDryRunConfirmAndReconcile(t *testing.T) {
 		t.Fatalf("dry-run unexpectedly pushed branch to bareRemote")
 	}
 
-	// 2. Confirm pushes commit from bare custody repo and creates PR via API.
+	// 2. Confirm + --draft pushes commit from bare custody repo and creates a Draft PR via API.
 	var pubOut bytes.Buffer
 	err = run(ctx, []string{
 		"--db", dbPath,
 		"--custody-root", tmp,
 		"--task", task.ID,
 		"--confirm",
+		"--draft",
 		"--github-token-file", tokenFile,
 		"--github-api-url", api.URL,
 	}, makeDeps(&pubOut, bareRemote))
@@ -184,7 +185,7 @@ func TestCodexPublishDryRunConfirmAndReconcile(t *testing.T) {
 	if capturedAuth != "Bearer ghs_test_secret_token" {
 		t.Fatalf("unexpected auth header: %q", capturedAuth)
 	}
-	if capturedPayload["head"] != expectedBranch || capturedPayload["base"] != "main" {
+	if capturedPayload["head"] != expectedBranch || capturedPayload["base"] != "main" || capturedPayload["draft"] != true {
 		t.Fatalf("unexpected PR payload: %+v", capturedPayload)
 	}
 	gotSHA := strings.TrimSpace(runGit(t, bareRemote, "rev-parse", "refs/heads/"+expectedBranch))
@@ -195,7 +196,7 @@ func TestCodexPublishDryRunConfirmAndReconcile(t *testing.T) {
 	if err := json.Unmarshal(pubOut.Bytes(), &pubSummary); err != nil {
 		t.Fatal(err)
 	}
-	if pubSummary.RemoteState != string(publication.StatePRReady) || pubSummary.PullRequest == nil || pubSummary.PullRequest.Number != 42 {
+	if pubSummary.RemoteState != string(publication.StatePRReady) || !pubSummary.Draft || pubSummary.PullRequest == nil || pubSummary.PullRequest.Number != 42 {
 		t.Fatalf("unexpected publish summary: %+v", pubSummary)
 	}
 
