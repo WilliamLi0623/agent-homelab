@@ -22,9 +22,12 @@ const (
 	controllerVMIDMax         = 3899
 	controllerTemplateVMIDMin = 3900
 	controllerTemplateVMIDMax = 3902
+	capacityModeProxmoxLXC    = "proxmox-lxc"
+	capacityModeK3sPod        = "k3s-pod"
 )
 
 type environmentConfig struct {
+	CapacityMode        string
 	Proxmox             capacity.ProxmoxConfig
 	Kubernetes          k3s.KubernetesConfig
 	CapacityConfig      orchestrator.CapacityAdapterConfig
@@ -38,9 +41,11 @@ type environmentConfig struct {
 // Tests clear all of them so the shell running them cannot change outcomes;
 // TestControllerEnvironmentVariableListIsComplete keeps the list complete.
 var controllerEnvironmentVariables = []string{
+	"CODEX_CAPACITY_MODE",
 	"PROXMOX_BASE_URL", "PROXMOX_NODE", "PROXMOX_TOKEN", "PROXMOX_TEMPLATE_VMID", "PROXMOX_POOL",
 	"KUBERNETES_BASE_URL", "KUBERNETES_NAMESPACE", "KUBERNETES_TOKEN", "KUBERNETES_WORKER_IMAGE", "KUBERNETES_SERVICE_ACCOUNT",
 	"KUBERNETES_CPU_REQUEST", "KUBERNETES_MEMORY_REQUEST", "KUBERNETES_CPU_LIMIT", "KUBERNETES_MEMORY_LIMIT", "KUEUE_QUEUE_NAME",
+	"KUBERNETES_NODE_SELECTOR", "KUBERNETES_EPHEMERAL_STORAGE_LIMIT", "KUBERNETES_ACTIVE_DEADLINE_SECONDS", "KUBERNETES_POD_HARDENING",
 	"SESSION_RUNTIME_TEMPLATE_VMID", "SESSION_WORKSPACE_SIZE_GIB", "SESSION_PROXMOX_TOKEN",
 	"SESSION_BOOTSTRAP_ENABLED", "SESSION_BOOTSTRAP_CODEX_VERSION", "SESSION_SSH_MATERIAL_ROOT", "SESSION_SSH_KEYGEN",
 	"SESSION_BOOTSTRAP_BACKUP_ROOT", "SESSION_BOOTSTRAP_ARTIFACT_ROOT", "SESSION_BOOTSTRAP_HELPER_PATH",
@@ -122,33 +127,58 @@ func startupConfigurationWarnings(bootstrapEnabled, controlledExecution bool) []
 // completion is observed separately by polling, so one exchange is short.
 const proxmoxExchangeTimeout = 60 * time.Second
 
-func loadEnvironmentConfig() (environmentConfig, error) {
-	values := map[string]string{}
-	var missing []string
-	for _, name := range []string{
-		"PROXMOX_BASE_URL", "PROXMOX_NODE", "PROXMOX_TOKEN", "PROXMOX_TEMPLATE_VMID",
-		"KUBERNETES_BASE_URL", "KUBERNETES_NAMESPACE", "KUBERNETES_TOKEN",
-		"KUBERNETES_WORKER_IMAGE", "KUBERNETES_SERVICE_ACCOUNT",
-	} {
-		value := strings.TrimSpace(os.Getenv(name))
-		if value == "" {
-			missing = append(missing, name)
-			continue
-		}
-		values[name] = value
+func loadCapacityMode() (string, error) {
+	mode := strings.TrimSpace(os.Getenv("CODEX_CAPACITY_MODE"))
+	switch mode {
+	case "", capacityModeProxmoxLXC:
+		return capacityModeProxmoxLXC, nil
+	case capacityModeK3sPod:
+		return capacityModeK3sPod, nil
+	default:
+		return "", fmt.Errorf("CODEX_CAPACITY_MODE must be %q or %q", capacityModeProxmoxLXC, capacityModeK3sPod)
 	}
-	if len(missing) != 0 {
-		return environmentConfig{}, fmt.Errorf("missing required controller environment variables: %s", strings.Join(missing, ", "))
-	}
+}
 
-	for _, name := range []string{"PROXMOX_BASE_URL", "KUBERNETES_BASE_URL"} {
-		if err := requireSecurePlatformURL(name, values[name]); err != nil {
-			return environmentConfig{}, err
-		}
+func parseNodeSelector(raw string) (map[string]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
 	}
-	templateVMID, err := strconv.Atoi(values["PROXMOX_TEMPLATE_VMID"])
-	if err != nil || templateVMID < controllerTemplateVMIDMin || templateVMID > controllerTemplateVMIDMax {
-		return environmentConfig{}, fmt.Errorf("PROXMOX_TEMPLATE_VMID must be an integer in %d-%d", controllerTemplateVMIDMin, controllerTemplateVMIDMax)
+	selector := map[string]string{}
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		key, value, ok := strings.Cut(entry, "=")
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		if !ok || key == "" || value == "" {
+			return nil, fmt.Errorf("KUBERNETES_NODE_SELECTOR entries must be key=value")
+		}
+		if _, dup := selector[key]; dup {
+			return nil, fmt.Errorf("KUBERNETES_NODE_SELECTOR contains duplicate key %q", key)
+		}
+		selector[key] = value
+	}
+	return selector, nil
+}
+
+func parsePodHardening(capacityMode string) (bool, error) {
+	raw := strings.TrimSpace(os.Getenv("KUBERNETES_POD_HARDENING"))
+	switch raw {
+	case "":
+		return capacityMode == capacityModeK3sPod, nil
+	case "1", "true":
+		return true, nil
+	case "0", "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("KUBERNETES_POD_HARDENING must be 1, true, 0, false or empty")
+	}
+}
+
+func loadEnvironmentConfig() (environmentConfig, error) {
+	capacityMode, err := loadCapacityMode()
+	if err != nil {
+		return environmentConfig{}, err
 	}
 	sessionRuntimeConfig, err := loadSessionRuntimeConfig()
 	if err != nil {
@@ -158,13 +188,59 @@ func loadEnvironmentConfig() (environmentConfig, error) {
 	if err != nil {
 		return environmentConfig{}, err
 	}
+	required := []string{
+		"KUBERNETES_BASE_URL", "KUBERNETES_NAMESPACE", "KUBERNETES_TOKEN",
+		"KUBERNETES_WORKER_IMAGE", "KUBERNETES_SERVICE_ACCOUNT",
+	}
+	if capacityMode == capacityModeProxmoxLXC {
+		required = append([]string{"PROXMOX_BASE_URL", "PROXMOX_NODE", "PROXMOX_TOKEN", "PROXMOX_TEMPLATE_VMID"}, required...)
+	} else if sessionRuntimeConfig != nil {
+		required = append([]string{"PROXMOX_BASE_URL", "PROXMOX_NODE"}, required...)
+	}
+
+	values := map[string]string{}
+	var missing []string
+	for _, name := range required {
+		value := strings.TrimSpace(os.Getenv(name))
+		if value == "" {
+			missing = append(missing, name)
+			continue
+		}
+		values[name] = value
+	}
+	if capacityMode == capacityModeK3sPod && sessionRuntimeConfig == nil {
+		for _, name := range []string{"PROXMOX_BASE_URL", "PROXMOX_NODE"} {
+			if value := strings.TrimSpace(os.Getenv(name)); value != "" {
+				values[name] = value
+			}
+		}
+	}
+	if len(missing) != 0 {
+		return environmentConfig{}, fmt.Errorf("missing required controller environment variables: %s", strings.Join(missing, ", "))
+	}
+
+	for _, name := range []string{"PROXMOX_BASE_URL", "KUBERNETES_BASE_URL"} {
+		if values[name] == "" {
+			continue
+		}
+		if err := requireSecurePlatformURL(name, values[name]); err != nil {
+			return environmentConfig{}, err
+		}
+	}
+	var templateVMID int
+	if capacityMode == capacityModeProxmoxLXC {
+		templateVMID, err = strconv.Atoi(values["PROXMOX_TEMPLATE_VMID"])
+		if err != nil || templateVMID < controllerTemplateVMIDMin || templateVMID > controllerTemplateVMIDMax {
+			return environmentConfig{}, fmt.Errorf("PROXMOX_TEMPLATE_VMID must be an integer in %d-%d", controllerTemplateVMIDMin, controllerTemplateVMIDMax)
+		}
+	}
 	sessionProxmoxToken := ""
 	if sessionRuntimeConfig != nil {
 		sessionProxmoxToken = strings.TrimSpace(os.Getenv("SESSION_PROXMOX_TOKEN"))
 		if sessionProxmoxToken == "" {
 			return environmentConfig{}, fmt.Errorf("SESSION_PROXMOX_TOKEN is required when Session runtime is configured")
 		}
-		if sessionProxmoxToken == values["PROXMOX_TOKEN"] {
+		if workerToken := strings.TrimSpace(os.Getenv("PROXMOX_TOKEN")); workerToken != "" && sessionProxmoxToken == workerToken {
 			return environmentConfig{}, fmt.Errorf("SESSION_PROXMOX_TOKEN must be distinct from PROXMOX_TOKEN")
 		}
 	}
@@ -197,7 +273,25 @@ func loadEnvironmentConfig() (environmentConfig, error) {
 	memoryRequest := strings.TrimSpace(os.Getenv("KUBERNETES_MEMORY_REQUEST"))
 	cpuLimit := strings.TrimSpace(os.Getenv("KUBERNETES_CPU_LIMIT"))
 	memoryLimit := strings.TrimSpace(os.Getenv("KUBERNETES_MEMORY_LIMIT"))
+	nodeSelector, err := parseNodeSelector(os.Getenv("KUBERNETES_NODE_SELECTOR"))
+	if err != nil {
+		return environmentConfig{}, err
+	}
+	ephemeralStorageLimit := strings.TrimSpace(os.Getenv("KUBERNETES_EPHEMERAL_STORAGE_LIMIT"))
+	var activeDeadlineSeconds int64
+	if rawDeadline := strings.TrimSpace(os.Getenv("KUBERNETES_ACTIVE_DEADLINE_SECONDS")); rawDeadline != "" {
+		parsedDeadline, convErr := strconv.ParseInt(rawDeadline, 10, 64)
+		if convErr != nil || parsedDeadline <= 0 {
+			return environmentConfig{}, fmt.Errorf("KUBERNETES_ACTIVE_DEADLINE_SECONDS must be a positive integer")
+		}
+		activeDeadlineSeconds = parsedDeadline
+	}
+	hardenedPodSecurity, err := parsePodHardening(capacityMode)
+	if err != nil {
+		return environmentConfig{}, err
+	}
 	config := environmentConfig{
+		CapacityMode: capacityMode,
 		Proxmox: capacity.ProxmoxConfig{
 			BaseURL: values["PROXMOX_BASE_URL"],
 			Node:    values["PROXMOX_NODE"],
@@ -211,23 +305,27 @@ func loadEnvironmentConfig() (environmentConfig, error) {
 			Client: &http.Client{Timeout: proxmoxExchangeTimeout},
 		},
 		Kubernetes: k3s.KubernetesConfig{
-			BaseURL:         values["KUBERNETES_BASE_URL"],
-			Namespace:       values["KUBERNETES_NAMESPACE"],
-			Token:           values["KUBERNETES_TOKEN"],
-			WorkerImage:     values["KUBERNETES_WORKER_IMAGE"],
-			ServiceAccount:  values["KUBERNETES_SERVICE_ACCOUNT"],
-			Model:           model,
-			ModelProfile:    modelProfile,
-			WireAPI:         wireAPI,
-			ReasoningEffort: reasoningEffort,
-			OpenAIBaseURL:   baseURL,
-			ModelSecretName: secretName,
-			ModelSecretKey:  strings.TrimSpace(os.Getenv("CODEX_MODEL_SECRET_KEY")),
-			QueueName:       queueName,
-			CPURequest:      cpuRequest,
-			MemoryRequest:   memoryRequest,
-			CPULimit:        cpuLimit,
-			MemoryLimit:     memoryLimit,
+			BaseURL:               values["KUBERNETES_BASE_URL"],
+			Namespace:             values["KUBERNETES_NAMESPACE"],
+			Token:                 values["KUBERNETES_TOKEN"],
+			WorkerImage:           values["KUBERNETES_WORKER_IMAGE"],
+			ServiceAccount:        values["KUBERNETES_SERVICE_ACCOUNT"],
+			Model:                 model,
+			ModelProfile:          modelProfile,
+			WireAPI:               wireAPI,
+			ReasoningEffort:       reasoningEffort,
+			OpenAIBaseURL:         baseURL,
+			ModelSecretName:       secretName,
+			ModelSecretKey:        strings.TrimSpace(os.Getenv("CODEX_MODEL_SECRET_KEY")),
+			QueueName:             queueName,
+			CPURequest:            cpuRequest,
+			MemoryRequest:         memoryRequest,
+			CPULimit:              cpuLimit,
+			MemoryLimit:           memoryLimit,
+			NodeSelector:          nodeSelector,
+			EphemeralStorageLimit: ephemeralStorageLimit,
+			ActiveDeadlineSeconds: activeDeadlineSeconds,
+			HardenedPodSecurity:   hardenedPodSecurity,
 
 			// Match the entry-point guard exactly; do not trim or case-fold.
 			LegacyAgentdUnfreeze: os.Getenv("HOMELAB_LEGACY_EXECUTABLE_UNFREEZE") == "owner-break-glass-retained-line",
@@ -241,8 +339,10 @@ func loadEnvironmentConfig() (environmentConfig, error) {
 		SessionBootstrap:    sessionBootstrapConfig,
 		SessionProxmoxToken: sessionProxmoxToken,
 	}
-	if err := config.Proxmox.ValidateConfig(); err != nil {
-		return environmentConfig{}, fmt.Errorf("invalid Proxmox configuration: %w", err)
+	if capacityMode == capacityModeProxmoxLXC {
+		if err := config.Proxmox.ValidateConfig(); err != nil {
+			return environmentConfig{}, fmt.Errorf("invalid Proxmox configuration: %w", err)
+		}
 	}
 	if err := config.Kubernetes.ValidateConfig(); err != nil {
 		return environmentConfig{}, fmt.Errorf("invalid Kubernetes configuration: %w", err)

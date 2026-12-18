@@ -156,23 +156,34 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 		return server, closeStore, nil
 	}
 
-	proxmoxRuntime := capacity.NewProxmoxRuntime(config.Proxmox)
-	manager := capacity.NewManager(proxmoxRuntime, capacity.VMIDRange{Min: controllerVMIDMin, Max: controllerVMIDMax})
 	kubernetesRuntime := k3s.NewProductionKubernetesRuntime(config.Kubernetes)
-	config.CapacityConfig.ReleaseOperations = orchestrator.NewReleaseOperations(kubernetesRuntime, proxmoxRuntime).WithRouteSource(database)
-	if !prepared.archivalForTest {
-		config.CapacityConfig.ReleaseOperations.(*orchestrator.ReleaseOperations).WithExecutionSource(database)
+	var proxmoxRuntime *capacity.ProxmoxRuntime
+	var manager *capacity.Manager
+	if config.CapacityMode != capacityModeK3sPod {
+		proxmoxRuntime = capacity.NewProxmoxRuntime(config.Proxmox)
+		manager = capacity.NewManager(proxmoxRuntime, capacity.VMIDRange{Min: controllerVMIDMin, Max: controllerVMIDMax})
+		config.CapacityConfig.ReleaseOperations = orchestrator.NewReleaseOperations(kubernetesRuntime, proxmoxRuntime).WithRouteSource(database)
+		if !prepared.archivalForTest {
+			config.CapacityConfig.ReleaseOperations.(*orchestrator.ReleaseOperations).WithExecutionSource(database)
+		}
 	}
-	var capacityAdapter *orchestrator.CapacityAdapter
+	var capacityImpl orchestrator.Capacity
+	var releaser api.ReleaseReconciler
 	var executor *k3s.Executor
 	var dispatcher *orchestrator.Broker
 	var completer *orchestrator.ResultConsumer
 	var maintenance *orchestrator.ExecutionMaintenance
 	if prepared.archivalForTest {
-		capacityAdapter = orchestrator.NewCapacityAdapterWithConfig(database, manager, config.CapacityConfig)
+		if config.CapacityMode == capacityModeK3sPod {
+			closeStore()
+			return nil, nil, errors.New("k3s-pod capacity mode requires controlled execution")
+		}
+		capacityAdapter := orchestrator.NewCapacityAdapterWithConfig(database, manager, config.CapacityConfig)
+		capacityImpl = capacityAdapter
+		releaser = capacityAdapter
 		executor = k3s.New(kubernetesRuntime, database)
-		dispatcher = orchestrator.New(capacityAdapter, executor)
-		completer = orchestrator.NewLegacyResultConsumer(database, executor, capacityAdapter)
+		dispatcher = orchestrator.New(capacityImpl, executor)
+		completer = orchestrator.NewLegacyResultConsumer(database, executor, capacityImpl)
 	} else {
 		coordinator, err := k3s.NewWorkerCoordinator(kubernetesRuntime, database, prepared.resolver, prepared.objects, prepared.signer, prepared.keyID)
 		if err != nil {
@@ -187,23 +198,35 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 		if assembly.observeCoordinator != nil {
 			assembly.observeCoordinator(coordinator)
 		}
-		capacityAdapter, err = orchestrator.NewControlledCapacityAdapter(database, manager, config.CapacityConfig, coordinator)
-		if err != nil {
-			closeStore()
-			return nil, nil, err
+		if config.CapacityMode == capacityModeK3sPod {
+			podAdapter, err := orchestrator.NewControlledPodCapacityAdapter(database, kubernetesRuntime, coordinator)
+			if err != nil {
+				closeStore()
+				return nil, nil, err
+			}
+			capacityImpl = podAdapter
+			releaser = podAdapter
+		} else {
+			capacityAdapter, err := orchestrator.NewControlledCapacityAdapter(database, manager, config.CapacityConfig, coordinator)
+			if err != nil {
+				closeStore()
+				return nil, nil, err
+			}
+			capacityImpl = capacityAdapter
+			releaser = capacityAdapter
 		}
 		executor, err = k3s.NewControlled(kubernetesRuntime, database, coordinator)
 		if err != nil {
 			closeStore()
 			return nil, nil, err
 		}
-		dispatcher, err = orchestrator.NewPrepared(capacityAdapter, executor, coordinator)
+		dispatcher, err = orchestrator.NewPrepared(capacityImpl, executor, coordinator)
 		if err != nil {
 			closeStore()
 			return nil, nil, err
 		}
-		completer = orchestrator.NewResultConsumer(database, executor, capacityAdapter)
-		maintenance, err = orchestrator.NewExecutionMaintenance(database, coordinator, capacityAdapter)
+		completer = orchestrator.NewResultConsumer(database, executor, capacityImpl)
+		maintenance, err = orchestrator.NewExecutionMaintenance(database, coordinator, capacityImpl)
 		if err != nil {
 			closeStore()
 			return nil, nil, err
@@ -260,7 +283,7 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 			return nil, nil, fmt.Errorf("configure Session runtime manager: %w", runtimeErr)
 		}
 	}
-	server := api.NewServerWithRoutingStateAndRoutesAndSessionRuntime(database, dispatcher, completer, capacityAdapter, executor, routingStateTokenFromEnvironment(), config.Routes, true, sessionManager)
+	server := api.NewServerWithRoutingStateAndRoutesAndSessionRuntime(database, dispatcher, completer, releaser, executor, routingStateTokenFromEnvironment(), config.Routes, true, sessionManager)
 	if maintenance != nil {
 		if err := server.EnableTaskCancellation(maintenance); err != nil {
 			closeStore()
