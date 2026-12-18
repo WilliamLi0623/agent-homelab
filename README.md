@@ -3,11 +3,12 @@
 # Agent Homelab
 
 Agent Homelab is an experimental, self-hosted control plane for running headless
-coding agents on a single Proxmox VE host. Each coding task runs in its own
-short-lived container: the Controller clones a worker from a template, runs the
-agent there under a narrow, per-attempt protocol, collects the result as a Git
-bundle and releases the worker. Scheduling and prioritization belong to Hermes
-Kanban; execution belongs to the Controller alone.
+coding agents in isolated workers. Each coding task runs in its own short-lived
+Kubernetes Pod on a dedicated KVM K3s VM (under `CODEX_CAPACITY_MODE=k3s-pod`
+and Kueue admission, replacing earlier dynamic Proxmox LXC workers), runs the
+agent under a narrow per-attempt protocol, collects the result as a verified
+Git bundle, and deletes the worker. Scheduling and prioritization belong to
+Hermes Kanban; execution belongs to the Controller alone.
 
 > **Status: work in progress.** This is not a turnkey install, and no release is
 > supported. See [Project status](#project-status) for what works today.
@@ -37,10 +38,10 @@ Target design: the Hermes connection is not yet in place (see
 - **The Controller** ([`cmd/controller`](cmd/controller/)) owns execution
   state. It alone creates and releases workers, starts and cancels runs and
   collects results. It does not push branches or open pull requests.
-- **Workers** are short-lived Proxmox LXC containers cloned from a template.
-  Each runs a nested K3s agent that joins the cluster; the Controller then
-  starts one Kubernetes Job on that node for the attempt. Workers use VMIDs in
-  the range 3000–3899, and templates use 3900–3902.
+- **Workers** in `CODEX_CAPACITY_MODE=k3s-pod` are ephemeral hardened
+  Kubernetes Pods scheduled on a dedicated KVM K3s VM and admitted through Kueue
+  without runtime Proxmox API access (legacy `dynamic-lxc` mode for VMIDs
+  3000–3899 / templates 3900–3902 remains supported behind explicit config).
 - **The worker protocol** ([`internal/workerprotocol`](internal/workerprotocol/))
   binds each attempt to a versioned execution specification (repository, base
   commit, branch, validation command). Control requests are authenticated per
@@ -64,13 +65,14 @@ What exists today:
 
 - The Controller, MCP gateway, task UI backend, worker agent and task console
   are implemented in this repository with source tests.
-- A build from `main` runs in the maintainer's homelab and is being brought
-  into service step by step.
+- The Controller runs in the maintainer's homelab in `k3s-pod` mode against a
+  dedicated KVM K3s worker VM and has completed end-to-end tasks with verified
+  result custody and Pod cleanup.
 
-What is not yet connected or proven:
+What is still in progress:
 
-- The Controller has not yet completed an end-to-end task on the current build.
-- Hermes Kanban is not yet connected to the Controller.
+- Connecting Hermes Kanban to the Controller over a private authenticated TLS
+  gateway, closing live state lag, and enforcing read-only mode on the UI.
 
 Earlier designs are frozen and kept for reference: a worker path without a
 Controller (`homelab-ops-mcp`, `homelab-run-agent`) and older Session tooling.

@@ -1,5 +1,44 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-12-18 (Option B migration to dedicated KVM K3s Pod workers)
+
+Recorded following owner approval and execution of PR #249 (`e060d64` / merge
+`243a80c`, `feat/k3s-pod-worker-mode`).
+
+- **Worker execution model (`CODEX_CAPACITY_MODE=k3s-pod`)**: The Controller
+  on `<controller-guest>` now runs in `k3s-pod` mode using
+  `PodCapacityAdapter` (static Kueue-gated Kubernetes Pod admission) instead of
+  cloning dynamic Proxmox LXC workers (`3000–3899`). The Proxmox API token
+  was cleared from the Controller (`PROXMOX_TOKEN=""`), closing D40 Condition 2
+  with respect to Proxmox worker/pool breadth.
+- **Dedicated KVM K3s host**: A dedicated KVM virtual machine running
+  single-node K3s `v1.37.0+k3s1` and Kueue `v0.19.5` replaces the legacy
+  privileged `<k3s-control-guest>` LXC (`onboot=0`, stopped and retained intact
+  for rollback). The worker Namespace uses a minimal namespaced `Role` (no
+  cluster-wide RBAC), `automountServiceAccountToken: false`, hardened Pod
+  security contexts (`drop: ["ALL"]`, `RuntimeDefault` seccomp,
+  `allowPrivilegeEscalation: false`), `activeDeadlineSeconds: 1800`, and
+  worker egress containment via `NetworkPolicy` + host `nftables`.
+- **Kueue & ephemeral storage**: `deploy/kueue/codex-queues.yaml` includes
+  `ephemeral-storage: 32Gi` in `ClusterQueue/codex` `coveredResources` and
+  `nominalQuota` alongside `cpu: "6"` and `memory: 8Gi` so Jobs with
+  `KUBERNETES_EPHEMERAL_STORAGE_LIMIT` admit cleanly.
+- **Live E2E verification**: Two consecutive live tasks against the pinned
+  repository commit succeeded after cutover (`SUCCEEDED`, independent custody
+  retained, Jobs/Pods deleted cleanly, zero open `capacity_nodes` / `UNKNOWN`
+  rows / release progress rows). Observed end-to-end duration dropped to
+  ~31 seconds (down from ~2m17s), eliminating the LXC first-boot pull race
+  (Finding (b)) and dependency on cluster-DNS LXC addon tolerations (#196) on
+  the active cluster.
+- **Remaining open items from 2026-12-13 (actively being addressed next)**:
+  - Finding (a) state lag during execution (all transitions currently flush on
+    completion).
+  - D40 Controller/gateway contract (per-principal task ownership, idempotency-key
+    lookup, per-principal rate limits, private TLS gateway, connecting Hermes).
+  - Enforcing the 2026-12-11 read-only decision on `cmd/task-ui-bff` / `ui/`.
+  - Upgrading the build guest and worker OCI image toolchain from Go `1.24.11`
+    to `1.27.5` with the latest `main` mirror.
+
 ## Checkpoint: 2026-12-13
 
 Recorded by the orchestrator on 2026-12-13 from the owner's instructions in
