@@ -1,10 +1,10 @@
 import type { MessageKey } from "../i18n/types";
-import type { ContinuationResult, CreateTaskInput, Task, TaskAttempt, TaskEvent, TaskMessage, WorkerModelProfile } from "../types";
+import type { AttemptDiff, ContinuationResult, CreateTaskInput, Task, TaskAttempt, TaskEvent, TaskMessage, UIStatus, WorkerModelProfile } from "../types";
 
 const API_ROOT = "/ui/api";
 const WORKER_MODEL_PROFILE: WorkerModelProfile = "worker";
 
-export type ControllerErrorClass = "auth" | "access-session" | "upstream-auth" | "not-found" | "conflict" | "too-large" | "intake-paused" | "unavailable" | "request";
+export type ControllerErrorClass = "auth" | "access-session" | "upstream-auth" | "read-only" | "not-found" | "conflict" | "too-large" | "intake-paused" | "unavailable" | "request";
 
 // The error carries a message key, never a sentence: the view translates it
 // into the active language. `message` is the key too, for logs and tests.
@@ -26,13 +26,14 @@ export class ControllerError extends Error {
 // body is ignored, so no upstream text reaches the page.
 export const INTAKE_PAUSED_REASON = "intake_paused";
 export const CONTROLLER_AUTH_FAILED_REASON = "controller_auth_failed";
-// The BFF's one 401 reason in Cloudflare Access mode.
 export const ACCESS_SESSION_REQUIRED_REASON = "access_session_required";
+export const READ_ONLY_MODE_REASON = "read_only_mode";
 
 function classifyStatus(status: number, reason?: string): ControllerErrorClass {
   if (status === 503 && reason === INTAKE_PAUSED_REASON) return "intake-paused";
   if (status === 502 && reason === CONTROLLER_AUTH_FAILED_REASON) return "upstream-auth";
   if (status === 401 && reason === ACCESS_SESSION_REQUIRED_REASON) return "access-session";
+  if (status === 403 && reason === READ_ONLY_MODE_REASON) return "read-only";
   if (status === 401 || status === 403) return "auth";
   if (status === 404) return "not-found";
   if (status === 409) return "conflict";
@@ -45,6 +46,7 @@ export const safeMessages: Readonly<Record<ControllerErrorClass, MessageKey>> = 
   auth: "error.controller.auth",
   "access-session": "error.controller.accessSession",
   "upstream-auth": "error.controller.upstreamAuth",
+  "read-only": "error.readOnly",
   "not-found": "error.controller.notFound",
   conflict: "error.controller.conflict",
   "too-large": "error.tooLarge",
@@ -90,9 +92,17 @@ async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
   return (await requestJSONWithStatus<T>(path, init)).data;
 }
 
+export async function getUIStatus(): Promise<UIStatus> {
+  return requestJSON<UIStatus>("/status");
+}
+
 export async function listTasks(): Promise<Task[]> {
   const response = await requestJSON<{ tasks: Task[] }>("/tasks");
   return response.tasks;
+}
+
+export async function getAttemptDiff(taskID: string, attemptID: string): Promise<AttemptDiff> {
+  return requestJSON<AttemptDiff>(`/tasks/${encodeURIComponent(taskID)}/attempts/${encodeURIComponent(attemptID)}/diff`);
 }
 
 export async function getTask(taskID: string): Promise<Task> {

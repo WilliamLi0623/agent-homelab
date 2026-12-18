@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/controllerauth"
+	"github.com/WilliamLi0623/agent-homelab/internal/controllercustody"
 	"github.com/WilliamLi0623/agent-homelab/internal/domain"
 	"github.com/WilliamLi0623/agent-homelab/internal/modelrouter"
 	"github.com/WilliamLi0623/agent-homelab/internal/orchestrator"
@@ -84,6 +85,7 @@ type Server struct {
 	requestAuth            *controllerauth.Authenticator
 	authAudit              *requestAuthAudit
 	rateLimiter            *principalRateLimiter
+	custody                *controllercustody.Store
 	// intakePaused refuses every work-creating route (see intakeRoute). It
 	// is set from deployment configuration before serving and never cleared.
 	intakePaused atomic.Bool
@@ -264,6 +266,7 @@ func NewServerWithRoutingStateAndRoutesAndSessionRuntime(database *store.Store, 
 	server.route("GET /v1/tasks/by-idempotency-key", authPrincipal, "read", server.getTaskByIdempotencyKey)
 	server.route("GET /v1/tasks/{id}", authPrincipal, "read", server.getTask)
 	server.route("GET /v1/tasks/{id}/attempts", authPrincipal, "read", server.listAttempts)
+	server.route("GET /v1/tasks/{id}/attempts/{attemptID}/diff", authPrincipal, "read", server.getAttemptDiff)
 	server.intakeRoute("POST /v1/tasks/{id}/messages", authPrincipal, "task-write", server.appendMessage)
 	server.intakeRoute("POST /v1/tasks/{id}/turns", authPrincipal, "turn", server.continueTask)
 	server.route("GET /v1/tasks/{id}/messages", authPrincipal, "read", server.listMessages)
@@ -874,6 +877,61 @@ func (s *Server) listMessages(writer http.ResponseWriter, request *http.Request)
 		response.Messages = append(response.Messages, messageResponse{ID: message.ID, Role: message.Role, Body: message.Body, CreatedAt: message.CreatedAt.Format(time.RFC3339Nano)})
 	}
 	writeJSON(writer, http.StatusOK, response)
+}
+
+// EnableCustodyStore attaches the verified local object custody store so
+// read routes can serve bounded attempt diffs without touching workers.
+func (s *Server) EnableCustodyStore(custody *controllercustody.Store) {
+	s.custody = custody
+}
+
+type attemptDiffResponse struct {
+	TaskID           string `json:"task_id"`
+	AttemptID        string `json:"attempt_id"`
+	CustodyReference string `json:"custody_reference"`
+	Branch           string `json:"branch"`
+	BaseCommit       string `json:"base_commit"`
+	CommitSHA        string `json:"commit_sha"`
+	Stat             string `json:"stat"`
+	Diff             string `json:"diff"`
+	Truncated        bool   `json:"truncated,omitempty"`
+}
+
+func (s *Server) getAttemptDiff(writer http.ResponseWriter, request *http.Request) {
+	taskID := request.PathValue("id")
+	attemptID := request.PathValue("attemptID")
+	if _, err := s.requireVisibleTask(writer, request, taskID, true); err != nil {
+		return
+	}
+	if s.custody == nil {
+		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "custody diff not found"})
+		return
+	}
+	in, err := s.store.GetExecutionInput(request.Context(), taskID, attemptID)
+	if errors.Is(err, store.ErrExecutionProtocolNotFound) || (err == nil && (in.Revision < 1 || in.CustodyReference == "")) {
+		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "custody diff not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "load custody metadata failed"})
+		return
+	}
+	diff, err := s.custody.ReadDiff(request.Context(), in.Spec, in.Binding, in.Revision, 64<<10)
+	if err != nil {
+		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "custody diff not found"})
+		return
+	}
+	writeJSON(writer, http.StatusOK, attemptDiffResponse{
+		TaskID:           taskID,
+		AttemptID:        attemptID,
+		CustodyReference: in.CustodyReference,
+		Branch:           diff.Branch,
+		BaseCommit:       diff.BaseCommit,
+		CommitSHA:        diff.CommitSHA,
+		Stat:             diff.Stat,
+		Diff:             diff.Diff,
+		Truncated:        diff.Truncated,
+	})
 }
 
 func (s *Server) listAttempts(writer http.ResponseWriter, request *http.Request) {
