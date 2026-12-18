@@ -83,6 +83,7 @@ func (s *Store) CreateTask(ctx context.Context, task domain.Task) (domain.Task, 
 	if _, err := tx.ExecContext(ctx, "INSERT INTO task_events(id, task_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?)", task.ID+":received", task.ID, "task.received", "{}", now); err != nil {
 		return domain.Task{}, false, fmt.Errorf("record task event: %w", err)
 	}
+	task.CreatedAt = now
 	if err := finish(true); err != nil {
 		return domain.Task{}, false, fmt.Errorf("commit task creation: %w", err)
 	}
@@ -121,7 +122,7 @@ func (s *Store) GetTaskByIdempotencyKey(ctx context.Context, idempotencyKey stri
 }
 
 func (s *Store) ListTasks(ctx context.Context) ([]domain.Task, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT t.id, t.repository_id, t.base_ref, t.objective, t.execution_class, t.state, COALESCE(o.owner_principal, '') FROM tasks t LEFT JOIN task_ownership o ON o.task_id = t.id ORDER BY t.created_at, t.id")
+	rows, err := s.db.QueryContext(ctx, "SELECT t.id, t.repository_id, t.base_ref, t.objective, t.execution_class, t.state, t.created_at, COALESCE(i.idempotency_key, ''), COALESCE(o.owner_principal, '') FROM tasks t LEFT JOIN task_intake i ON i.task_id = t.id LEFT JOIN task_ownership o ON o.task_id = t.id ORDER BY t.created_at, t.id")
 	if err != nil {
 		return nil, fmt.Errorf("list tasks: %w", err)
 	}
@@ -131,7 +132,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]domain.Task, error) {
 	for rows.Next() {
 		var task domain.Task
 		var executionClass, state string
-		if err := rows.Scan(&task.ID, &task.Repository, &task.BaseRef, &task.Objective, &executionClass, &state, &task.OwnerPrincipal); err != nil {
+		if err := rows.Scan(&task.ID, &task.Repository, &task.BaseRef, &task.Objective, &executionClass, &state, &task.CreatedAt, &task.IdempotencyKey, &task.OwnerPrincipal); err != nil {
 			return nil, fmt.Errorf("scan task: %w", err)
 		}
 		task.ExecutionClass = domain.ExecutionClass(executionClass)
@@ -283,7 +284,7 @@ func getTask(ctx context.Context, queryer interface {
 	var task domain.Task
 	var executionClass string
 	var state string
-	err := queryer.QueryRowContext(ctx, "SELECT t.id, t.repository_id, t.base_ref, t.objective, t.execution_class, t.state, COALESCE(o.owner_principal, '') FROM tasks t LEFT JOIN task_ownership o ON o.task_id = t.id WHERE t.id = ?", id).Scan(&task.ID, &task.Repository, &task.BaseRef, &task.Objective, &executionClass, &state, &task.OwnerPrincipal)
+	err := queryer.QueryRowContext(ctx, "SELECT t.id, t.repository_id, t.base_ref, t.objective, t.execution_class, t.state, t.created_at, COALESCE(i.idempotency_key, ''), COALESCE(o.owner_principal, '') FROM tasks t LEFT JOIN task_intake i ON i.task_id = t.id LEFT JOIN task_ownership o ON o.task_id = t.id WHERE t.id = ?", id).Scan(&task.ID, &task.Repository, &task.BaseRef, &task.Objective, &executionClass, &state, &task.CreatedAt, &task.IdempotencyKey, &task.OwnerPrincipal)
 	if err != nil {
 		return domain.Task{}, fmt.Errorf("load task %q: %w", id, err)
 	}

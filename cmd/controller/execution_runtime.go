@@ -19,6 +19,7 @@ import (
 	"github.com/WilliamLi0623/agent-homelab/internal/repositorysource"
 	"github.com/WilliamLi0623/agent-homelab/internal/workerartifact"
 	"github.com/WilliamLi0623/agent-homelab/internal/workercontrol"
+	"github.com/WilliamLi0623/agent-homelab/internal/workflowcontract"
 )
 
 var errExecutionConfiguration = errors.New("invalid private Controller execution configuration")
@@ -57,11 +58,12 @@ type workerDeployment struct {
 }
 
 type preparedExecution struct {
-	keyID           string
-	signer          *workercontrol.Signer
-	resolver        *repositorysource.Resolver
-	objects         *controllercustody.Store
-	archivalForTest bool // Only explicit in-process test dependencies set this.
+	keyID             string
+	signer            *workercontrol.Signer
+	resolver          *repositorysource.Resolver
+	objects           *controllercustody.Store
+	workflowAllowlist *workflowcontract.Allowlist
+	archivalForTest   bool // Only explicit in-process test dependencies set this.
 }
 
 type controllerAssemblyOptions struct {
@@ -156,7 +158,29 @@ func loadPreparedExecution(path, databasePath string, config *environmentConfig,
 	config.Kubernetes.WorkerPolicySecretKey = settings.Worker.PolicySecretKey
 	config.Kubernetes.WorkerResultAuthorName = settings.Worker.AuthorName
 	config.Kubernetes.WorkerResultAuthorEmail = settings.Worker.AuthorEmail
-	return &preparedExecution{keyID: settings.KeyID, signer: signer, objects: objects, resolver: resolver}, nil
+	var workflowAllowlist *workflowcontract.Allowlist
+	if allowlistPath := strings.TrimSpace(os.Getenv("CODEX_WORKFLOW_ALLOWLIST_FILE")); allowlistPath != "" {
+		if !canonicalExecutionPath(allowlistPath) {
+			return nil, executionRefusal("CODEX_WORKFLOW_ALLOWLIST_FILE must be an absolute clean path")
+		}
+		if containsExecutionPath(settings.CustodyRoot, allowlistPath) || containsExecutionPath(source.ScratchRoot, allowlistPath) {
+			return nil, executionRefusal("workflow allowlist file inside custody or scratch root")
+		}
+		raw, readErr := workerartifact.ReadOwnedFile(allowlistPath, ownerUID, 64<<10)
+		if readErr != nil {
+			return nil, executionRefusal("workflow allowlist file: " + ownedFileRefusalReason(allowlistPath, ownerUID, 64<<10))
+		}
+		defer clear(raw)
+		if jsonstrict.Check(raw) != nil {
+			return nil, executionRefusal("workflow allowlist: not strict JSON")
+		}
+		parsed, parseErr := workflowcontract.ParseAllowlist(raw)
+		if parseErr != nil {
+			return nil, executionRefusal("workflow allowlist: invalid policy")
+		}
+		workflowAllowlist = &parsed
+	}
+	return &preparedExecution{keyID: settings.KeyID, signer: signer, objects: objects, resolver: resolver, workflowAllowlist: workflowAllowlist}, nil
 }
 
 // readExecutionJSON reads one owned configuration file and decodes it

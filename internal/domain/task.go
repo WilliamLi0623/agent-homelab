@@ -36,6 +36,7 @@ type Task struct {
 	OwnerPrincipal string
 	ExecutionClass ExecutionClass
 	State          TaskState
+	CreatedAt      string
 }
 
 func NewTask(id, repository, baseRef, objective, idempotencyKey string) Task {

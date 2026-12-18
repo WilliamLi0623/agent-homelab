@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -57,6 +58,7 @@ type KubernetesConfig struct {
 	EphemeralStorageLimit   string
 	ActiveDeadlineSeconds   int64
 	HardenedPodSecurity     bool
+	RuntimeClassName        string
 	ToolchainHostPath       string
 	ToolchainPaths          []string
 	HTTPClient              *http.Client
@@ -120,6 +122,11 @@ func (c KubernetesConfig) ValidateConfig() error {
 	if err := validateToolchainConfig(c.ToolchainHostPath, c.ToolchainPaths); err != nil {
 		return err
 	}
+	if c.RuntimeClassName != "" {
+		if len(c.RuntimeClassName) > 253 || !labelPrefixPattern.MatchString(c.RuntimeClassName) {
+			return fmt.Errorf("invalid Kubernetes RuntimeClassName %q", c.RuntimeClassName)
+		}
+	}
 	if c.QueueName == "" {
 		if c.CPURequest != "" || c.MemoryRequest != "" || c.CPULimit != "" || c.MemoryLimit != "" {
 			return errors.New("Kubernetes resource requests and limits require a Kueue queue")
@@ -164,6 +171,30 @@ func validateToolchainConfig(hostPath string, paths []string) error {
 		}
 	}
 	return nil
+}
+
+// ToolchainNames extracts sorted, unique toolchain directory names (first path
+// segment strictly under /opt/codex-toolchains/) without exposing host paths.
+func ToolchainNames(paths []string) []string {
+	seen := make(map[string]struct{})
+	var names []string
+	for _, entry := range paths {
+		clean := path.Clean(entry)
+		if !strings.HasPrefix(clean, "/opt/codex-toolchains/") {
+			continue
+		}
+		rest := strings.TrimPrefix(clean, "/opt/codex-toolchains/")
+		name, _, _ := strings.Cut(rest, "/")
+		if name == "" || name == "." || name == ".." {
+			continue
+		}
+		if _, ok := seen[name]; !ok {
+			seen[name] = struct{}{}
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 var dnsInvalid = regexp.MustCompile(`[^a-z0-9-]+`)
@@ -435,11 +466,14 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 			"seccompProfile": map[string]any{"type": "RuntimeDefault"},
 		}
 	}
+	if r.config.RuntimeClassName != "" {
+		podSpec["runtimeClassName"] = r.config.RuntimeClassName
+	}
 	if request.Protocol != nil {
 		podSpec["volumes"] = append(podSpec["volumes"].([]any), map[string]any{"name": "worker-repository-policy", "secret": map[string]any{"secretName": r.config.WorkerPolicySecretName, "defaultMode": 0600, "items": []any{map[string]any{"key": r.config.WorkerPolicySecretKey, "path": "policy.json", "mode": 0600}}}})
 	}
 	if r.config.ToolchainHostPath != "" {
-		podSpec["volumes"] = append(podSpec["volumes"].([]any), map[string]any{"name": "codex-toolchains", "hostPath": map[string]any{"path": r.config.ToolchainHostPath, "type": "DirectoryOrCreate"}})
+		podSpec["volumes"] = append(podSpec["volumes"].([]any), map[string]any{"name": "codex-toolchains", "hostPath": map[string]any{"path": r.config.ToolchainHostPath, "type": "Directory"}})
 	}
 	if request.NodeName != "" {
 		podSpec["nodeName"] = request.NodeName

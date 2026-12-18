@@ -58,13 +58,13 @@ var toolAnnotations = map[string]ToolAnnotations{
 	"list_tasks":                  {ReadOnlyHint: true, IdempotentHint: true},
 	"list_task_attempts":          {ReadOnlyHint: true, IdempotentHint: true},
 	"get_task_events":             {ReadOnlyHint: true, IdempotentHint: true},
-	"submit_task":     {IdempotentHint: true},
-	"continue_task":   {IdempotentHint: true},
-	"send_message":    {},
-	"cancel_task":     {DestructiveHint: true, IdempotentHint: true, OpenWorldHint: true},
-	"retry_task":      {},
-	"start_attempt":   {},
-	"dispatch_task":   {},
+	"submit_task":                 {IdempotentHint: true},
+	"continue_task":               {IdempotentHint: true},
+	"send_message":                {},
+	"cancel_task":                 {DestructiveHint: true, IdempotentHint: true, OpenWorldHint: true},
+	"retry_task":                  {},
+	"start_attempt":               {},
+	"dispatch_task":               {},
 }
 
 type Task struct {
@@ -74,6 +74,8 @@ type Task struct {
 	Objective      string `json:"objective"`
 	ExecutionClass string `json:"execution_class"`
 	State          string `json:"state"`
+	CreatedAt      string `json:"created_at,omitempty"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 type Attempt struct {
@@ -540,7 +542,16 @@ func empty(values ...string) bool {
 }
 
 func taskView(task domain.Task) Task {
-	return Task{ID: task.ID, Repository: task.Repository, BaseRef: task.BaseRef, Objective: task.Objective, ExecutionClass: string(task.ExecutionClass), State: string(task.State)}
+	return Task{
+		ID:             task.ID,
+		Repository:     task.Repository,
+		BaseRef:        task.BaseRef,
+		Objective:      task.Objective,
+		ExecutionClass: string(task.ExecutionClass),
+		State:          string(task.State),
+		CreatedAt:      task.CreatedAt,
+		IdempotencyKey: task.IdempotencyKey,
+	}
 }
 
 func attemptView(attempt domain.Attempt) Attempt {

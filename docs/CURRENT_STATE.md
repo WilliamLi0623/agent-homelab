@@ -1,5 +1,14 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-12-18 (Phase 1–3 Evolution: Console UX, Workflow Contracts, Write-back, Observability & Tightening)
+
+- **Phase 1 — Read-only Task Console UX overhaul (PR #274, `0275304`)**:
+  Aligned frontend SSE subscriptions with Controller uppercase/lowercase events + `controller.error` handling, switched task list to newest-first with 15s visibility-aware polling and `#task=`/`repo`/`state`/`q` hash deep-linking, added client-side multi-repo filtering, dark-mode state tokens (`color-scheme: dark`), file-collapsible/line-styled diff preview, and read-only `codex-publish` operator handoff card across all 5 locales.
+- **Phase 2 — `WORKFLOW.md` contracts, metadata, `codex-publish` write-back & SSE fixes**:
+  Added `internal/workflowcontract` (`Parse`, `ParseAllowlist`, `Resolve`, `ReadFromBareRepo` bounded to pinned bare mirrors) wired via `CODEX_WORKFLOW_ALLOWLIST_FILE` and `Server.EnableWorkflowContracts`; added `created_at` and `idempotency_key` to `taskResponse` and MCP `taskView`; added SQLite migration 27 (`git_refs.pull_request_url`), `Store.RecordGitPublication`, `codex-publish` write-back on `--confirm`, and `attemptDiffResponse.{remote_state, pull_request_url}`; added 15s SSE `: ping` heartbeats and uppercase terminal detection in `isTerminalEvent`; reconciled legacy `AGENTS.md` Hermes-unconnected wording with active D40 TLS MCP status.
+- **Phase 3 — Whitelisted route/toolchain summaries, `hostPath: Directory`, & `RuntimeClassName`**:
+  Exposed whitelisted `attemptResponse.route` (`mode`, `generation`, `provider`, `model`, `reasoning_effort`, zero credentials/URLs) and `/v1/status` `toolchains` names (`k3s.ToolchainNames`), tightened worker `hostPath` volume `type` to `Directory`, added optional `KUBERNETES_RUNTIME_CLASS_NAME`, and surfaced read-only toolchains, frozen routes, and published PR links in `ui/`.
+
 ## Checkpoint: 2026-12-18 (Dual-tier worker routing, gpt-6.3-astra medium upgrade, and read-only host toolchains)
 
 - **OpenAI default & Hermes planner upgrade (`gpt-6.3-astra`, `medium`)**:

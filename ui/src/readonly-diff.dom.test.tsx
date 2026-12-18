@@ -21,12 +21,18 @@ describe("read-only console, handoff card, and custody diff preview", () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal("navigator", { clipboard: { writeText } });
     const queue = installBrowserFakes();
-    const task = { id: "task-ro-1", repository: "owner/repo", base_ref: "main", objective: "Inspect completed run", execution_class: "dedicated-lxc", state: "SUCCEEDED" };
-    const attempt = { id: "att-1", number: 1, model_profile: "worker-strong", state: "COMPLETED" };
+    const task = { id: "task-ro-1", repository: "owner/repo", base_ref: "main", objective: "Inspect completed run", execution_class: "dedicated-lxc", state: "SUCCEEDED", idempotency_key: "card-attempt-42" };
+    const attempt = {
+      id: "att-1",
+      number: 1,
+      model_profile: "worker-strong",
+      state: "COMPLETED",
+      route: { mode: "fixed_spark", generation: 1, provider: "cch", model: "muse-spark-1.3-contributor", reasoning_effort: "xhigh" },
+    };
 
     const { container } = render(<App />);
     await flush();
-    queue.reply("GET", "/ui/api/status", { controller: "ok", tasks: 1, intake_paused: false, read_only: true });
+    queue.reply("GET", "/ui/api/status", { controller: "ok", tasks: 1, intake_paused: false, read_only: true, toolchains: ["dart-sdk"] });
     queue.reply("GET", "/ui/api/tasks", { tasks: [task] });
     await flush();
     queue.reply("GET", "/ui/api/tasks/task-ro-1", { task });
@@ -44,6 +50,8 @@ describe("read-only console, handoff card, and custody diff preview", () => {
       stat: " main.go | 2 +-",
       diff: "diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n@@ -1 +1 @@\n-old\n+ok",
       truncated: true,
+      remote_state: "PR_READY",
+      pull_request_url: "https://github.com/WilliamLi0623/agent-homelab/pull/999",
     });
     await flush();
 
@@ -53,6 +61,10 @@ describe("read-only console, handoff card, and custody diff preview", () => {
     expect(document.body.textContent).toContain("Read-only mode:");
     expect(document.body.textContent).toContain("lc-deadbeef");
     expect(document.body.textContent).toContain("refs/heads/codex/task-ro-1/att-1");
+    expect(document.body.textContent).toContain("dart-sdk");
+    expect(document.body.textContent).toContain("muse-spark-1.3-contributor");
+    expect(document.body.textContent).toContain("PR_READY");
+    expect(screen.getByRole("link", { name: "https://github.com/WilliamLi0623/agent-homelab/pull/999" })).toBeTruthy();
     expect(container.querySelector(".profile-badge--strong")?.textContent).toContain("worker-strong");
 
     // Truncated notice appears above the diff view, zero inline styles are present.

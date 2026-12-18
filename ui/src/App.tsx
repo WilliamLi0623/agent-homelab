@@ -60,6 +60,7 @@ function TaskConsole() {
   const [createdMessage, setCreatedMessage] = useState<Message>();
   const [readOnly, setReadOnly] = useState<boolean | undefined>(undefined);
   const [intakePaused, setIntakePaused] = useState(false);
+  const [toolchains, setToolchains] = useState<string[]>([]);
   const submission = useRef<SubmissionIntent | undefined>(undefined);
   const hasLoadedTasks = useRef(false);
 
@@ -84,6 +85,7 @@ function TaskConsole() {
         if (!active) return;
         setReadOnly(Boolean(status.read_only));
         setIntakePaused(Boolean(status.intake_paused));
+        setToolchains(Array.isArray(status.toolchains) ? status.toolchains : []);
       })
       .catch(() => undefined);
     loadTaskList(true)
@@ -177,7 +179,7 @@ function TaskConsole() {
     return tasks.filter((task) => {
       if (repoFilter && task.repository !== repoFilter) return false;
       if (!matchesStateGroup(task.state, stateFilter)) return false;
-      if (query && !task.objective.toLowerCase().includes(query) && !task.repository.toLowerCase().includes(query) && !task.id.toLowerCase().includes(query)) return false;
+      if (query && !task.objective.toLowerCase().includes(query) && !task.repository.toLowerCase().includes(query) && !task.id.toLowerCase().includes(query) && !(task.idempotency_key?.toLowerCase().includes(query))) return false;
       return true;
     });
   }, [tasks, repoFilter, stateFilter, searchQuery]);
@@ -196,6 +198,7 @@ function TaskConsole() {
           {readOnly === false && <button type="button" className="nav-link" onClick={() => scrollToSection("new-task")}>{t("console.newTask")}</button>}
         </nav>
         {intakePaused && <span className="intake-paused">{t("console.intakePaused")}</span>}
+        {toolchains.length > 0 && <span className="toolchains-badge mono" title={t("console.toolchains")}>{t("console.toolchainsList", { names: toolchains.join(", ") })}</span>}
         <span className="connection-status" aria-label={t("console.connection.label")}>{effectiveReadOnly ? t("console.connection.readOnly") : t("console.connection.private")}</span>
         <LanguageSwitcher />
       </header>
