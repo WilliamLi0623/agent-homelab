@@ -1,3 +1,5 @@
+**English** · [简体中文](CONTRIBUTING.zh-CN.md) · [繁體中文](CONTRIBUTING.zh-TW.md) · [日本語](CONTRIBUTING.ja.md) · [한국어](CONTRIBUTING.ko.md)
+
 # Contributing
 
 Agent Homelab is an experimental, single-maintainer project. Issues and pull requests
@@ -12,7 +14,9 @@ profile or deployment wrapper. The [source bootstrap guide](docs/development/boo
 lists the prerequisites. A source pass does not prove live enforcement, authenticated
 tool use, account isolation or installation readiness.
 
-## Contributing from a fork
+#**English** · [简体中文](CONTRIBUTING.zh-CN.md) · [繁體中文](CONTRIBUTING.zh-TW.md) · [日本語](CONTRIBUTING.ja.md) · [한국어](CONTRIBUTING.ko.md)
+
+# Contributing from a fork
 
 1. Fork the repository and create a topic branch from `main`.
 2. For behavior changes, add a failing regression test first, then the fix. Run
