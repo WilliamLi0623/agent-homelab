@@ -1,0 +1,27 @@
+# Example Prometheus Alertmanager configuration for Agent Homelab Telegram alerts.
+# Copy to /etc/prometheus/alertmanager.yml (root:prometheus, mode 0640), store
+# your Bot token in /etc/prometheus/alertmanager-telegram.token (mode 0640,
+# outside Git), and replace chat_id with your numeric Telegram user/group ID.
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: telegram-homelab
+  group_by: ['alertname', 'severity']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+
+receivers:
+  - name: telegram-homelab
+    telegram_configs:
+      - bot_token_file: /etc/prometheus/alertmanager-telegram.token
+        chat_id: 123456789
+        parse_mode: HTML
+        send_resolved: true
+        message: |
+          {{ if eq .Status "firing" }}<b>[FIRING]</b>{{ else }}<b>[RESOLVED]</b>{{ end }} {{ .CommonLabels.alertname }} ({{ .CommonLabels.severity | default "info" }})
+          {{ range .Alerts }}
+          • <b>Summary:</b> {{ .Annotations.summary }}
+          {{ if .Annotations.description }}• <b>Detail:</b> {{ .Annotations.description }}{{ end }}
+          {{ end }}
