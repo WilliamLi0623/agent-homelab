@@ -7,6 +7,7 @@ CONTROLLER_CTID="210"
 HERMES_CTID="231"
 K3S_HOST="ubuntu@192.0.2.20"
 K3S_IDENTITY=""
+K3S_VMID=""
 QUOTA_WARN_PERCENT="80"
 
 usage() {
@@ -18,6 +19,7 @@ Options:
   --hermes-ctid CTID      Proxmox LXC ID for Hermes Ops (default: 231)
   --k3s-host USER@IP      SSH target for KVM K3s worker VM (default: ubuntu@192.0.2.20)
   --ssh-key PATH          Optional SSH private key path for K3s VM
+  --k3s-vmid VMID         Proxmox VMID for KVM K3s worker VM (uses qm guest exec instead of SSH)
   --quota-warn-pct N      Warn if custody usage reaches N percent (default: 80)
   -h, --help              Show this help
 EOF
@@ -29,6 +31,7 @@ while [ $# -gt 0 ]; do
     --hermes-ctid) HERMES_CTID="${2:?}"; shift 2 ;;
     --k3s-host) K3S_HOST="${2:?}"; shift 2 ;;
     --ssh-key) K3S_IDENTITY="${2:?}"; shift 2 ;;
+    --k3s-vmid) K3S_VMID="${2:?}"; shift 2 ;;
     --quota-warn-pct) QUOTA_WARN_PERCENT="${2:?}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -75,13 +78,33 @@ for unit in $(systemctl list-unit-files "hermes*.service" "cloudflared-hermes.se
 done
 '
 
-echo "=== K3s VM (${K3S_HOST}) ==="
-SSH_OPTS=(-o BatchMode=yes)
-if [ -n "$K3S_IDENTITY" ]; then
-  SSH_OPTS+=(-i "$K3S_IDENTITY")
-fi
-ssh "${SSH_OPTS[@]}" "$K3S_HOST" 'set -euo pipefail
+K3S_CHECK_CMD=$(cat <<'K3SEOF'
+set -euo pipefail
 sudo k3s kubectl get nodes -o wide
-sudo k3s kubectl get clusterqueue codex -o jsonpath="kueue_admitted={.status.admittedWorkloads} pending={.status.pendingWorkloads} reserving={.status.reservingWorkloads}{\"\n\"}"
+sudo k3s kubectl get clusterqueue codex -o jsonpath='kueue_admitted={.status.admittedWorkloads} pending={.status.pendingWorkloads} reserving={.status.reservingWorkloads}{"\n"}'
 sudo k3s kubectl -n codex get jobs,pods,workloads -o name
-'
+K3SEOF
+)
+
+if [ -n "$K3S_VMID" ]; then
+  echo "=== K3s VM (VMID ${K3S_VMID}) ==="
+  QM_OUT="$(qm guest exec "$K3S_VMID" -- bash -c "$K3S_CHECK_CMD")"
+  python3 - "$QM_OUT" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+out = d.get("out-data", "")
+err = d.get("err-data", "")
+if out:
+    sys.stdout.write(out)
+if err:
+    sys.stderr.write(err)
+sys.exit(int(d.get("exitcode", 1)))
+PY
+else
+  echo "=== K3s VM (${K3S_HOST}) ==="
+  SSH_OPTS=(-o BatchMode=yes)
+  if [ -n "$K3S_IDENTITY" ]; then
+    SSH_OPTS+=(-i "$K3S_IDENTITY")
+  fi
+  ssh "${SSH_OPTS[@]}" "$K3S_HOST" "$K3S_CHECK_CMD"
+fi
