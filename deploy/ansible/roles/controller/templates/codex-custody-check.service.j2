@@ -4,8 +4,12 @@ After={{ homelab_controller_unit }}.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/codex-custody --db /var/lib/codex-controller/controller.sqlite --execution-config /etc/codex-controller/execution.json --max-usage-pct {{ homelab_custody_check_max_usage_pct }} --check-invariants
+ExecStart=/usr/local/bin/codex-custody --db /var/lib/codex-controller/controller.sqlite --execution-config /etc/codex-controller/execution.json --max-usage-pct {{ homelab_custody_check_max_usage_pct }} --check-invariants{% if homelab_custody_prom_out | length > 0 %} --prom-out {{ homelab_custody_prom_out }}{% endif %}
+
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ReadOnlyPaths=/var/lib/codex-controller
+{% if homelab_custody_prom_out | length > 0 %}
+ReadWritePaths={{ homelab_custody_prom_out | dirname }}
+{% endif %}
