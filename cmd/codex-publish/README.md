@@ -5,7 +5,7 @@
 ## Guarantees
 
 - **Dry-run by default (`--confirm=false`)**: reads Controller SQLite state, verifies task `SUCCEEDED` and attempt `COMPLETED`, validates the sealed execution input, checks `git_refs`, runs `controllercustody.Store.Read` + `ReadDiff`, verifies the result commit inside custody `repo.git`, and emits JSON without touching GitHub or remote git.
-- **Explicit publication (`--confirm`)**: pushes `<commit_sha>:refs/heads/<branch>` from verified custody `repo.git` over HTTPS (`http.followRedirects=false`, ephemeral `GIT_CONFIG_COUNT` header, never persisted to git config or CLI args) and opens or reuses a PR via `publication.Publisher`.
+- **Explicit publication (`--confirm`)**: pushes `<commit_sha>:refs/heads/<branch>` from verified custody `repo.git` over HTTPS (`http.followRedirects=false`, ephemeral `GIT_CONFIG_COUNT` header, never persisted to git config or CLI args) and opens (optionally `--draft`) or reuses a PR via `publication.Publisher`.
 - **Reconciliation (`--confirm --reconcile`)**: checks or creates the PR for an already-pushed branch without invoking `git push`.
 
 ## Example

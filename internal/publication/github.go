@@ -21,6 +21,7 @@ type GitHubClient struct {
 	BaseURL string
 	Token   string
 	HTTP    HTTPDoer
+	Draft   bool
 }
 
 func (c GitHubClient) FindOpenPullRequest(ctx context.Context, repository, headBranch, baseBranch string) (PullRequest, bool, error) {
@@ -47,7 +48,10 @@ func (c GitHubClient) CreatePullRequest(ctx context.Context, repository, headBra
 	if !validRepository(repository) || !validBranch(headBranch) || !validBranch(baseBranch) || strings.TrimSpace(title) == "" {
 		return PullRequest{}, fmt.Errorf("invalid github repository, branch, or title")
 	}
-	payload := map[string]string{"head": headBranch, "base": baseBranch, "title": title, "body": body}
+	payload := map[string]any{"head": headBranch, "base": baseBranch, "title": title, "body": body}
+	if c.Draft {
+		payload["draft"] = true
+	}
 	var pr githubPullRequest
 	if err := c.request(ctx, http.MethodPost, "/repos/"+repository+"/pulls", payload, &pr); err != nil {
 		return PullRequest{}, err
