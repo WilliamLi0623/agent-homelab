@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Read-only infrastructure health check run from the Proxmox host covering the
+# Controller LXC, Hermes LXC, and KVM K3s worker VM.
+set -euo pipefail
+
+CONTROLLER_CTID="210"
+HERMES_CTID="231"
+K3S_HOST="ubuntu@192.0.2.20"
+K3S_IDENTITY=""
+QUOTA_WARN_PERCENT="80"
+
+usage() {
+  cat <<'EOF'
+Usage: homelab-healthcheck.sh [options]
+
+Options:
+  --controller-ctid CTID  Proxmox LXC ID for Controller (default: 210)
+  --hermes-ctid CTID      Proxmox LXC ID for Hermes Ops (default: 231)
+  --k3s-host USER@IP      SSH target for KVM K3s worker VM (default: ubuntu@192.0.2.20)
+  --ssh-key PATH          Optional SSH private key path for K3s VM
+  --quota-warn-pct N      Warn if custody usage reaches N percent (default: 80)
+  -h, --help              Show this help
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --controller-ctid) CONTROLLER_CTID="${2:?}"; shift 2 ;;
+    --hermes-ctid) HERMES_CTID="${2:?}"; shift 2 ;;
+    --k3s-host) K3S_HOST="${2:?}"; shift 2 ;;
+    --ssh-key) K3S_IDENTITY="${2:?}"; shift 2 ;;
+    --quota-warn-pct) QUOTA_WARN_PERCENT="${2:?}"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+echo "=== Controller LXC ${CONTROLLER_CTID} ==="
+pct exec "$CONTROLLER_CTID" -- bash -s -- "$QUOTA_WARN_PERCENT" <<'EOF'
+set -euo pipefail
+WARN_PCT="$1"
+for unit in codex-controller-v3 codex-mcp-gateway codex-task-ui-bff; do
+  printf '%s=%s\n' "$unit" "$(systemctl is-active "$unit")"
+done
+sqlite3 /var/lib/codex-controller/controller.sqlite "
+SELECT 'capacity_nodes', count(*) FROM capacity_nodes;
+SELECT 'unknown_attempts', count(*) FROM task_attempts WHERE state='UNKNOWN';
+SELECT 'open_release', count(*) FROM release_progress WHERE state!='COMPLETED';
+"
+if [ -x /usr/local/bin/codex-custody ]; then
+  CUSTODY_JSON="$(/usr/local/bin/codex-custody --db /var/lib/codex-controller/controller.sqlite --execution-config /etc/codex-controller/revival-20261110/execution.json)"
+  python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+warn = float(sys.argv[2])
+print(f"custody_keys={d[\"total_keys\"]} settled={d[\"settled_keys\"]} live={d[\"live_keys\"]} used_bytes={d[\"total_bytes\"]} usage_pct={d[\"usage_percent\"]}%")
+if d["usage_percent"] >= warn:
+    print(f"WARNING: custody usage {d[\"usage_percent\"]}% >= {warn}%", file=sys.stderr)
+    sys.exit(1)
+' "$CUSTODY_JSON" "$WARN_PCT"
+fi
+EOF
+
+echo "=== Hermes LXC ${HERMES_CTID} ==="
+pct exec "$HERMES_CTID" -- bash -lc '
+for unit in $(systemctl list-unit-files "hermes*.service" "cloudflared-hermes.service" --no-legend | awk "{print \$1}" | sort -u); do
+  printf "%s=%s\n" "${unit%.service}" "$(systemctl is-active "$unit" || true)"
+done
+'
+
+echo "=== K3s VM (${K3S_HOST}) ==="
+SSH_OPTS=(-o BatchMode=yes)
+if [ -n "$K3S_IDENTITY" ]; then
+  SSH_OPTS+=(-i "$K3S_IDENTITY")
+fi
+ssh "${SSH_OPTS[@]}" "$K3S_HOST" 'set -euo pipefail
+sudo k3s kubectl get nodes -o wide
+sudo k3s kubectl get clusterqueue codex -o jsonpath="kueue_admitted={.status.admittedWorkloads} pending={.status.pendingWorkloads} reserving={.status.reservingWorkloads}{\"\n\"}"
+sudo k3s kubectl -n codex get jobs,pods,workloads -o name
+'
