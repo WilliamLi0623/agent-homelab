@@ -13,12 +13,14 @@ CONTROLLER_CTID="210"
 BUILD_CTID="230"
 K3S_HOST="ubuntu@192.0.2.20"
 K3S_IDENTITY=""
+K3S_VMID=""
 PVE_BIND_IP="192.0.2.10"
 SERVE_PORT="18899"
 GIT_VERSION="2.56.1"
 POLICY_FILE=""
 ADD_REPO=""
 ADD_REPO_LOCATION=""
+EXTRA_BUNDLES=()
 DRY_RUN=0
 
 usage() {
@@ -33,13 +35,15 @@ Options:
   --out-dir DIR            Directory for output archive & manifest metadata
   --controller-ctid CTID   Proxmox LXC ID for Controller (default: 210)
   --build-ctid CTID        Proxmox LXC ID for build guest (default: 230)
-  --k3s-host USER@IP       SSH target for KVM K3s worker VM (default: ubuntu@192.0.2.20)
-  --ssh-key PATH           Optional SSH private key path for K3s VM
-  --pve-bind-ip IP         Proxmox vmbr0 IP used to stream OCI archive (default: 192.0.2.10)
-  --serve-port PORT        Ephemeral HTTP port on PVE host (default: 18899)
-  --add-repo OWNER/REPO    Optional second repository slug to register in --policy-file
-  --add-repo-location DIR  Bare mirror path on host/worker for --add-repo
-  --policy-file PATH       Repository policy JSON path updated when --add-repo is set
+  --k3s-host USER@IP               SSH target for KVM K3s worker VM (default: ubuntu@192.0.2.20)
+  --ssh-key PATH                   Optional SSH private key path for K3s VM
+  --k3s-vmid VMID                  Proxmox VMID for KVM K3s worker VM (uses qm guest exec)
+  --pve-bind-ip IP                 Proxmox vmbr0 IP used to stream OCI archive (default: 192.0.2.10)
+  --serve-port PORT                Ephemeral HTTP port on PVE host (default: 18899)
+  --add-repo OWNER/REPO            Optional second repository slug to register in --policy-file
+  --add-repo-location DIR          Bare mirror path on host/worker for --add-repo
+  --policy-file PATH               Repository policy JSON path updated when --add-repo is set
+  --extra-bundle SLUG=DIR=BUNDLE   Repeatable extra repo mirror bundle to embed & self-test
   --dry-run                Validate prerequisites and inputs without modifying guests
   -h, --help               Show this help
 EOF
@@ -56,11 +60,13 @@ while [ $# -gt 0 ]; do
     --build-ctid) BUILD_CTID="${2:?}"; shift 2 ;;
     --k3s-host) K3S_HOST="${2:?}"; shift 2 ;;
     --ssh-key) K3S_IDENTITY="${2:?}"; shift 2 ;;
+    --k3s-vmid) K3S_VMID="${2:?}"; shift 2 ;;
     --pve-bind-ip) PVE_BIND_IP="${2:?}"; shift 2 ;;
     --serve-port) SERVE_PORT="${2:?}"; shift 2 ;;
     --add-repo) ADD_REPO="${2:?}"; shift 2 ;;
     --add-repo-location) ADD_REPO_LOCATION="${2:?}"; shift 2 ;;
     --policy-file) POLICY_FILE="${2:?}"; shift 2 ;;
+    --extra-bundle) EXTRA_BUNDLES+=("${2:?}"); shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -132,10 +138,43 @@ cleanup() {
 }
 trap cleanup EXIT
 
+pct exec "$BUILD_CTID" -- mkdir -p "$WORK_DIR"
 pct push "$BUILD_CTID" "$BUNDLE_PATH" "${WORK_DIR}/main.bundle" --perms 0644
 pct push "$BUILD_CTID" "${BASE_DIR}/base-image.tar" "${WORK_DIR}/base-image.tar" --perms 0644
 pct push "$BUILD_CTID" "${BASE_DIR}/git-layer.tar" "${WORK_DIR}/git-layer.tar" --perms 0644
 pct push "$BUILD_CTID" "${BASE_DIR}/worker-repository-policy.json" "${WORK_DIR}/policy.json" --user 0 --group 0 --perms 0600
+
+EXTRA_SPEC_FILE="/tmp/workerimg-extra-$$.list"
+: > "$EXTRA_SPEC_FILE"
+EXTRA_IDX=0
+for spec in "${EXTRA_BUNDLES[@]}"; do
+  EXTRA_IDX=$((EXTRA_IDX + 1))
+  E_SLUG="${spec%%=*}"
+  E_REST="${spec#*=}"
+  E_DIR="${E_REST%%=*}"
+  E_BUNDLE="${E_REST#*=}"
+  if [ -z "$E_SLUG" ] || [ -z "$E_DIR" ] || [ ! -r "$E_BUNDLE" ]; then
+    echo "invalid --extra-bundle: $spec" >&2
+    exit 2
+  fi
+  pct push "$BUILD_CTID" "$E_BUNDLE" "${WORK_DIR}/extra-${EXTRA_IDX}.bundle" --perms 0644
+  printf '%s\t%s\t%s\n' "$E_SLUG" "$E_DIR" "${WORK_DIR}/extra-${EXTRA_IDX}.bundle" >> "$EXTRA_SPEC_FILE"
+  pct push "$CONTROLLER_CTID" "$E_BUNDLE" "/tmp/refresh-extra-${EXTRA_IDX}-$$.bundle" --perms 0644
+  pct exec "$CONTROLLER_CTID" -- bash -s -- "/tmp/refresh-extra-${EXTRA_IDX}-$$.bundle" "/opt/codex-repositories/${E_DIR}" "$REF_NAME" <<'ECMD'
+set -euo pipefail
+BUNDLE="$1"; DEST="$2"; REF="$3"
+if [ ! -d "$DEST" ]; then
+  git clone --bare "$BUNDLE" "$DEST"
+  chmod 0700 "$DEST"
+  rm -rf "$DEST/hooks"
+else
+  git -C "$DEST" fetch "$BUNDLE" "${REF}:${REF}"
+fi
+rm -f "$BUNDLE"
+ECMD
+done
+pct push "$BUILD_CTID" "$EXTRA_SPEC_FILE" "${WORK_DIR}/extra.list" --perms 0644
+rm -f "$EXTRA_SPEC_FILE"
 
 pct exec "$BUILD_CTID" -- bash -s -- "$WORK_DIR" "$REF_NAME" "$BASE_ARCHIVE_DIGEST" "$GIT_LAYER_SHA" "$GIT_VERSION" "$REPO_NAME" <<'EOF'
 set -euo pipefail
@@ -167,12 +206,33 @@ printf 'ref: refs/heads/main\n' > "$WORK_DIR/mirror.git/HEAD"
 find "$WORK_DIR/mirror.git/objects/pack" -type f ! -name '*.pack' ! -name '*.idx' -delete
 git -C "$WORK_DIR/mirror.git" fsck --full
 
+EXTRA_LAYER_ARGS=()
+EXTRA_DERIVE_ARGS=()
+SELF_TEST_TARGETS=("${REPO_NAME}	${HEAD}")
+EXTRA_NUM=0
+while IFS=$'\t' read -r e_slug e_dir e_bundle; do
+  [ -z "$e_slug" ] && continue
+  EXTRA_NUM=$((EXTRA_NUM + 1))
+  git clone --branch "$BRANCH_SHORT" "$e_bundle" "${WORK_DIR}/extra-src-${EXTRA_NUM}"
+  E_HEAD="$(git -C "${WORK_DIR}/extra-src-${EXTRA_NUM}" rev-parse HEAD)"
+  git clone --bare --branch "$BRANCH_SHORT" --single-branch "${WORK_DIR}/extra-src-${EXTRA_NUM}" "${WORK_DIR}/extra-mirror-${EXTRA_NUM}.git"
+  rm -rf "${WORK_DIR}/extra-mirror-${EXTRA_NUM}.git/hooks" "${WORK_DIR}/extra-mirror-${EXTRA_NUM}.git/FETCH_HEAD" "${WORK_DIR}/extra-mirror-${EXTRA_NUM}.git/objects/info" "${WORK_DIR}/extra-mirror-${EXTRA_NUM}.git/packed-refs" "${WORK_DIR}/extra-mirror-${EXTRA_NUM}.git/refs/tags"
+  git -C "${WORK_DIR}/extra-mirror-${EXTRA_NUM}.git" update-ref refs/heads/main "$E_HEAD"
+  printf 'ref: refs/heads/main\n' > "${WORK_DIR}/extra-mirror-${EXTRA_NUM}.git/HEAD"
+  find "${WORK_DIR}/extra-mirror-${EXTRA_NUM}.git/objects/pack" -type f ! -name '*.pack' ! -name '*.idx' -delete
+  git -C "${WORK_DIR}/extra-mirror-${EXTRA_NUM}.git" fsck --full
+  EXTRA_LAYER_ARGS+=(--extra-source "${e_dir}=${WORK_DIR}/extra-mirror-${EXTRA_NUM}.git:${E_HEAD}")
+  EXTRA_DERIVE_ARGS+=(--extra-source "${e_dir}=${E_HEAD}")
+  SELF_TEST_TARGETS+=("${e_slug}	${E_HEAD}")
+done < "$WORK_DIR/extra.list"
+
 python3 "$WORK_DIR/src/tools/provisioning/worker_image_layers.py" worker \
   --agentd "$WORK_DIR/codex-agentd" \
   --agentd-sha256 "$AGENTD_SHA" \
   --source "$WORK_DIR/mirror.git" \
   --source-commit "$HEAD" \
   --goroot /usr/local/go \
+  "${EXTRA_LAYER_ARGS[@]}" \
   --output "$WORK_DIR/worker-layer.tar"
 
 python3 "$WORK_DIR/src/tools/provisioning/worker_image_derive.py" \
@@ -183,6 +243,7 @@ python3 "$WORK_DIR/src/tools/provisioning/worker_image_derive.py" \
   --reference "localhost/codex-worker:main-${SHORT_HEAD}-go1275-git2561" \
   --agentd-sha256 "$AGENTD_SHA" \
   --source-commit "$HEAD" \
+  "${EXTRA_DERIVE_ARGS[@]}" \
   --git-layer "$WORK_DIR/git-layer.tar" \
   --git-layer-sha256 "$GIT_SHA" \
   --git-version "$GIT_VER" | tee "$WORK_DIR/derive.json"
@@ -197,17 +258,21 @@ python3 "$WORK_DIR/src/tools/provisioning/worker_image_rootfs.py" \
 
 test ! -e "$WORK_DIR/rootfs/usr/local/bin/codex-publish"
 test ! -e "$WORK_DIR/rootfs/usr/local/bin/codex-custody"
-for i in 1 2 3; do
-  bwrap --ro-bind "$WORK_DIR/rootfs" / --dev /dev --proc /proc --tmpfs /tmp \
-    --tmpfs /run --ro-bind "$WORK_DIR/policy.json" /run/policy.json \
-    --perms 0700 --tmpfs /var/lib/codex-worker/source \
-    --setenv PATH /usr/bin:/bin \
-    --setenv HOMELAB_LEGACY_EXECUTABLE_UNFREEZE owner-break-glass-retained-line \
-    --unshare-pid --die-with-parent \
-    /usr/local/bin/codex-agentd \
-      -self-test-source /run/policy.json \
-      -self-test-repository "$REPO_NAME" \
-      -self-test-commit "$HEAD"
+for target in "${SELF_TEST_TARGETS[@]}"; do
+  t_repo="${target%%	*}"
+  t_commit="${target#*	}"
+  for i in 1 2 3; do
+    bwrap --ro-bind "$WORK_DIR/rootfs" / --dev /dev --proc /proc --tmpfs /tmp \
+      --tmpfs /run --ro-bind "$WORK_DIR/policy.json" /run/policy.json \
+      --perms 0700 --tmpfs /var/lib/codex-worker/source \
+      --setenv PATH /usr/bin:/bin \
+      --setenv HOMELAB_LEGACY_EXECUTABLE_UNFREEZE owner-break-glass-retained-line \
+      --unshare-pid --die-with-parent \
+      /usr/local/bin/codex-agentd \
+        -self-test-source /run/policy.json \
+        -self-test-repository "$t_repo" \
+        -self-test-commit "$t_commit"
+  done
 done
 printf '%s\n' "$HEAD" > "$WORK_DIR/head.txt"
 printf '%s\n' "$MANIFEST" > "$WORK_DIR/manifest.txt"
@@ -245,18 +310,30 @@ PY
 SRV_PID=$!
 sleep 1
 
-SSH_OPTS=(-o BatchMode=yes)
-if [ -n "$K3S_IDENTITY" ]; then
-  SSH_OPTS+=(-i "$K3S_IDENTITY")
-fi
 FETCH_ORIGIN="http:""//${PVE_BIND_IP}:${SERVE_PORT}"
-
-ssh "${SSH_OPTS[@]}" "$K3S_HOST" "set -euo pipefail
-  curl -fsS --max-time 60 ${FETCH_ORIGIN}/worker-image.tar -o /tmp/worker-image-refresh.tar
+K3S_IMPORT_CMD="set -euo pipefail
+  curl -fsS --max-time 60 ${FETCH_ORIGIN}/worker-image.tar -o /tmp/worker-image-refresh.ta
   echo '${TAR_SHA}  /tmp/worker-image-refresh.tar' | sha256sum -c
-  sudo k3s ctr -n k8s.io images import --all-platforms /tmp/worker-image-refresh.tar
-  rm -f /tmp/worker-image-refresh.tar
+  sudo k3s ctr -n k8s.io images import --all-platforms /tmp/worker-image-refresh.ta
+  rm -f /tmp/worker-image-refresh.ta
   sudo k3s crictl inspecti localhost/codex-worker@${MANIFEST_DIGEST} >/dev/null"
+
+if [ -n "$K3S_VMID" ]; then
+  QM_RES="$(qm guest exec "$K3S_VMID" -- bash -c "$K3S_IMPORT_CMD")"
+  python3 - "$QM_RES" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+if d.get("out-data"): sys.stdout.write(d["out-data"])
+if d.get("err-data"): sys.stderr.write(d["err-data"])
+sys.exit(int(d.get("exitcode", 1)))
+PY
+else
+  SSH_OPTS=(-o BatchMode=yes)
+  if [ -n "$K3S_IDENTITY" ]; then
+    SSH_OPTS+=(-i "$K3S_IDENTITY")
+  fi
+  ssh "${SSH_OPTS[@]}" "$K3S_HOST" "$K3S_IMPORT_CMD"
+fi
 wait "$SRV_PID" || true
 
 pct exec "$CONTROLLER_CTID" -- bash -s -- "$MANIFEST_DIGEST" <<'EOF'

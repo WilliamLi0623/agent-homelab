@@ -1532,3 +1532,78 @@ class AssembleRootfsTests(unittest.TestCase):
             with self.subTest(accepted=name):
                 output, _ = self.assemble(layers)
                 self.assertTrue(check(output), name)
+
+
+class ExtraRepositoryLayerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.base_manifest = synthetic_base(self.root / "base.tar", layers=12)
+        self.agentd = self.root / "codex-agentd"
+        self.agentd.write_bytes(WORKER)
+        self.agentd.chmod(0o755)
+        self.goroot = self.root / "goroot"
+        for rel in ("bin",):
+            (self.goroot / rel).mkdir(parents=True, exist_ok=True)
+        for tool in ("go", "gofmt"):
+            p = self.goroot / "bin" / tool
+            p.write_bytes((tool + " real binary").encode())
+            p.chmod(0o755)
+        self.primary, self.primary_sha = self._init_bare("primary")
+        self.extra, self.extra_sha = self._init_bare("extra")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _init_bare(self, name):
+        work = self.root / f"{name}-work"
+        bare = self.root / f"{name}.git"
+        work.mkdir()
+        subprocess.run(["git", "init", "-b", "main", str(work)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "config", "user.name", "Test"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "config", "user.email", "0+test@users.noreply.github.com"], check=True, capture_output=True)
+        (work / "sample.txt").write_text(f"{name}\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(work), "add", "sample.txt"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "commit", "-m", "init"], check=True, capture_output=True)
+        sha = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(["git", "clone", "--bare", "--branch", "main", str(work), str(bare)], check=True, capture_output=True)
+        for d in ("hooks", "info", "refs/tags"):
+            shutil.rmtree(bare / d, ignore_errors=True)
+        return bare, sha
+
+    def test_extra_source_packages_and_derives_and_rejects_bad_inputs(self):
+        layer_out = self.root / "worker-layer.tar"
+        res = run_tool(
+            TOOLS / "worker_image_layers.py",
+            "worker",
+            "--agentd", self.agentd,
+            "--agentd-sha256", WORKER_PIN,
+            "--source", self.primary,
+            "--source-commit", self.primary_sha,
+            "--goroot", self.goroot,
+            "--extra-source", f"BoPoMoFo.git={self.extra}:{self.extra_sha}",
+            "--output", layer_out,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        receipt = json.loads(res.stdout)
+        self.assertEqual(receipt["extra_sources"], {"BoPoMoFo.git": self.extra_sha})
+
+        oci_out = self.root / "derived.tar"
+        dres = run_tool(
+            TOOLS / "worker_image_derive.py",
+            "--base", self.root / "base.tar",
+            "--base-manifest", self.base_manifest,
+            "--layer", layer_out,
+            "--output", oci_out,
+            "--reference", REFERENCE,
+            "--agentd-sha256", WORKER_PIN,
+            "--source-commit", self.primary_sha,
+            "--extra-source", f"BoPoMoFo.git={self.extra_sha}",
+        )
+        self.assertEqual(dres.returncode, 0, dres.stderr)
+        self.assertEqual(json.loads(dres.stdout)["extra_sources"], {"BoPoMoFo.git": self.extra_sha})
+
+        with self.assertRaises(ValueError):
+            image.check_layer(layer_out, WORKER_PIN, self.primary_sha, extra_repositories={"BoPoMoFo.git": "b" * 40})
+        with self.assertRaises(ValueError):
+            image.check_layer(layer_out, WORKER_PIN, self.primary_sha, extra_repositories={"../evil.git": self.extra_sha})
