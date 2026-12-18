@@ -1,5 +1,21 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-12-18 (Worker cache isolation, operator publish CLI, clean Go E2E)
+
+Recorded after merging PR #255 (`559bffa`) and PR #256 (`f81183e`) and verifying live execution across `<controller-guest>`, `<k3s-worker-vm>`, `<build-guest>`, and `<hermes-guest>`.
+
+- **Worker cache isolation (PR #255, `559bffa`)**:
+  `internal/muse/terminal.go` and `cmd/agentd/control_backend.go` isolate `HOME`, `XDG_CACHE_HOME`, `GOCACHE`, `GOMODCACHE`, `GOPATH`, `GOTMPDIR`, and `TMPDIR` outside the worker repository workspace so Go builds/tests never pollute commits with `.cache/go-build` files.
+- **Operator-only controlled publication CLI (PR #256, `f81183e`)**:
+  Added `cmd/codex-publish` for the `<controller-guest>` host (`--confirm=false` dry-run default verifying SQLite task/attempt/execution/git-ref/custody state, bounded `ReadDiff`, and bare custody `repo.git` commit; `--confirm` / `--reconcile` HTTPS push with `http.followRedirects=false` and GitHub PR creation via `publication.Publisher`). Workers never receive GitHub credentials or `codex-publish`.
+- **Clean Go `1.27.5` worker image & E2E verification (`f81183e`)**:
+  Rebuilt `codex-agentd`, `codex-publish`, and the 14-layer Go `1.27.5` / Git `2.56.1` OCI worker archive on `<build-guest>`, passed offline `worker_image_rootfs.py --expect-layers 14` and 3x `bwrap` `codex-agentd -self-test-source` (`4.750s`, `4.807s`, `4.763s`), deployed `codex-publish` on `<controller-guest>`, imported and activated `localhost/codex-worker@sha256:fc6c5c3b5cb9f663c0efac65dbe2feece4fd70417aa67cf01931fd0b90739e84` on `<k3s-worker-vm>`, and ran E2E task `task-26bd29364383a497fc55062ff20eba24` (`attempt-380eb237a9255c390758d3ce9976a4e8`) with `validation_command: ["go", "test", "./internal/domain/..."]`.
+  - Observed real-time transitions (`DISPATCHED -> RUNNING -> VALIDATING -> SUCCEEDED` / `COMPLETED`).
+  - Controller `/diff` and `codex-publish` dry-run on `<controller-guest>` both reported strictly `CLEAN_CACHE_E2E.txt | 1 +`, `1 file changed, 1 insertion(+)` (`truncated: false`) with zero `.cache/go-build` leakage.
+  - Verified empty `codex` Namespace on `<k3s-worker-vm>` and clean SQLite invariants (`capacity_nodes=0`, `unknown_attempts=0`, `open_release=0`).
+- **Hermes Ops notes synced (`<hermes-guest>`)**:
+  Updated `/home/hermes/.hermes/SOUL.md` (`0600`) on `<hermes-guest>` (with backup) to remove obsolete pre-D40 unauthenticated-Controller text and reflect the active 8-tool MCP allowlist (`get_task_by_idempotency_key`, `list_task_attempts`); `hermes gateway` remains stopped and untouched pending explicit owner activation.
+
 ## Checkpoint: 2026-12-18 (Full P0–P3 rollout: D40 Hermes connection, real-time state, read-only UI, Go 1.27.5 image)
 
 Recorded on 2026-12-18 after merging PRs #249–#253 and completing live rollout
