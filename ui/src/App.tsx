@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { ControllerError, createTask, listTasks } from "./api/controller";
+import { ControllerError, createTask, getUIStatus, listTasks } from "./api/controller";
 import type { Task } from "./types";
 import TaskDetail from "./components/TaskDetail";
 import StateBadge from "./components/StateBadge";
@@ -42,10 +42,16 @@ function TaskConsole() {
   const [form, setForm] = useState(initialForm);
   const [creating, setCreating] = useState(false);
   const [createdMessage, setCreatedMessage] = useState<Message>();
+  const [readOnly, setReadOnly] = useState(false);
   const submission = useRef<SubmissionIntent | undefined>(undefined);
 
   useEffect(() => {
     let active = true;
+    getUIStatus()
+      .then((status) => {
+        if (active) setReadOnly(Boolean(status.read_only));
+      })
+      .catch(() => undefined);
     listTasks()
       .then((next) => {
         if (active) {
@@ -99,10 +105,10 @@ function TaskConsole() {
         <button type="button" className="menu-button" aria-expanded={mobileNavOpen} aria-controls="main-nav" onClick={() => setMobileNavOpen((open) => !open)}>{t("console.menu")}</button>
         <nav id="main-nav" className={mobileNavOpen ? "main-nav is-open" : "main-nav"} aria-label={t("common.primaryNavigation")}>
           <a href="#tasks" onClick={() => setMobileNavOpen(false)}>{t("console.nav.tasks")}</a>
-          <a href="#new-task" onClick={() => setMobileNavOpen(false)}>{t("console.newTask")}</a>
+          {!readOnly && <a href="#new-task" onClick={() => setMobileNavOpen(false)}>{t("console.newTask")}</a>}
           <a href="#operations" onClick={() => setMobileNavOpen(false)}>{t("console.nav.operations")}</a>
         </nav>
-        <span className="connection-status" aria-label={t("console.connection.label")}>{t("console.connection.private")}</span>
+        <span className="connection-status" aria-label={t("console.connection.label")}>{readOnly ? t("console.connection.readOnly") : t("console.connection.private")}</span>
         <LanguageSwitcher />
       </header>
 
@@ -113,8 +119,10 @@ function TaskConsole() {
             <h1 id="page-title">{t("console.intro.title")}</h1>
             <p className="intro-copy">{t("console.intro.copy")}</p>
           </div>
-          <a className="button button-primary" href="#new-task">{t("console.newTask")}</a>
+          {!readOnly && <a className="button button-primary" href="#new-task">{t("console.newTask")}</a>}
         </section>
+
+        {readOnly && <div className="notice notice-info" role="status">{t("console.readOnly.banner")}</div>}
 
         {error && <div className="notice notice-error" role="alert"><strong>{t("console.error.heading")}</strong><span>{t.message({ key: error.messageKey })}</span>{error.status > 0 && <code className="notice-code">{`${error.status} ${error.errorClass}`}</code>}</div>}
         {createdMessage && <div className="notice notice-success" role="status">{t.message(createdMessage)}</div>}
@@ -133,10 +141,10 @@ function TaskConsole() {
             {!loading && tasks.length > 0 && <ul className="task-list" role="list">{tasks.map((task) => <li key={task.id}><button type="button" className={task.id === selectedID ? "task-row is-selected" : "task-row"} onClick={() => setSelectedID(task.id)}><span className="task-row-main"><strong>{task.objective}</strong><span>{task.repository} · {task.base_ref}</span></span><StateBadge kind="task" code={task.state} /></button></li>)}</ul>}
           </div>
 
-          {selectedID ? <TaskDetail key={selectedID} taskID={selectedID} onTaskChanged={updateTask} /> : <aside className="task-detail-panel"><p className="state-message">{t("console.detail.placeholder")}</p></aside>}
+          {selectedID ? <TaskDetail key={selectedID} taskID={selectedID} readOnly={readOnly} onTaskChanged={updateTask} /> : <aside className="task-detail-panel"><p className="state-message">{t("console.detail.placeholder")}</p></aside>}
         </section>
 
-        <section id="new-task" className="new-task-section" aria-labelledby="new-task-title">
+        {!readOnly && <section id="new-task" className="new-task-section" aria-labelledby="new-task-title">
           <div className="section-heading"><div><p className="eyebrow">{t("console.form.eyebrow")}</p><h2 id="new-task-title">{t("console.newTask")}</h2></div></div>
           <form className="task-form" onSubmit={submitTask}>
             <label htmlFor="repository">{t("console.form.repository")}<input id="repository" name="repository" required value={form.repository} onChange={(event) => setForm({ ...form, repository: event.target.value })} placeholder={t("console.form.repositoryPlaceholder")} /></label>
@@ -145,7 +153,7 @@ function TaskConsole() {
             <label className="field-wide" htmlFor="objective">{t("console.form.objective")}<textarea id="objective" name="objective" required rows={4} value={form.objective} onChange={(event) => setForm({ ...form, objective: event.target.value })} placeholder={t("console.form.objectivePlaceholder")} /></label>
             <div className="form-actions"><button type="submit" className="button button-primary" disabled={creating}>{creating ? t("console.form.submitting") : t("console.form.submit")}</button><span className="helper-text">{t("console.form.helper")}</span></div>
           </form>
-        </section>
+        </section>}
       </main>
     </div>
   );

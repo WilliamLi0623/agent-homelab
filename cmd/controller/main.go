@@ -285,6 +285,9 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 		}
 	}
 	server := api.NewServerWithRoutingStateAndRoutesAndSessionRuntime(database, dispatcher, completer, releaser, executor, routingStateTokenFromEnvironment(), config.Routes, true, sessionManager)
+	if prepared != nil && prepared.objects != nil {
+		server.EnableCustodyStore(prepared.objects)
+	}
 	if maintenance != nil {
 		if err := server.EnableTaskCancellation(maintenance); err != nil {
 			closeStore()
