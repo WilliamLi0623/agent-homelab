@@ -228,7 +228,7 @@ func (s *Server) Tools() []Tool {
 		tool("cancel_task", "Request cancellation of the specified attempt. Keep expected_attempt_id and idempotency_key stable when retrying; pending means stopping is not yet proven. Stopping can discard unsealed work during cleanup.", objectSchema([]string{"task_id"}, map[string]any{"task_id": stringSchema(), "expected_attempt_id": stringSchema(), "idempotency_key": stringSchema()})),
 		tool("retry_task", "Create a new append-only attempt. The Controller rejects unresolved UNKNOWN outcomes.", taskIDSchema()),
 		tool("get_task_events", "List observable task events without hidden chain-of-thought.", taskIDSchema()),
-		tool("dispatch_task", "Dispatch a task attempt to the configured executor with its explicit validation command.", objectSchema([]string{"task_id", "attempt_id", "prompt", "validation_command"}, map[string]any{"task_id": stringSchema(), "attempt_id": stringSchema(), "prompt": stringSchema(), "validation_command": stringArraySchema()})),
+		tool("dispatch_task", "Dispatch a task attempt to the configured executor. Validation command may come from WORKFLOW.md or Controller allowlist when enabled.", objectSchema([]string{"task_id", "attempt_id", "prompt"}, map[string]any{"task_id": stringSchema(), "attempt_id": stringSchema(), "prompt": stringSchema(), "validation_command": stringArraySchema()})),
 	}
 }
 

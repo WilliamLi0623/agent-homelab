@@ -295,6 +295,23 @@ func TestStartAttemptWithRouteAcceptsWorkerStrongAndValidatesFixedSpark(t *testi
 	if _, _, err := s.StartAttemptWithRoute(context.Background(), badTask.ID, "worker-strong", bad); err == nil {
 		t.Fatal("accepted invalid fixed_spark reasoning effort")
 	}
+
+	emberRoute := AttemptRouteSnapshot{
+		Mode: "fixed_ember", Generation: 1, Role: "worker", Provider: "cch",
+		Model: "muse-ember-1.1", WireAPI: "responses", ReasoningEffort: "xhigh",
+		BaseURL: "https://cch.example.invalid/v1", SecretName: "cch-model-gateway", SecretKey: "api-key",
+	}
+	emberTask := domain.NewTask("task-strong-ember", "owner/repo", "main", "objective", "idem-strong-ember")
+	if _, _, err := s.CreateTask(context.Background(), emberTask); err != nil {
+		t.Fatal(err)
+	}
+	_, emberAtt, err := s.StartAttemptWithRoute(context.Background(), emberTask.ID, "worker-strong", emberRoute)
+	if err != nil {
+		t.Fatalf("StartAttemptWithRoute(worker-strong, fixed_ember) error = %v", err)
+	}
+	if gotEmber, err := s.GetAttemptRoute(context.Background(), emberTask.ID, emberAtt.ID); err != nil || gotEmber != emberRoute {
+		t.Fatalf("stored ember route = %+v, err=%v", gotEmber, err)
+	}
 }
 
 func testAttemptRoute() AttemptRouteSnapshot {

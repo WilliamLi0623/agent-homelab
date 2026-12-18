@@ -15,6 +15,7 @@ const (
 	ModeQuotaFallback Mode = "quota_fallback"
 	ModeFixedGLM      Mode = "fixed_glm"
 	ModeFixedSpark    Mode = "fixed_spark"
+	ModeFixedEmber    Mode = "fixed_ember"
 )
 
 // Role identifies the kind of work, not a user-selectable model strategy.
@@ -51,12 +52,13 @@ type RouteSettings struct {
 type RouteConfig struct {
 	OpenAI RouteSettings
 	Spark  RouteSettings
+	Ember  RouteSettings
 	GLM    RouteSettings
 	// FixedWorkerMode selects the operator-configured worker model. The empty
 	// value retains quota-driven selection; fixed_glm is independent of quota.
 	FixedWorkerMode Mode
 	// StrongWorkerMode optionally enables a dual-tier strong worker route
-	// (such as fixed_spark or normal) requested via profile="worker-strong".
+	// (fixed_spark, fixed_ember, or normal) requested via profile="worker-strong".
 	StrongWorkerMode Mode
 }
 
@@ -90,6 +92,8 @@ func ValidateResolvedRoute(route ResolvedRoute) error {
 		config.GLM = settings
 	case ModeFixedSpark:
 		config.Spark = settings
+	case ModeFixedEmber:
+		config.Ember = settings
 	case ModeQuotaFallback:
 		switch route.Role {
 		case RoleOrchestrator:
@@ -152,6 +156,12 @@ func Resolve(mode Mode, role Role, config RouteConfig) (ResolvedRoute, error) {
 		}
 		settings = config.Spark
 		expected = RouteSettings{Provider: "cch", Model: "muse-spark-1.3-contributor", WireAPI: WireAPIResponses, ReasoningEffort: "xhigh"}
+	case ModeFixedEmber:
+		if role != RoleWorker {
+			return ResolvedRoute{}, fmt.Errorf("fixed Ember routing is only available for the worker role")
+		}
+		settings = config.Ember
+		expected = RouteSettings{Provider: "cch", Model: "muse-ember-1.1", WireAPI: WireAPIResponses, ReasoningEffort: "xhigh"}
 	case ModeQuotaFallback:
 		switch role {
 		case RoleOrchestrator:

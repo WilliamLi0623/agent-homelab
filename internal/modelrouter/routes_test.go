@@ -6,6 +6,7 @@ func validRoutes() RouteConfig {
 	return RouteConfig{
 		OpenAI: RouteSettings{Provider: "openai", Model: "gpt-6.3-astra", WireAPI: WireAPIResponses, ReasoningEffort: "medium", BaseURL: "https://api.openai.com/v1", SecretName: "openai-model-gateway", SecretKey: "api-key"},
 		Spark:  RouteSettings{Provider: "cch", Model: "muse-spark-1.3-contributor", WireAPI: WireAPIResponses, ReasoningEffort: "xhigh", BaseURL: "https://cc-hub.example.invalid/v1", SecretName: "cch-model-gateway", SecretKey: "api-key"},
+		Ember:  RouteSettings{Provider: "cch", Model: "muse-ember-1.1", WireAPI: WireAPIResponses, ReasoningEffort: "xhigh", BaseURL: "https://cc-hub.example.invalid/v1", SecretName: "cch-model-gateway", SecretKey: "api-key"},
 		GLM:    RouteSettings{Provider: "cch", Model: "glm-5.3-flash", WireAPI: WireAPIChatCompletions, ReasoningEffort: "max", BaseURL: "https://cc-hub.example.invalid/v1", SecretName: "cch-model-gateway", SecretKey: "api-key"},
 	}
 }
@@ -26,6 +27,7 @@ func TestResolveFixedRoleRoutes(t *testing.T) {
 		{"fallback worker", ModeQuotaFallback, RoleWorker, "cch", "glm-5.3-flash", WireAPIChatCompletions, "max"},
 		{"explicit fixed GLM worker", ModeFixedGLM, RoleWorker, "cch", "glm-5.3-flash", WireAPIChatCompletions, "max"},
 		{"explicit fixed Spark worker", ModeFixedSpark, RoleWorker, "cch", "muse-spark-1.3-contributor", WireAPIResponses, "xhigh"},
+		{"explicit fixed Ember worker", ModeFixedEmber, RoleWorker, "cch", "muse-ember-1.1", WireAPIResponses, "xhigh"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

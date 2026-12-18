@@ -63,7 +63,7 @@ func isToolLoopEnvironment(environment []string) bool {
 func isToolLoopValues(values map[string]string) bool {
 	for _, key := range []string{"CODEX_MODEL", "CODEX_MODEL_PROFILE"} {
 		model := strings.TrimSpace(values[key])
-		if model == "muse-spark-1.3-contributor" || model == "glm-5.3-flash" {
+		if model == "muse-spark-1.3-contributor" || model == "muse-ember-1.1" || model == "glm-5.3-flash" {
 			return true
 		}
 	}

@@ -22,6 +22,11 @@ homelab_worker_node_selector: ""
 homelab_worker_ephemeral_storage_limit: ""
 homelab_worker_active_deadline_seconds: ""
 homelab_worker_pod_hardening: false
+homelab_worker_toolchain_host_path: ""
+homelab_worker_toolchain_paths: ""
+homelab_worker_runtime_class_name: ""
+homelab_controller_strong_worker_model: ""
+homelab_workflow_allowlist_file: ""
 
 # UI & MCP gateway optional settings.
 homelab_ui_read_only: false

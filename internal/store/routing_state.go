@@ -123,7 +123,7 @@ func validateRoutingState(state RoutingState) error {
 }
 
 func validateAttemptRoute(route AttemptRouteSnapshot) error {
-	if route.Mode != "normal" && route.Mode != "quota_fallback" && route.Mode != "fixed_glm" && route.Mode != "fixed_spark" {
+	if route.Mode != "normal" && route.Mode != "quota_fallback" && route.Mode != "fixed_glm" && route.Mode != "fixed_spark" && route.Mode != "fixed_ember" {
 		return fmt.Errorf("%w: unsupported mode %q", ErrInvalidRoutingState, route.Mode)
 	}
 	if route.Mode == "fixed_glm" && (route.Role != "worker" || route.Provider != "cch" || route.Model != "glm-5.3-flash" || route.WireAPI != "chat-completions" || route.ReasoningEffort != "max") {
@@ -131,6 +131,9 @@ func validateAttemptRoute(route AttemptRouteSnapshot) error {
 	}
 	if route.Mode == "fixed_spark" && (route.Role != "worker" || route.Provider != "cch" || route.Model != "muse-spark-1.3-contributor" || route.WireAPI != "responses" || route.ReasoningEffort != "xhigh") {
 		return fmt.Errorf("%w: invalid fixed Spark worker policy", ErrInvalidRoutingState)
+	}
+	if route.Mode == "fixed_ember" && (route.Role != "worker" || route.Provider != "cch" || route.Model != "muse-ember-1.1" || route.WireAPI != "responses" || route.ReasoningEffort != "xhigh") {
+		return fmt.Errorf("%w: invalid fixed Ember worker policy", ErrInvalidRoutingState)
 	}
 	if route.Generation < 1 || route.Role == "" || route.Provider == "" || route.Model == "" || route.WireAPI == "" || route.ReasoningEffort == "" {
 		return fmt.Errorf("%w: incomplete route snapshot", ErrInvalidRoutingState)
