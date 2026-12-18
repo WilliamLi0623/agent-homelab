@@ -43,7 +43,7 @@ flowchart LR
 - OpenSSH `ssh-keygen`（本地测试固件使用）
 - Node.js 22 与 npm（用于构建与测试任务控制台）
 
-仅限 Linux 的行为需要在 Linux 环境下运行。实际部署完整系统还需要一台 Proxmox VE 主机、一台 K3s 工作 VM、构建好的 worker 镜像以及私有部署配置（Ansible 角色与手动前置步骤请参阅 [docs/deploy/README.md](docs/deploy/README.md) 与 [`deploy/ansible`](deploy/ansible)）。
+仅限 Linux 的行为需要在 Linux 环境下运行。实际部署完整系统还需要一台 Proxmox VE 主机、一台 K3s 工作 VM、构建好的 worker 镜像以及私有部署配置（Ansible 角色与手动前置步骤请参阅 [docs/deploy/README.zh-CN.md](docs/deploy/README.zh-CN.md) 与 [`deploy/ansible`](deploy/ansible)）。
 
 ## 快速开始
 
@@ -110,7 +110,7 @@ npm --prefix ui run dev
 
 ## 参与贡献
 
-动手前请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。所有变更须通过上方合并门禁检查，且每次提交须使用 GitHub noreply 邮箱。[AGENTS.md](AGENTS.md) 包含维护者对编程智能体的协作规范。
+动手前请先阅读 [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)。所有变更须通过上方合并门禁检查，且每次提交须使用 GitHub noreply 邮箱。[AGENTS.md](AGENTS.md) 包含维护者对编程智能体的协作规范。
 
 ## 许可证
 
