@@ -26,10 +26,11 @@ flowchart LR
 
 目前已實作並在維護者環境實際驗證可用的項目：
 
-- **Controller 與 K3s Pod 執行（`k3s-pod` + Kueue）**：在專用 KVM K3s 工作 VM 的短期 Kubernetes Pod 中執行任務；支援 Controller 執行中重啟恢復、行程群組取消（`cancel_task` -> `CANCELLED`）、受管 Git bundle 託管，以及完成後自動清理 Pod/Job。
+- **Controller 與 K3s Pod 執行（`k3s-pod` + Kueue）**：在專用 KVM K3s 工作 VM 的短期 Kubernetes Pod 中執行任務（支援選配 `KUBERNETES_RUNTIME_CLASS_NAME` 強隔離）；支援 Controller 執行中重啟恢復、行程群組取消（`cancel_task` -> `CANCELLED`）、受管 Git bundle 託管、完成後自動清理 Pod/Job，並支援雙檔位模型路由（`worker` -> `glm-5.3-flash`，`worker-strong` -> `muse-ember-1.1` / `muse-spark-1.3-contributor` / `gpt-6.3-astra`）。
+- **儲存庫 `WORKFLOW.md` 契約與唯讀主機工具鏈**：依 `CODEX_WORKFLOW_ALLOWLIST_FILE` 驗證儲存庫內建 `WORKFLOW.md`（MCP `dispatch_task` 可省略 `validation_command`），唯讀掛載主機工具鏈（`/opt/codex-toolchains`，經 `/v1/status` `toolchains` 呈現）並自動連接離線 `PUB_CACHE`/`FLUTTER_ROOT`，無需將 SDK 包進 Worker 映像檔。
 - **Hermes TLS MCP 整合**：`hermes-gateway` 透過私有認證 TLS（`https://<controller-guest>:8090/mcp`）連接 8 個執行工具白名單（`submit_task`、`start_attempt`、`dispatch_task`、`cancel_task`、`get_task`、`get_task_by_idempotency_key`、`list_task_attempts`、`get_task_events`）。
-- **唯讀任務主控台（`codex-task-ui-bff` + `ui/dist`）**：提供 React 任務主控台、`/ui/api/status` 與嘗試 diff 檢視，並拒絕寫入請求（`403 read_only_mode`）。
-- **維運託管、發佈與監控**：`cmd/codex-publish`（含 `--draft` PR 工作流程）、`cmd/codex-custody`（JSON 配額檢視、`flock` 清理與 `--prom-out` Prometheus 指標輸出）、`tools/ops/`（`homelab-healthcheck.sh`、`refresh-worker-image.sh`），以及 `deploy/monitoring/`（5 條告警規則與 Grafana 總覽儀表板，TCP `9100` 防火牆僅開放給監控節點）。
+- **唯讀任務主控台（`codex-task-ui-bff` + `ui/dist`）**：提供 React 任務主控台、`/ui/api/status`、嘗試 diff 與已發佈 PR 連結檢視，並拒絕寫入請求（`403 read_only_mode`）。
+- **維運託管、發佈與監控**：`cmd/codex-publish`（`--confirm --draft` PR 流程及 SQLite `git_publications` 寫回）、`cmd/codex-custody`（JSON 配額檢視、`flock` 清理與 `--prom-out` Prometheus 指標輸出）、`tools/ops/`（`homelab-healthcheck.sh`、`refresh-worker-image.sh`、`sync-homelab-repos.sh`），以及 `deploy/monitoring/`（5 條告警規則與 Grafana 總覽儀表板，TCP `9100` 防火牆僅開放給監控節點）。
 
 早期設計已凍結並保留作參考：沒有 Controller 的工作路徑（`homelab-ops-mcp`、`homelab-run-agent`）、動態 Proxmox LXC 工作節點及舊的 Session 工具。專案的規範狀態、設計決策與待決門檻請參閱 [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)。
 
@@ -91,7 +92,7 @@ npm --prefix ui run dev
 | `cmd/responses-bridge` | 經認證的獨立 Responses API 橋接器 |
 | `cmd/homelab-ops-mcp`、`cmd/homelab-run-agent` | 不經 Controller 的凍結工作路徑（保留供參） |
 | `deploy/`、`deploy/monitoring/` | Ansible 角色、systemd 單元、K3s/Kueue 清單、Prometheus 告警與 Grafana 儀表板 |
-| `tools/`、`tools/ops/`、`tests/` | 映像更新、健檢腳本、離線佈建工具與 Python 契約測試 |
+| `tools/`、`tools/ops/`、`tests/` | 映像更新、鏡像同步、健檢腳本、離線佈建工具與 Python 契約測試 |
 | `docs/` | 架構、設計紀錄、維運手冊與[專案狀態板](docs/CURRENT_STATE.md) |
 
 `cmd/`、`deploy/`、`tools/`、`tests/` 與 `docs/` 底下的元件 README 載有操作參考資料。

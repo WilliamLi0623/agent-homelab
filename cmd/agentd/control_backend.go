@@ -371,7 +371,7 @@ func commitControlled(ctx context.Context, work, gitBinary string, spec wp.Spec,
 	goModCache := filepath.Join(scratchRoot, "pkg", "mod")
 	goPath := filepath.Join(scratchRoot, "go")
 	tmpDir := filepath.Join(scratchRoot, "tmp")
-	pubCache := filepath.Join(cacheDir, "pub-cache")
+	pubCache := muse.PreparePubCache(filepath.Join(cacheDir, "pub-cache"))
 	validationPath := muse.BuildWorkerPath(os.Getenv("CODEX_TOOLCHAIN_PATHS"))
 
 	env := []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + homeDir, "LANG=C", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1"}
@@ -413,6 +413,9 @@ func commitControlled(ctx context.Context, work, gitBinary string, spec wp.Spec,
 		"PUB_CACHE=" + pubCache,
 		"LANG=C",
 		"LC_ALL=C",
+	}
+	if flutterRoot := muse.ResolveFlutterRoot(); flutterRoot != "" {
+		validation.Env = append(validation.Env, "FLUTTER_ROOT="+flutterRoot)
 	}
 	configureControlProcess(validation)
 	if validation.Run() != nil {

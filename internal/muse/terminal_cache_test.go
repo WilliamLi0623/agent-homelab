@@ -52,3 +52,50 @@ func TestSanitizeAndBuildWorkerPathRejectsUnsafeEntries(t *testing.T) {
 		t.Fatalf("BuildWorkerPath() = %q, want %q", got, want)
 	}
 }
+
+func TestPreparePubCacheAndResolveFlutterRoot(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	absentDefault := filepath.Join(t.TempDir(), "pub-cache")
+	if got := preparePubCacheFrom(root, absentDefault); got != absentDefault {
+		t.Fatalf("absent preparePubCacheFrom() = %q, want %q", got, absentDefault)
+	}
+	if _, err := os.Stat(absentDefault); !os.IsNotExist(err) {
+		t.Fatalf("absent host pub-cache should not create default dir, stat err = %v", err)
+	}
+	if got := resolveFlutterRootFrom(root); got != "" {
+		t.Fatalf("absent resolveFlutterRootFrom() = %q, want empty", got)
+	}
+
+	hostPub := filepath.Join(root, "pub-cache")
+	for _, sub := range []string{"hosted", "hosted-hashes"} {
+		if err := os.MkdirAll(filepath.Join(hostPub, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	flutterDir := filepath.Join(root, "flutter")
+	if err := os.MkdirAll(flutterDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveFlutterRootFrom(root); got != flutterDir {
+		t.Fatalf("present resolveFlutterRootFrom() = %q, want %q", got, flutterDir)
+	}
+
+	writable := filepath.Join(t.TempDir(), "pub-cache")
+	got := preparePubCacheFrom(root, writable)
+	if got != writable {
+		t.Fatalf("preparePubCacheFrom() = %q, want %q", got, writable)
+	}
+	for _, sub := range []string{"hosted", "hosted-hashes"} {
+		target, err := os.Readlink(filepath.Join(writable, sub))
+		if err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink creation unavailable on Windows without privilege: %v", err)
+			}
+			t.Fatalf("Readlink(%s) error = %v", sub, err)
+		}
+		if target != filepath.Join(hostPub, sub) {
+			t.Fatalf("Readlink(%s) = %q, want %q", sub, target, filepath.Join(hostPub, sub))
+		}
+	}
+}
