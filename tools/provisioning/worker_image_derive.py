@@ -24,6 +24,8 @@ import tempfile
 
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 REFERENCE = re.compile(r"localhost/codex-worker:[a-z0-9][a-z0-9_.-]{0,127}\Z")
+EXTRA_REPO_NAME = re.compile(r"[A-Za-z0-9._-]+\.git\Z")
+COMMIT_SHA = re.compile(r"[0-9a-f]{40}\Z")
 # The worker's restricted PATH cannot use relocated trimpath Go binaries.
 # These regular files select only the installed toolchain, without PATH lookup.
 GO_WRAPPERS = {
@@ -68,11 +70,27 @@ def add_bytes(archive, name, value):
     archive.addfile(member, io.BytesIO(value))
 
 
-def check_layer(path, expected_agentd, source_commit=None):
-    if source_commit is not None and not re.fullmatch(r"[0-9a-f]{40}", source_commit):
+def normalize_extra_repositories(extra_repositories):
+    if not extra_repositories:
+        return {}
+    normalized = {}
+    for name, commit in extra_repositories.items():
+        if not isinstance(name, str) or not EXTRA_REPO_NAME.fullmatch(name) or name == "agent-homelab.git" or name.startswith("."):
+            raise ValueError("invalid extra repository directory name")
+        if not isinstance(commit, str) or not COMMIT_SHA.fullmatch(commit):
+            raise ValueError("invalid extra repository commit pin")
+        normalized[name] = commit
+    return normalized
+
+
+def check_layer(path, expected_agentd, source_commit=None, extra_repositories=None):
+    if source_commit is not None and not COMMIT_SHA.fullmatch(source_commit):
         raise ValueError("invalid repository commit pin")
-    repository = "opt/codex-repositories/agent-homelab.git"
-    source_files = {}
+    extra_pins = normalize_extra_repositories(extra_repositories)
+    repositories = {"opt/codex-repositories/agent-homelab.git": source_commit}
+    for repo_name, repo_commit in extra_pins.items():
+        repositories["opt/codex-repositories/" + repo_name] = repo_commit
+    source_files = {repo: {} for repo in repositories}
     go_tools = set()
     allowed_dirs = {"usr", "usr/local", "usr/local/bin", "var", "var/lib", "var/lib/codex-worker", "var/lib/codex-worker/control", "var/lib/codex-worker/source", "etc", "etc/codex-worker", "opt", "opt/codex-repositories"}
     names = set()
@@ -85,21 +103,23 @@ def check_layer(path, expected_agentd, source_commit=None):
             names.add(name)
             if not (member.isfile() or member.isdir()) or member.uid != 0 or member.gid != 0 or member.mode & 0o7000:
                 raise ValueError("unsupported layer member")
-            repository_member = name == repository or name.startswith(repository + "/")
-            if repository_member:
-                if source_commit is None:
+            matched_repo = next((repo for repo in repositories if name == repo or name.startswith(repo + "/")), None)
+            if matched_repo is not None:
+                if repositories[matched_repo] is None:
                     raise ValueError("repository overlay requires an explicit commit pin")
-                relative = name[len(repository):].lstrip("/")
+                relative = name[len(matched_repo):].lstrip("/")
                 if member.isdir():
+                    if matched_repo != "opt/codex-repositories/agent-homelab.git" and relative == "" and member.mode != 0o700:
+                        raise ValueError("worker repository directory is not private")
                     if relative not in {"", "objects", "objects/pack", "objects/info", "refs", "refs/heads"} and not re.fullmatch(r"objects/[0-9a-f]{2}", relative):
                         raise ValueError("unexpected bare repository directory")
                 elif relative in {"HEAD", "config", "refs/heads/main"}:
                     if member.size > 1024:
                         raise ValueError("oversized repository metadata")
-                    source_files[relative] = archive.extractfile(member).read()
+                    source_files[matched_repo][relative] = archive.extractfile(member).read()
                 elif not re.fullmatch(r"objects/(?:[0-9a-f]{2}/[0-9a-f]{38}|pack/pack-[0-9a-f]{40}\.(?:pack|idx))", relative):
                     raise ValueError("unexpected repository metadata or hook")
-            if not (repository_member or name in {"usr/local/bin/codex-agentd", "usr/local/bin/go", "usr/local/bin/gofmt"} or name == "usr/local/go" or name.startswith("usr/local/go/") or (member.isdir() and name in allowed_dirs)):
+            if not (matched_repo is not None or name in {"usr/local/bin/codex-agentd", "usr/local/bin/go", "usr/local/bin/gofmt"} or name == "usr/local/go" or name.startswith("usr/local/go/") or (member.isdir() and name in allowed_dirs)):
                 raise ValueError("layer exceeds worker artifact scope")
             if name in {"var/lib/codex-worker/control", "var/lib/codex-worker/source", "etc/codex-worker"} and member.mode != 0o700:
                 raise ValueError("worker private directory is not private")
@@ -125,10 +145,11 @@ def check_layer(path, expected_agentd, source_commit=None):
         required = {"usr/local/bin/go", "usr/local/bin/gofmt", "usr/local/go/bin/go", "usr/local/go/bin/gofmt"}
         if go_tools != required:
             raise ValueError("approved-PATH Go wrappers or toolchain executables missing")
-        if source_commit is not None:
-            expected = {"HEAD": b"ref: refs/heads/main\n", "refs/heads/main": (source_commit + "\n").encode(), "config": SAFE_BARE_CONFIG}
-            if source_files != expected:
-                raise ValueError("repository pin or safe bare configuration mismatch")
+        for repo, commit_pin in repositories.items():
+            if commit_pin is not None:
+                expected = {"HEAD": b"ref: refs/heads/main\n", "refs/heads/main": (commit_pin + "\n").encode(), "config": SAFE_BARE_CONFIG}
+                if source_files[repo] != expected:
+                    raise ValueError("repository pin or safe bare configuration mismatch")
 
 
 def sha256_file(path):
@@ -196,7 +217,7 @@ def gzip_layer(layer_path, packed):
     return "sha256:" + packed_hash.hexdigest(), "sha256:" + raw_hash.hexdigest()
 
 
-def derive(base_path, base_digest, layer_path, output, reference, expected_agentd, source_commit=None, git_layer=None, git_layer_sha256=None, git_version=None):
+def derive(base_path, base_digest, layer_path, output, reference, expected_agentd, source_commit=None, git_layer=None, git_layer_sha256=None, git_version=None, extra_repositories=None):
     output = Path(output)
     with_git = (git_layer, git_layer_sha256, git_version) != (None, None, None)
     if with_git and None in (git_layer, git_layer_sha256, git_version):
@@ -207,7 +228,8 @@ def derive(base_path, base_digest, layer_path, output, reference, expected_agent
         raise ValueError("invalid reference or existing output")
     if not re.fullmatch(r"[0-9a-f]{64}", expected_agentd):
         raise ValueError("invalid worker executable pin")
-    check_layer(layer_path, expected_agentd, source_commit)
+    extra_pins = normalize_extra_repositories(extra_repositories)
+    check_layer(layer_path, expected_agentd, source_commit, extra_repositories=extra_pins)
     if with_git:
         check_git_layer(git_layer, git_layer_sha256)
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".derive-worker-") as scratch:
@@ -313,6 +335,8 @@ def derive(base_path, base_digest, layer_path, output, reference, expected_agent
         if with_git:
             result["git_layer"] = git_digest
             result["git_diff_id"] = git_diff_id
+        if extra_pins:
+            result["extra_sources"] = extra_pins
         return result
 
 
@@ -321,6 +345,7 @@ if __name__ == "__main__":
     for arg in ["base", "base-manifest", "layer", "output", "reference", "agentd-sha256"]:
         parser.add_argument("--" + arg, required=True)
     parser.add_argument("--source-commit")
+    parser.add_argument("--extra-source", action="append", default=[], help="Extra bare repository NAME=COMMIT embedded in layer")
     parser.add_argument("--git-layer", help="raw pinned Git layer (v5; requires --git-layer-sha256 and --git-version)")
     parser.add_argument("--git-layer-sha256")
     parser.add_argument("--git-version")
@@ -328,5 +353,11 @@ if __name__ == "__main__":
     git = (args.git_layer, args.git_layer_sha256, args.git_version)
     if git != (None, None, None) and None in git:
         parser.error("--git-layer, --git-layer-sha256 and --git-version are required together")
+    extra_repos = {}
+    for item in args.extra_source:
+        name, sep, commit = item.partition("=")
+        if not sep or not name or not commit or name in extra_repos:
+            parser.error(f"invalid --extra-source specification: {item!r}")
+        extra_repos[name] = commit
     os.umask(0o077)
-    print(json.dumps(derive(args.base, args.base_manifest, args.layer, args.output, args.reference, args.agentd_sha256, args.source_commit, *git)))
+    print(json.dumps(derive(args.base, args.base_manifest, args.layer, args.output, args.reference, args.agentd_sha256, args.source_commit, *git, extra_repositories=extra_repos or None)))
