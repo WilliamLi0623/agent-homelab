@@ -6,12 +6,14 @@ import { installBrowserFakes } from "./test/harness";
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
+  window.history.replaceState(null, "", "/");
 });
 
 async function flush() {
   await act(async () => {
-    for (let i = 0; i < 5; i++) await Promise.resolve();
+    for (let i = 0; i < 6; i++) await Promise.resolve();
   });
 }
 
@@ -29,6 +31,7 @@ describe("new task submission identity (F5)", () => {
     const queue = installBrowserFakes();
     render(<App />);
     await flush();
+    queue.reply("GET", "/ui/api/status", { controller: "ok", tasks: 0, intake_paused: false, read_only: false });
     queue.reply("GET", "/ui/api/tasks", { tasks: [] });
     await flush();
 
@@ -62,5 +65,92 @@ describe("new task submission identity (F5)", () => {
     submit();
     await flush();
     expect(JSON.parse(posts()[3].body!).idempotency_key).not.toBe(thirdKey);
+  });
+});
+
+describe("task console Phase 1 list, hash, polling, and filters", () => {
+  const oldest = { id: "task-old", repository: "owner/alpha", base_ref: "main", objective: "Old task", execution_class: "worker", state: "SUCCEEDED" };
+  const newest = { id: "task-new", repository: "owner/beta", base_ref: "main", objective: "New task", execution_class: "worker", state: "FAILED" };
+
+  it("shows newest tasks first, honors #task= deep links, and does not clobber hash on nav click", async () => {
+    window.history.replaceState(null, "", "#task=task-old");
+    const queue = installBrowserFakes();
+    render(<App />);
+    await flush();
+    queue.reply("GET", "/ui/api/status", { controller: "ok", tasks: 2, intake_paused: true, read_only: true });
+    queue.reply("GET", "/ui/api/tasks", { tasks: [oldest, newest] });
+    await flush();
+
+    const rows = screen.getAllByRole("button").filter((el) => el.classList.contains("task-row"));
+    expect(rows.map((row) => row.textContent)).toEqual([
+      expect.stringContaining("New task"),
+      expect.stringContaining("Old task"),
+    ]);
+    expect(rows[1].getAttribute("aria-current")).toBe("true");
+    expect(screen.getByText("Intake paused")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Tasks" }));
+    expect(window.location.hash).toContain("task=task-old");
+  });
+
+  it("keeps write controls hidden when getUIStatus fails (fail-closed)", async () => {
+    const queue = installBrowserFakes();
+    render(<App />);
+    await flush();
+    queue.take("GET", "/ui/api/status").reject(new TypeError("offline"));
+    queue.reply("GET", "/ui/api/tasks", { tasks: [oldest] });
+    await flush();
+
+    expect(screen.queryByRole("button", { name: "Submit task" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  });
+
+  it("filters by repository, state group, and search query synced to URL hash", async () => {
+    const queue = installBrowserFakes();
+    render(<App />);
+    await flush();
+    queue.reply("GET", "/ui/api/status", { controller: "ok", tasks: 2, intake_paused: false, read_only: true });
+    queue.reply("GET", "/ui/api/tasks", { tasks: [oldest, newest] });
+    await flush();
+
+    fireEvent.change(screen.getByLabelText("Filter by repository"), { target: { value: "owner/beta" } });
+    await flush();
+    expect(screen.queryByText("Old task")).toBeNull();
+    expect(screen.getByText("New task")).toBeTruthy();
+    expect(window.location.hash).toContain("repo=owner%2Fbeta");
+
+    fireEvent.change(screen.getByLabelText("Search"), { target: { value: "nonexistent" } });
+    await flush();
+    expect(screen.getByText("No tasks match the current filters.")).toBeTruthy();
+  });
+
+  it("polls listTasks when visible, skips when hidden, and preserves selected task", async () => {
+    vi.useFakeTimers();
+    const queue = installBrowserFakes();
+    render(<App />);
+    await flush();
+    queue.reply("GET", "/ui/api/status", { controller: "ok", tasks: 2, intake_paused: false, read_only: true });
+    queue.reply("GET", "/ui/api/tasks", { tasks: [oldest, newest] });
+    await flush();
+
+    fireEvent.click(screen.getByRole("button", { name: /Old task/ }));
+    await flush();
+
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    vi.advanceTimersByTime(15_000);
+    await flush();
+    expect(queue.requests.filter((r) => r.method === "GET" && r.url === "/ui/api/tasks")).toHaveLength(1);
+
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    vi.advanceTimersByTime(15_000);
+    await flush();
+    expect(queue.requests.filter((r) => r.method === "GET" && r.url === "/ui/api/tasks")).toHaveLength(2);
+    const newerThird = { id: "task-3", repository: "owner/beta", base_ref: "main", objective: "Third task", execution_class: "worker", state: "RUNNING" };
+    queue.reply("GET", "/ui/api/tasks", { tasks: [oldest, newest, newerThird] });
+    await flush();
+
+    expect(screen.getByText("Third task")).toBeTruthy();
+    const oldRow = screen.getByRole("button", { name: /Old task/ });
+    expect(oldRow.getAttribute("aria-current")).toBe("true");
   });
 });

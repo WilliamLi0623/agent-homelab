@@ -7,8 +7,10 @@ import { FakeEventSource, installBrowserFakes, type FetchQueue } from "../test/h
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   sessionStorage.clear();
+  window.history.replaceState(null, "", "/");
 });
 
 const taskA = { id: "task-a", repository: "owner/a", base_ref: "main", objective: "Objective of task A", execution_class: "worker", state: "RECEIVED" };
@@ -17,7 +19,7 @@ const attemptB = { id: "attempt-b1", number: 1, model_profile: "worker", state: 
 
 async function flush() {
   await act(async () => {
-    for (let i = 0; i < 5; i++) await Promise.resolve();
+    for (let i = 0; i < 6; i++) await Promise.resolve();
   });
 }
 
@@ -57,7 +59,9 @@ describe("task detail selection race (F2)", () => {
     const queue = installBrowserFakes();
     render(<App />);
     await flush();
-    queue.reply("GET", "/ui/api/tasks", { tasks: [taskA, taskB] });
+    queue.reply("GET", "/ui/api/status", { controller: "ok", tasks: 2, intake_paused: false, read_only: false });
+    // listTasks() reverses server order: newest (last item) is taskA, so initial load picks taskA.
+    queue.reply("GET", "/ui/api/tasks", { tasks: [taskB, taskA] });
     await flush();
     fireEvent.click(screen.getByRole("button", { name: /Objective of task B/ }));
     await flush();
@@ -74,15 +78,18 @@ describe("task detail selection race (F2)", () => {
   });
 
   it("does not let an older event-triggered refresh overwrite a newer one", async () => {
+    vi.useFakeTimers();
     const queue = installBrowserFakes();
     render(<TaskDetail taskID="task-b" onTaskChanged={() => undefined} />);
     await flush();
     replyDetail(queue, taskB, [attemptB]);
     await flush();
     const source = FakeEventSource.instances[0];
-    act(() => source.emit("message", { id: "event-1", type: "attempt.CREATED", created_at: "2026-12-07T00:00:00Z" }));
+    act(() => source.emit("message", { id: "event-1", type: "attempt.STARTING", created_at: "2026-12-07T00:00:00Z" }));
+    act(() => { vi.advanceTimersByTime(300); });
     await flush();
     act(() => source.emit("message", { id: "event-2", type: "task.message_received", created_at: "2026-12-07T00:00:01Z" }));
+    act(() => { vi.advanceTimersByTime(300); });
     await flush();
     // Second refresh answers first with the newer state, then the first one arrives late.
     const newer = queue.pending("GET", "/ui/api/tasks/task-b");
@@ -96,6 +103,27 @@ describe("task detail selection race (F2)", () => {
     await flush();
     expect(screen.getAllByText("Validating").length).toBeGreaterThan(0);
     expect(screen.getAllByText("VALIDATING").length).toBeGreaterThan(0);
+  });
+
+  it("coalesces a burst of SSE events into a single refresh and renders UNKNOWN reconciliation warnings", async () => {
+    vi.useFakeTimers();
+    const queue = installBrowserFakes();
+    render(<TaskDetail taskID="task-b" onTaskChanged={() => undefined} />);
+    await flush();
+    replyDetail(queue, taskB, [{ ...attemptB, state: "UNKNOWN" }]);
+    await flush();
+
+    expect(screen.getByText(/UNKNOWN state: reconcile on the Controller/)).toBeTruthy();
+
+    const source = FakeEventSource.instances[0];
+    act(() => source.emit("message", { id: "burst-1", type: "task.RUNNING", created_at: "2026-12-07T00:00:00Z" }));
+    act(() => source.emit("message", { id: "burst-2", type: "task.VALIDATING", created_at: "2026-12-07T00:00:01Z" }));
+    act(() => source.emit("message", { id: "burst-3", type: "attempt.RUNNING", created_at: "2026-12-07T00:00:02Z" }));
+    expect(queue.pending("GET", "/ui/api/tasks/task-b")).toHaveLength(0);
+
+    act(() => { vi.advanceTimersByTime(300); });
+    await flush();
+    expect(queue.pending("GET", "/ui/api/tasks/task-b")).toHaveLength(1);
   });
 
   it("starts an attempt for the shown task only", async () => {
@@ -142,7 +170,8 @@ describe("continuation identity across re-selection (review P3)", () => {
     const taskD = { ...taskA, id: "task-d", objective: "Objective of task D" };
     render(<App />);
     await flush();
-    queue.reply("GET", "/ui/api/tasks", { tasks: [taskC, taskD] });
+    queue.reply("GET", "/ui/api/status", { controller: "ok", tasks: 2, intake_paused: false, read_only: false });
+    queue.reply("GET", "/ui/api/tasks", { tasks: [taskD, taskC] });
     await flush();
     replyDetail(queue, taskC, [attemptC]);
     await flush();
@@ -179,7 +208,8 @@ describe("continuation delivered while another task is shown (review round 2)", 
     const taskF = { ...taskA, id: "task-f", objective: "Objective of task F" };
     render(<App />);
     await flush();
-    queue.reply("GET", "/ui/api/tasks", { tasks: [taskE, taskF] });
+    queue.reply("GET", "/ui/api/status", { controller: "ok", tasks: 2, intake_paused: false, read_only: false });
+    queue.reply("GET", "/ui/api/tasks", { tasks: [taskF, taskE] });
     await flush();
     replyDetail(queue, taskE, [attemptE]);
     await flush();

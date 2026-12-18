@@ -1,10 +1,12 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
-import { cancelTask, cancellationIntentFor, continueTask, ControllerError, getAttemptDiff, getTask, getTaskAttempts, getTaskEvents, getTaskMessages, retryTask, startTaskAttempt } from "../api/controller";
-import { subscribeToTaskEvents } from "../api/events";
+import { cancelTask, cancellationIntentFor, continueTask, ControllerError, getAttemptDiff, getTask, getTaskAttempts, getTaskEvents, getTaskMessages, getUIStatus, retryTask, startTaskAttempt } from "../api/controller";
+import { subscribeToTaskEvents, type StreamStatus } from "../api/events";
 import type { AttemptDiff, Task, TaskAttempt, TaskEvent, TaskMessage } from "../types";
 import type { CancellationIdentity } from "../api/controller";
 import { useI18n } from "../i18n/context";
-import type { Message } from "../i18n/types";
+import type { Message, MessageKey } from "../i18n/types";
+import DiffView from "./DiffView";
+import HandoffCard from "./HandoffCard";
 import { failureCodeKey, failureDetailMessages, stateKey } from "./labels";
 import StateBadge from "./StateBadge";
 
@@ -16,6 +18,7 @@ interface TaskDetailProps {
 
 const terminalTaskStates = new Set(["SUCCEEDED", "FAILED", "BLOCKED", "CANCELLED"]);
 const terminalAttemptStates = new Set(["COMPLETED", "PROVIDER_FAILED", "EXECUTION_FAILED", "VALIDATION_FAILED", "CANCELLED"]);
+const EVENT_REFRESH_DEBOUNCE_MS = 300;
 
 export function formatHistoricalAttemptProfile(profile: string): string {
   return profile;
@@ -89,6 +92,14 @@ function settleDeliveredContinuation(taskID: string, intent: ContinuationIntent)
   });
 }
 
+const streamStatusKey: Record<StreamStatus, MessageKey> = {
+  connecting: "detail.stream.connecting",
+  live: "detail.stream.live",
+  reconnecting: "detail.stream.reconnecting",
+  ended: "detail.stream.ended",
+  failed: "detail.stream.failed",
+};
+
 export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: TaskDetailProps) {
   const { t, format } = useI18n();
   const localiseNotice = useLocalisedNotice();
@@ -98,6 +109,9 @@ export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: 
   const [events, setEvents] = useState<TaskEvent[]>([]);
   const [diff, setDiff] = useState<AttemptDiff>();
   const [diffLoading, setDiffLoading] = useState(false);
+  const [diffError, setDiffError] = useState<"not-found" | "load-failed">();
+  const [streamStatus, setStreamStatus] = useState<StreamStatus>("connecting");
+  const [sessionExpired, setSessionExpired] = useState(false);
   const [body, setBodyState] = useState(() => pendingContinuations.get(taskID)?.draft ?? "");
   const [loading, setLoading] = useState(true);
   const [working, setWorking] = useState(false);
@@ -125,8 +139,16 @@ export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: 
   }, []);
   const nextGeneration = useRef(0);
   const shownGeneration = useRef(0);
+  const refreshTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const latestAttempt = useMemo(() => attempts.reduce<TaskAttempt | undefined>((latest, attempt) => !latest || attempt.number > latest.number ? attempt : latest, undefined), [attempts]);
+  const completedAttempt = useMemo(
+    () => attempts
+      .filter((item) => item.state === "COMPLETED")
+      .reduce<TaskAttempt | undefined>((latest, item) => !latest || item.number > latest.number ? item : latest, undefined),
+    [attempts],
+  );
+  const hasUnknownAttempt = useMemo(() => attempts.some((attempt) => attempt.state === "UNKNOWN"), [attempts]);
   const canContinue = Boolean(latestAttempt && !terminalAttemptStates.has(latestAttempt.state) && body.trim());
 
   function claim(requestedID: string): number | undefined {
@@ -164,27 +186,38 @@ export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: 
       .reduce<TaskAttempt | undefined>((latest, item) => !latest || item.number > latest.number ? item : latest, undefined);
     if (completed) {
       setDiffLoading(true);
+      setDiffError(undefined);
       getAttemptDiff(requestedID, completed.id)
         .then((nextDiff) => {
-          if (mounted.current && requestedID === currentTaskID.current) setDiff(nextDiff);
+          if (mounted.current && requestedID === currentTaskID.current) {
+            setDiff(nextDiff);
+            setDiffError(undefined);
+          }
         })
-        .catch(() => {
-          if (mounted.current && requestedID === currentTaskID.current) setDiff(undefined);
+        .catch((cause: unknown) => {
+          if (mounted.current && requestedID === currentTaskID.current) {
+            setDiff(undefined);
+            setDiffError(cause instanceof ControllerError && cause.errorClass === "not-found" ? "not-found" : "load-failed");
+          }
         })
         .finally(() => {
           if (mounted.current && requestedID === currentTaskID.current) setDiffLoading(false);
         });
     } else {
       setDiff(undefined);
+      setDiffError(undefined);
       setDiffLoading(false);
     }
   }
 
   useEffect(() => {
     let active = true;
+    let reconnectStreak = 0;
     setLoading(true);
     setError(undefined);
     setNotice(undefined);
+    setStreamStatus("connecting");
+    setSessionExpired(false);
     void refresh(taskID)
       .catch((cause: unknown) => {
         if (active) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "error.task.loadDetail"));
@@ -194,7 +227,32 @@ export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: 
       onEvent(event) {
         if (!active) return;
         setEvents((current) => current.some((item) => item.id === event.id) ? current : [...current, event]);
-        void refresh(taskID).catch(() => undefined);
+        if (refreshTimer.current !== undefined) clearTimeout(refreshTimer.current);
+        refreshTimer.current = setTimeout(() => {
+          refreshTimer.current = undefined;
+          if (active) void refresh(taskID).catch(() => undefined);
+        }, EVENT_REFRESH_DEBOUNCE_MS);
+      },
+      onStatus(status) {
+        if (!active) return;
+        setStreamStatus(status);
+        if (status === "live" || status === "ended") {
+          reconnectStreak = 0;
+          setSessionExpired(false);
+          return;
+        }
+        if (status === "reconnecting") {
+          reconnectStreak += 1;
+          if (reconnectStreak >= 3) {
+            void getUIStatus()
+              .then(() => undefined)
+              .catch((cause: unknown) => {
+                if (active && cause instanceof ControllerError && cause.errorClass === "access-session") {
+                  setSessionExpired(true);
+                }
+              });
+          }
+        }
       },
       onError() {
         if (active) setError(new ControllerError(0, "error.events.malformed"));
@@ -202,6 +260,10 @@ export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: 
     });
     return () => {
       active = false;
+      if (refreshTimer.current !== undefined) {
+        clearTimeout(refreshTimer.current);
+        refreshTimer.current = undefined;
+      }
       subscription.close();
     };
   }, [taskID]);
@@ -321,35 +383,42 @@ export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: 
   if (loading) return <aside className="task-detail-panel"><p className="state-message">{t("detail.loading")}</p></aside>;
   if (!task) return <aside className="task-detail-panel"><p className="state-message">{t("detail.unavailable")}</p></aside>;
 
+  const streamClass = sessionExpired ? "conn-state conn-state--expired" : `conn-state conn-state--${streamStatus}`;
+  const streamLabel = sessionExpired ? t("detail.stream.sessionExpired") : t.message({ key: streamStatusKey[streamStatus] });
+
   return (
     <aside className="task-detail-panel" aria-labelledby="detail-title">
       <div className="section-heading"><div><p className="eyebrow">{t("detail.eyebrow")}</p><h2 id="detail-title">{task.objective}</h2></div><StateBadge kind="task" code={task.state} /></div>
       {error && <div className="notice notice-error" role="alert"><span>{t.message({ key: error.messageKey })}</span>{error.status > 0 && <code className="notice-code">{`${error.status} ${error.errorClass}`}</code>}</div>}
       {notice && <div className="notice notice-success" role="status">{t.message(localiseNotice(notice))}</div>}
+      {hasUnknownAttempt && <div className="notice notice-warning" role="status">{t("detail.reconcileHold")}</div>}
+      {readOnly && ["FAILED", "BLOCKED"].includes(task.state) && <div className="notice notice-info" role="status">{t("detail.handleInHermes")}</div>}
       <dl className="detail-list"><div><dt>{t("detail.repository")}</dt><dd>{task.repository}</dd></div><div><dt>{t("detail.baseRef")}</dt><dd>{task.base_ref}</dd></div><div><dt>{t("detail.execution")}</dt><dd>{task.execution_class}</dd></div><div><dt>{t("detail.taskId")}</dt><dd className="mono">{task.id}</dd></div></dl>
 
       <section className="detail-section" aria-labelledby="attempts-title"><div className="subsection-heading"><h3 id="attempts-title">{t("detail.attempts")}</h3><span className="muted-label">{format.number(attempts.length)}</span></div>
         {!readOnly && attempts.length === 0 && <form className="inline-form" onSubmit={submitAttempt}><label htmlFor="attempt-profile">{t("console.form.workerRole")}<output id="attempt-profile" aria-readonly="true">{t("console.form.workerRoleAutomatic")}</output></label><button className="button button-primary" disabled={working}>{t("detail.startAttempt")}</button></form>}
-        {attempts.length > 0 && <ol className="attempt-list">{attempts.map((attempt) => <li key={attempt.id}><span><strong>{t("detail.attemptNumber", { number: attempt.number })}</strong><small className="mono">{t("detail.historicalProfile", { profile: formatHistoricalAttemptProfile(attempt.model_profile) })}</small><AttemptFailure code={attempt.failure_code} detail={attempt.failure_detail} /></span><StateBadge kind="attempt" code={attempt.state} /></li>)}</ol>}
+        {attempts.length > 0 && <ol className="attempt-list">{attempts.map((attempt) => <li key={attempt.id}><span><strong>{t("detail.attemptNumber", { number: attempt.number })}</strong><small className={attempt.model_profile === "worker-strong" ? "profile-badge profile-badge--strong mono" : "profile-badge mono"}>{t("detail.historicalProfile", { profile: formatHistoricalAttemptProfile(attempt.model_profile) })}</small><AttemptFailure code={attempt.failure_code} detail={attempt.failure_detail} /></span><StateBadge kind="attempt" code={attempt.state} /></li>)}</ol>}
       </section>
 
-      {latestAttempt?.state === "COMPLETED" && (
+      {completedAttempt && (
         <section className="detail-section" aria-labelledby="custody-title">
           <div className="subsection-heading">
             <h3 id="custody-title">{t("detail.custody.title")}</h3>
             {diff?.custody_reference && <span className="muted-label mono">{t("detail.custody.reference", { ref: diff.custody_reference })}</span>}
           </div>
           {diffLoading && <p className="state-message">{t("detail.custody.loading")}</p>}
-          {!diffLoading && !diff && <p className="state-message">{t("detail.custody.unavailable")}</p>}
+          {!diffLoading && !diff && <p className="state-message">{diffError === "load-failed" ? t("detail.custody.loadFailed") : t("detail.custody.unavailable")}</p>}
           {diff && (
             <div className="custody-diff">
               <div className="custody-meta mono">
+                {diff.branch && <span>{t("detail.custody.branch", { branch: diff.branch })}</span>}
                 <span>{t("detail.custody.commit", { sha: diff.commit_sha })}</span>
                 <span>{t("detail.custody.baseCommit", { sha: diff.base_commit })}</span>
               </div>
+              {diff.truncated && <p className="notice notice-warning helper-text">{t("detail.custody.truncated")}</p>}
+              <HandoffCard taskID={task.id} diff={diff} />
               {diff.stat && <pre className="diff-stat">{diff.stat}</pre>}
-              {diff.diff && <pre className="diff-preview">{diff.diff}</pre>}
-              {diff.truncated && <p className="helper-text">{t("detail.custody.truncated")}</p>}
+              {diff.diff && <DiffView diff={diff.diff} />}
             </div>
           )}
         </section>
@@ -360,7 +429,7 @@ export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: 
         {!readOnly && latestAttempt && !terminalAttemptStates.has(latestAttempt.state) && <form className="continuation-form" onSubmit={submitContinuation}><label htmlFor="continuation-body">{t("detail.continueLabel")}<textarea id="continuation-body" rows={3} value={body} onChange={(event) => setBody(event.target.value)} placeholder={t("detail.continuePlaceholder")} /></label><button className="button button-primary" disabled={!canContinue || working}>{working ? t("common.sending") : t("detail.sendContinuation")}</button></form>}
       </section>
 
-      <section className="detail-section" aria-labelledby="events-title"><div className="subsection-heading"><h3 id="events-title">{t("detail.events")}</h3><span className="muted-label">{t("detail.liveCursor")}</span></div><ol className="event-list">{events.length === 0 ? <li className="state-message">{t("detail.noEvents")}</li> : events.slice().reverse().map((event) => <li key={event.id}><span className="event-dot" aria-hidden="true" /><span><strong className="mono">{event.type}</strong><small><time dateTime={event.created_at} title={format.relativeTime(event.created_at)}>{format.dateTime(event.created_at)}</time></small></span></li>)}</ol></section>
+      <section className="detail-section" aria-labelledby="events-title"><div className="subsection-heading"><h3 id="events-title">{t("detail.events")}</h3><span className={streamClass}>{streamLabel}</span></div><ol className="event-list">{events.length === 0 ? <li className="state-message">{t("detail.noEvents")}</li> : events.slice().reverse().map((event) => <li key={event.id}><span className="event-dot" aria-hidden="true" /><span><strong className="mono">{event.type}</strong><small><time dateTime={event.created_at} title={format.relativeTime(event.created_at)}>{format.dateTime(event.created_at)}</time></small></span></li>)}</ol></section>
 
       {!readOnly && <div className="guarded-actions"><button className="button button-quiet" disabled={working || terminalTaskStates.has(task.state)} onClick={() => void cancelCurrentAttempt()}>{t("common.cancel")}</button><button className="button button-quiet" disabled={working || !["FAILED", "BLOCKED", "CANCELLED"].includes(task.state)} onClick={() => void retryShownTask()}>{t("common.retry")}</button></div>}
     </aside>

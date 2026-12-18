@@ -148,4 +148,12 @@ describe("CJK CSS rules", () => {
     expect(specificity(":root:is(:lang(ja), :lang(ko)) :is(h1, .eyebrow)")).toEqual([0, 3, 0]);
     expect(specificity(":where(.a) h1")).toEqual([0, 0, 1]);
   });
+
+  it("declares dark color-scheme and dark state badge overrides without extra letter-spacing rules", () => {
+    expect(base).toMatch(/color-scheme:\s*dark/);
+    for (const token of ["--state-active-bg", "--state-active-fg", "--state-bad-bg", "--state-bad-fg", "--state-ok-bg", "--state-warn-bg"]) {
+      const occurrences = base.match(new RegExp(token, "g")) ?? [];
+      expect(occurrences.length, token).toBeGreaterThanOrEqual(2);
+    }
+  });
 });

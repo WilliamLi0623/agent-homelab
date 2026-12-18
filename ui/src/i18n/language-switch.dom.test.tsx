@@ -32,6 +32,7 @@ describe("language switch mid-edit", () => {
     const queue = installBrowserFakes();
     render(<App />);
     await flush();
+    queue.reply("GET", "/ui/api/status", { controller: "ok", tasks: 1, intake_paused: false, read_only: false });
     queue.reply("GET", "/ui/api/tasks", { tasks: [taskB] });
     await flush();
     replyDetail(queue);
@@ -49,6 +50,7 @@ describe("language switch mid-edit", () => {
     const queue = installBrowserFakes();
     render(<App />);
     await flush();
+    queue.reply("GET", "/ui/api/status", { controller: "ok", tasks: 1, intake_paused: false, read_only: false });
     queue.reply("GET", "/ui/api/tasks", { tasks: [taskB] });
     await flush();
     replyDetail(queue);
