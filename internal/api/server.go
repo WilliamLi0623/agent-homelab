@@ -701,7 +701,7 @@ func (s *Server) startAttempt(writer http.ResponseWriter, request *http.Request)
 	var task domain.Task
 	var attempt domain.Attempt
 	if s.requireRoute {
-		route, routeErr := s.resolveWorkerRoute(request.Context())
+		route, routeErr := s.resolveWorkerRoute(request.Context(), profile)
 		if routeErr != nil {
 			writeJSON(writer, http.StatusServiceUnavailable, map[string]string{"error": "worker route is not available"})
 			return
@@ -726,7 +726,8 @@ func (s *Server) retryTask(writer http.ResponseWriter, request *http.Request) {
 		writeBodyError(writer, err, "invalid retry request")
 		return
 	}
-	if _, err := workerRoleMarker(input.Profile, input.ModelProfile); err != nil {
+	profile, err := workerRoleMarker(input.Profile, input.ModelProfile)
+	if err != nil {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "unsupported worker role"})
 		return
 	}
@@ -735,9 +736,8 @@ func (s *Server) retryTask(writer http.ResponseWriter, request *http.Request) {
 	}
 	var task domain.Task
 	var attempt domain.Attempt
-	var err error
 	if s.requireRoute {
-		route, routeErr := s.resolveWorkerRoute(request.Context())
+		route, routeErr := s.resolveWorkerRoute(request.Context(), profile)
 		if routeErr != nil {
 			writeJSON(writer, http.StatusServiceUnavailable, map[string]string{"error": "worker route is not available"})
 			return
@@ -1196,8 +1196,8 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 	writeJSON(writer, status, createTaskResponse{Task: toTaskResponse(persisted), IdempotencyKey: persisted.IdempotencyKey})
 }
 
-// workerRoleMarker accepts the fixed role and maps known legacy profile values
-// to it, so old callers cannot continue choosing a provider or model.
+// workerRoleMarker accepts the fixed worker role or strong dual-tier marker
+// and maps known legacy profile values to the routine worker role.
 func workerRoleMarker(profile, modelProfile string) (string, error) {
 	profile = strings.TrimSpace(profile)
 	modelProfile = strings.TrimSpace(modelProfile)
@@ -1211,12 +1211,36 @@ func workerRoleMarker(profile, modelProfile string) (string, error) {
 	switch marker {
 	case "", "worker", "openai-primary", "muse-spark-1.3-contributor", "glm-5.3-flash":
 		return "worker", nil
+	case "worker-strong", "strong":
+		return "worker-strong", nil
 	default:
 		return "", fmt.Errorf("unsupported worker role marker")
 	}
 }
 
-func (s *Server) resolveWorkerRoute(ctx context.Context) (modelrouter.ResolvedRoute, error) {
+func (s *Server) resolveWorkerRoute(ctx context.Context, profile string) (modelrouter.ResolvedRoute, error) {
+	if profile == "worker-strong" {
+		if s.routeConfig.StrongWorkerMode != "" {
+			route, err := modelrouter.Resolve(s.routeConfig.StrongWorkerMode, modelrouter.RoleWorker, s.routeConfig)
+			if err != nil {
+				return modelrouter.ResolvedRoute{}, err
+			}
+			route.Generation = 1
+			return route, modelrouter.ValidateResolvedRoute(route)
+		}
+		if s.routeConfig.FixedWorkerMode == "" {
+			route, err := modelrouter.Resolve(modelrouter.ModeNormal, modelrouter.RoleWorker, s.routeConfig)
+			if err != nil {
+				return modelrouter.ResolvedRoute{}, fmt.Errorf("strong worker route is not configured: %w", err)
+			}
+			route.Generation = 1
+			if state, stateErr := s.store.GetRoutingState(ctx); stateErr == nil {
+				route.Generation = state.Generation
+			}
+			return route, modelrouter.ValidateResolvedRoute(route)
+		}
+		return modelrouter.ResolvedRoute{}, errors.New("strong worker tier is not configured")
+	}
 	if s.routeConfig.FixedWorkerMode != "" {
 		if s.routeConfig.FixedWorkerMode != modelrouter.ModeFixedGLM {
 			return modelrouter.ResolvedRoute{}, errors.New("unsupported fixed worker routing mode")

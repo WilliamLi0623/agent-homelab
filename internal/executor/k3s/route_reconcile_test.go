@@ -13,7 +13,7 @@ import (
 )
 
 func frozenTestRoute() modelrouter.ResolvedRoute {
-	return modelrouter.ResolvedRoute{Mode: modelrouter.ModeNormal, Generation: 11, Role: modelrouter.RoleWorker, Provider: "openai", Model: "gpt-6-luna", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "high", BaseURL: "https://example.invalid/v1", SecretName: "synthetic-gateway", SecretKey: "api-key"}
+	return modelrouter.ResolvedRoute{Mode: modelrouter.ModeNormal, Generation: 11, Role: modelrouter.RoleWorker, Provider: "openai", Model: "gpt-6.3-astra", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "medium", BaseURL: "https://example.invalid/v1", SecretName: "synthetic-gateway", SecretKey: "api-key"}
 }
 
 func snapshotOf(route modelrouter.ResolvedRoute) store.AttemptRouteSnapshot {

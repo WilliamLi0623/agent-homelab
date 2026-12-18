@@ -15,7 +15,7 @@ import (
 )
 
 func controlEvidenceRoute() modelrouter.ResolvedRoute {
-	return modelrouter.ResolvedRoute{Mode: modelrouter.ModeNormal, Generation: 1, Role: modelrouter.RoleWorker, Provider: "openai", Model: "gpt-6-luna", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "high", BaseURL: "https://openai.example.invalid/v1", SecretName: "model", SecretKey: "api-key"}
+	return modelrouter.ResolvedRoute{Mode: modelrouter.ModeNormal, Generation: 1, Role: modelrouter.RoleWorker, Provider: "openai", Model: "gpt-6.3-astra", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "medium", BaseURL: "https://openai.example.invalid/v1", SecretName: "model", SecretKey: "api-key"}
 }
 
 // A protocol launch that fails local validation is refused before the first

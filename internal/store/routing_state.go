@@ -123,11 +123,14 @@ func validateRoutingState(state RoutingState) error {
 }
 
 func validateAttemptRoute(route AttemptRouteSnapshot) error {
-	if route.Mode != "normal" && route.Mode != "quota_fallback" && route.Mode != "fixed_glm" {
+	if route.Mode != "normal" && route.Mode != "quota_fallback" && route.Mode != "fixed_glm" && route.Mode != "fixed_spark" {
 		return fmt.Errorf("%w: unsupported mode %q", ErrInvalidRoutingState, route.Mode)
 	}
 	if route.Mode == "fixed_glm" && (route.Role != "worker" || route.Provider != "cch" || route.Model != "glm-5.3-flash" || route.WireAPI != "chat-completions" || route.ReasoningEffort != "max") {
 		return fmt.Errorf("%w: invalid fixed GLM worker policy", ErrInvalidRoutingState)
+	}
+	if route.Mode == "fixed_spark" && (route.Role != "worker" || route.Provider != "cch" || route.Model != "muse-spark-1.3-contributor" || route.WireAPI != "responses" || route.ReasoningEffort != "xhigh") {
+		return fmt.Errorf("%w: invalid fixed Spark worker policy", ErrInvalidRoutingState)
 	}
 	if route.Generation < 1 || route.Role == "" || route.Provider == "" || route.Model == "" || route.WireAPI == "" || route.ReasoningEffort == "" {
 		return fmt.Errorf("%w: incomplete route snapshot", ErrInvalidRoutingState)
@@ -187,7 +190,7 @@ func (s *Store) StartAttemptWithRoute(ctx context.Context, taskID, role string, 
 	if err := validateAttemptRoute(route); err != nil {
 		return domain.Task{}, domain.Attempt{}, err
 	}
-	if route.Role != role {
+	if route.Role != role && !(role == "worker-strong" && route.Role == "worker") {
 		return domain.Task{}, domain.Attempt{}, fmt.Errorf("%w: route role %q does not match requested role %q", ErrInvalidRoutingState, route.Role, role)
 	}
 	return s.startAttempt(ctx, taskID, role, &route)

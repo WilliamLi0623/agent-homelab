@@ -346,7 +346,7 @@ func TestAppServerClientListsThreadsAndPreservesPaginationCursor(t *testing.T) {
 			return
 		}
 		writeAppServerResponse(t, serverConn, request.ID, map[string]any{
-			"data":       []any{map[string]any{"id": "thread-1", "modelProvider": "openai", "model": "gpt-6-luna", "reasoningEffort": "high"}},
+			"data":       []any{map[string]any{"id": "thread-1", "modelProvider": "openai", "model": "gpt-6.3-astra", "reasoningEffort": "medium"}},
 			"nextCursor": "next-2",
 		})
 	}()

@@ -210,7 +210,7 @@ func TestDrainCleanupIsBoundToTheFrozenRoute(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot := store.AttemptRouteSnapshot{Mode: "normal", Generation: 4, Role: "worker", Provider: "openai", Model: "gpt-6-luna", WireAPI: "responses", ReasoningEffort: "high", BaseURL: "https://example.invalid/v1", SecretName: "gateway", SecretKey: "api-key"}
+	snapshot := store.AttemptRouteSnapshot{Mode: "normal", Generation: 4, Role: "worker", Provider: "openai", Model: "gpt-6.3-astra", WireAPI: "responses", ReasoningEffort: "medium", BaseURL: "https://example.invalid/v1", SecretName: "gateway", SecretKey: "api-key"}
 	_, attempt, err := db.StartAttemptWithRoute(ctx, task.ID, "worker", snapshot)
 	if err != nil {
 		t.Fatal(err)

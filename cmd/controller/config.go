@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -46,13 +47,15 @@ var controllerEnvironmentVariables = []string{
 	"KUBERNETES_BASE_URL", "KUBERNETES_NAMESPACE", "KUBERNETES_TOKEN", "KUBERNETES_WORKER_IMAGE", "KUBERNETES_SERVICE_ACCOUNT",
 	"KUBERNETES_CPU_REQUEST", "KUBERNETES_MEMORY_REQUEST", "KUBERNETES_CPU_LIMIT", "KUBERNETES_MEMORY_LIMIT", "KUEUE_QUEUE_NAME",
 	"KUBERNETES_NODE_SELECTOR", "KUBERNETES_EPHEMERAL_STORAGE_LIMIT", "KUBERNETES_ACTIVE_DEADLINE_SECONDS", "KUBERNETES_POD_HARDENING",
+	"KUBERNETES_TOOLCHAIN_HOST_PATH", "KUBERNETES_TOOLCHAIN_PATHS",
 	"SESSION_RUNTIME_TEMPLATE_VMID", "SESSION_WORKSPACE_SIZE_GIB", "SESSION_PROXMOX_TOKEN",
 	"SESSION_BOOTSTRAP_ENABLED", "SESSION_BOOTSTRAP_CODEX_VERSION", "SESSION_SSH_MATERIAL_ROOT", "SESSION_SSH_KEYGEN",
 	"SESSION_BOOTSTRAP_BACKUP_ROOT", "SESSION_BOOTSTRAP_ARTIFACT_ROOT", "SESSION_BOOTSTRAP_HELPER_PATH",
 	"SESSION_BOOTSTRAP_HELPER_SHA256", "SESSION_SSH_EXECUTABLE",
 	"CODEX_MODEL", "CODEX_MODEL_PROFILE", "CODEX_MODEL_REASONING_EFFORT", "CODEX_WIRE_API", "CODEX_OPENAI_BASE_URL",
 	"CODEX_MODEL_SECRET_NAME", "CODEX_MODEL_SECRET_KEY",
-	"CODEX_CONTROLLER_WORKER_MODEL", "CODEX_OPENAI_ROUTE_BASE_URL", "CODEX_OPENAI_ROUTE_SECRET_NAME", "CODEX_OPENAI_ROUTE_SECRET_KEY",
+	"CODEX_CONTROLLER_WORKER_MODEL", "CODEX_CONTROLLER_STRONG_WORKER_MODEL",
+	"CODEX_OPENAI_ROUTE_BASE_URL", "CODEX_OPENAI_ROUTE_SECRET_NAME", "CODEX_OPENAI_ROUTE_SECRET_KEY",
 	"CODEX_CCH_ROUTE_BASE_URL", "CODEX_CCH_ROUTE_SECRET_NAME", "CODEX_CCH_ROUTE_SECRET_KEY",
 	"CODEX_ROUTING_STATE_TOKEN", "CODEX_SESSION_OPERATOR_TOKEN", "CODEX_TASK_RECOVERY_OPERATOR_TOKEN",
 	"CODEX_SESSION_THREAD_MODEL_PROVIDER", "CODEX_SESSION_THREAD_MODEL", "CODEX_SESSION_THREAD_EFFORT",
@@ -109,7 +112,7 @@ func startupConfigurationWarnings(bootstrapEnabled, controlledExecution bool) []
 			warnings = append(warnings, strings.Join(legacy, ", ")+" set but ignored: controlled workers always run the resolved worker route")
 		}
 	}
-	if os.Getenv("CODEX_CONTROLLER_WORKER_MODEL") != "" {
+	if os.Getenv("CODEX_CONTROLLER_WORKER_MODEL") != "" && strings.TrimSpace(os.Getenv("CODEX_CONTROLLER_STRONG_WORKER_MODEL")) != "gpt-6.3-astra" {
 		var routes []string
 		for _, name := range []string{"CODEX_OPENAI_ROUTE_BASE_URL", "CODEX_OPENAI_ROUTE_SECRET_NAME", "CODEX_OPENAI_ROUTE_SECRET_KEY"} {
 			if strings.TrimSpace(os.Getenv(name)) != "" {
@@ -290,6 +293,18 @@ func loadEnvironmentConfig() (environmentConfig, error) {
 	if err != nil {
 		return environmentConfig{}, err
 	}
+	toolchainHostPath := strings.TrimSpace(os.Getenv("KUBERNETES_TOOLCHAIN_HOST_PATH"))
+	if toolchainHostPath != "" {
+		toolchainHostPath = path.Clean(toolchainHostPath)
+	}
+	var toolchainPaths []string
+	if rawToolchainPaths := strings.TrimSpace(os.Getenv("KUBERNETES_TOOLCHAIN_PATHS")); rawToolchainPaths != "" {
+		for _, entry := range strings.FieldsFunc(rawToolchainPaths, func(r rune) bool { return r == ',' || r == ':' }) {
+			if cleaned := strings.TrimSpace(entry); cleaned != "" {
+				toolchainPaths = append(toolchainPaths, cleaned)
+			}
+		}
+	}
 	config := environmentConfig{
 		CapacityMode: capacityMode,
 		Proxmox: capacity.ProxmoxConfig{
@@ -326,6 +341,8 @@ func loadEnvironmentConfig() (environmentConfig, error) {
 			EphemeralStorageLimit: ephemeralStorageLimit,
 			ActiveDeadlineSeconds: activeDeadlineSeconds,
 			HardenedPodSecurity:   hardenedPodSecurity,
+			ToolchainHostPath:     toolchainHostPath,
+			ToolchainPaths:        toolchainPaths,
 
 			// Match the entry-point guard exactly; do not trim or case-fold.
 			LegacyAgentdUnfreeze: os.Getenv("HOMELAB_LEGACY_EXECUTABLE_UNFREEZE") == "owner-break-glass-retained-line",
@@ -427,6 +444,26 @@ func loadRouteConfig() (modelrouter.RouteConfig, error) {
 		if _, err := modelrouter.Resolve(modelrouter.ModeFixedGLM, modelrouter.RoleWorker, config); err != nil {
 			return modelrouter.RouteConfig{}, fmt.Errorf("fixed GLM worker route is not configured: %w", err)
 		}
+		switch strong := strings.TrimSpace(os.Getenv("CODEX_CONTROLLER_STRONG_WORKER_MODEL")); strong {
+		case "":
+		case "muse-spark-1.3-contributor":
+			config.StrongWorkerMode = modelrouter.ModeFixedSpark
+			config.Spark = modelrouter.RouteSettings{Provider: "cch", Model: "muse-spark-1.3-contributor", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "xhigh", BaseURL: cchBase, SecretName: cchSecret, SecretKey: cchKey}
+			if _, err := modelrouter.Resolve(modelrouter.ModeFixedSpark, modelrouter.RoleWorker, config); err != nil {
+				return modelrouter.RouteConfig{}, fmt.Errorf("strong spark worker route is not configured: %w", err)
+			}
+		case "gpt-6.3-astra":
+			if openAIBase == "" {
+				openAIBase = "https://api.openai.com/v1"
+			}
+			config.StrongWorkerMode = modelrouter.ModeNormal
+			config.OpenAI = modelrouter.RouteSettings{Provider: "openai", Model: "gpt-6.3-astra", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "medium", BaseURL: openAIBase, SecretName: openAISecret, SecretKey: openAIKey}
+			if _, err := modelrouter.Resolve(modelrouter.ModeNormal, modelrouter.RoleWorker, config); err != nil {
+				return modelrouter.RouteConfig{}, fmt.Errorf("strong OpenAI worker route is not configured: %w", err)
+			}
+		default:
+			return modelrouter.RouteConfig{}, fmt.Errorf("CODEX_CONTROLLER_STRONG_WORKER_MODEL must be empty, muse-spark-1.3-contributor, or gpt-6.3-astra")
+		}
 		return config, nil
 	}
 	configured := openAIBase != "" || openAISecret != "" || openAIKey != "" || cchBase != "" || cchSecret != "" || cchKey != ""
@@ -443,7 +480,7 @@ func loadRouteConfig() (modelrouter.RouteConfig, error) {
 		return modelrouter.RouteConfig{}, fmt.Errorf("route configuration requires OpenAI and CC Hub Kubernetes Secret references")
 	}
 	return modelrouter.RouteConfig{
-		OpenAI: modelrouter.RouteSettings{Provider: "openai", Model: "gpt-6-luna", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "high", BaseURL: openAIBase, SecretName: openAISecret, SecretKey: openAIKey},
+		OpenAI: modelrouter.RouteSettings{Provider: "openai", Model: "gpt-6.3-astra", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "medium", BaseURL: openAIBase, SecretName: openAISecret, SecretKey: openAIKey},
 		Spark:  modelrouter.RouteSettings{Provider: "cch", Model: "muse-spark-1.3-contributor", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "xhigh", BaseURL: cchBase, SecretName: cchSecret, SecretKey: cchKey},
 		GLM:    modelrouter.RouteSettings{Provider: "cch", Model: "glm-5.3-flash", WireAPI: modelrouter.WireAPIChatCompletions, ReasoningEffort: "max", BaseURL: cchBase, SecretName: cchSecret, SecretKey: cchKey},
 	}, nil
@@ -467,6 +504,7 @@ func configuredReasoningEffort(model, profile, configured string) (string, error
 	want := map[string]string{
 		"glm-5.3-flash":              "max",
 		"muse-spark-1.3-contributor": "xhigh",
+		"gpt-6.3-astra":              "medium",
 	}[selected]
 	configured = strings.TrimSpace(configured)
 	if want == "" {

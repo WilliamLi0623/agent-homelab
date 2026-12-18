@@ -67,3 +67,18 @@ func TestCommitControlledIsolatesValidationCachesFromWorkspace(t *testing.T) {
 		t.Fatalf("committed files = %q, want only app.txt", changed)
 	}
 }
+
+func TestResolveExecutableInPathAndPubCache(t *testing.T) {
+	t.Parallel()
+	binDir := t.TempDir()
+	tool := filepath.Join(binDir, "custom-dart")
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if resolved := resolveExecutableInPath("custom-dart", "/usr/bin:/bin:"+binDir); resolved != tool {
+		t.Fatalf("resolveExecutableInPath() = %q, want %q", resolved, tool)
+	}
+	if passthrough := resolveExecutableInPath("/bin/sh", "/usr/bin"); passthrough != "/bin/sh" {
+		t.Fatalf("resolveExecutableInPath(/bin/sh) = %q", passthrough)
+	}
+}

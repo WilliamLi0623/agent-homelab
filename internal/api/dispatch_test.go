@@ -59,7 +59,7 @@ func TestDispatchTaskOverHTTPUsesPersistedAttempt(t *testing.T) {
 		t.Fatalf("dispatch request model profile = %+v", dispatcher.requests)
 	}
 	route := dispatcher.requests[0].Route
-	if route == nil || route.Mode != modelrouter.ModeNormal || route.Generation != 12 || route.Model != "gpt-6-luna" || route.ReasoningEffort != "high" {
+	if route == nil || route.Mode != modelrouter.ModeNormal || route.Generation != 12 || route.Model != "gpt-6.3-astra" || route.ReasoningEffort != "medium" {
 		t.Fatalf("dispatch route = %+v; want frozen normal generation 12 Luna/high", route)
 	}
 	if !strings.Contains(dispatcher.requests[0].Prompt, "Do not run git commit or git push") {

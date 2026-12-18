@@ -22,7 +22,7 @@ func controlTemplateConfig(endpoint string) KubernetesConfig {
 func TestR4ProductionJobStartsOnlyAuthenticatedControlEndpoint(t *testing.T) {
 	t.Parallel()
 	for _, route := range []modelrouter.ResolvedRoute{
-		{Mode: modelrouter.ModeNormal, Generation: 1, Role: modelrouter.RoleWorker, Provider: "openai", Model: "gpt-6-luna", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "high", BaseURL: "https://openai.example.invalid/v1", SecretName: "model", SecretKey: "api-key"},
+		{Mode: modelrouter.ModeNormal, Generation: 1, Role: modelrouter.RoleWorker, Provider: "openai", Model: "gpt-6.3-astra", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "medium", BaseURL: "https://openai.example.invalid/v1", SecretName: "model", SecretKey: "api-key"},
 		{Mode: modelrouter.Mode("fixed_glm"), Generation: 1, Role: modelrouter.RoleWorker, Provider: "cch", Model: "glm-5.3-flash", WireAPI: modelrouter.WireAPIChatCompletions, ReasoningEffort: "max", BaseURL: "https://cch.example.invalid/v1", SecretName: "model", SecretKey: "api-key"},
 	} {
 		t.Run(string(route.Mode), func(t *testing.T) {

@@ -92,7 +92,7 @@ func TestFixedGLMWorkerRouteWithoutQuotaClaims(t *testing.T) {
 }
 
 func TestFixedGLMWorkerConfigurationRefusesInvalidSelection(t *testing.T) {
-	for _, value := range []string{"unknown", "gpt-6-luna", " GLM", "glm-5.3-flash "} {
+	for _, value := range []string{"unknown", "gpt-6.3-astra", " GLM", "glm-5.3-flash "} {
 		t.Run(value, func(t *testing.T) {
 			fixedWorkerEnvironment(t)
 			t.Setenv("CODEX_OPENAI_ROUTE_BASE_URL", "https://openai.example.invalid/v1")
@@ -221,5 +221,83 @@ func TestFixedRouteRequiresExplicitSelectionAtEveryAdmission(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestDualTierStrongWorkerRoutingAndToolchainConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		strong     string
+		wantMode   string
+		wantModel  string
+		wantEffort string
+		wantProv   string
+		wantWire   string
+	}{
+		{"spark strong", "muse-spark-1.3-contributor", "fixed_spark", "muse-spark-1.3-contributor", "xhigh", "cch", "responses"},
+		{"astra63 strong", "gpt-6.3-astra", "normal", "gpt-6.3-astra", "medium", "openai", "responses"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixedWorkerEnvironment(t)
+			t.Setenv("CODEX_CONTROLLER_STRONG_WORKER_MODEL", tc.strong)
+			if tc.strong == "gpt-6.3-astra" {
+				t.Setenv("CODEX_OPENAI_ROUTE_BASE_URL", "https://openai.example.invalid/v1")
+				t.Setenv("CODEX_OPENAI_ROUTE_SECRET_NAME", "openai-model-gateway")
+				t.Setenv("CODEX_OPENAI_ROUTE_SECRET_KEY", "api-key")
+			}
+			config, err := loadRouteConfig()
+			if err != nil {
+				t.Fatalf("loadRouteConfig() error = %v", err)
+			}
+			ctx := context.Background()
+			db, err := store.Open(filepath.Join(t.TempDir(), "dual.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			task, _, err := db.CreateTask(ctx, domain.NewTask("dual-tier-task", "owner/repo", "main", "test dual tier", "dual-tier-key"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := api.NewServerWithRoutingStateAndRoutes(db, nil, nil, nil, nil, "", config, true)
+
+			wRoutine := httptest.NewRecorder()
+			server.ServeHTTP(wRoutine, httptest.NewRequest(http.MethodPost, "/v1/tasks/"+task.ID+"/attempts", bytes.NewBufferString(`{"profile":"worker"}`)))
+			if wRoutine.Code != http.StatusCreated {
+				t.Fatalf("routine start status=%d body=%s", wRoutine.Code, wRoutine.Body.String())
+			}
+			var rBody struct{ Attempt struct{ ID string } }
+			if err := json.Unmarshal(wRoutine.Body.Bytes(), &rBody); err != nil {
+				t.Fatal(err)
+			}
+			rSnap, err := db.GetAttemptRoute(ctx, task.ID, rBody.Attempt.ID)
+			if err != nil || rSnap.Mode != "fixed_glm" || rSnap.Model != "glm-5.3-flash" {
+				t.Fatalf("routine route=%+v err=%v", rSnap, err)
+			}
+
+			wStrong := httptest.NewRecorder()
+			taskStrong, _, err := db.CreateTask(ctx, domain.NewTask("dual-tier-strong-task", "owner/repo", "main", "test dual tier strong", "dual-tier-strong-key"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			server.ServeHTTP(wStrong, httptest.NewRequest(http.MethodPost, "/v1/tasks/"+taskStrong.ID+"/attempts", bytes.NewBufferString(`{"profile":"worker-strong"}`)))
+			if wStrong.Code != http.StatusCreated {
+				t.Fatalf("strong start status=%d body=%s", wStrong.Code, wStrong.Body.String())
+			}
+			var sBody struct{ Attempt struct{ ID string } }
+			if err := json.Unmarshal(wStrong.Body.Bytes(), &sBody); err != nil {
+				t.Fatal(err)
+			}
+			sSnap, err := db.GetAttemptRoute(ctx, taskStrong.ID, sBody.Attempt.ID)
+			if err != nil || sSnap.Mode != tc.wantMode || sSnap.Model != tc.wantModel || sSnap.ReasoningEffort != tc.wantEffort || sSnap.Provider != tc.wantProv || sSnap.WireAPI != tc.wantWire {
+				t.Fatalf("strong route=%+v err=%v; want mode=%q model=%q effort=%q", sSnap, err, tc.wantMode, tc.wantModel, tc.wantEffort)
+			}
+		})
+	}
+
+	fixedWorkerEnvironment(t)
+	t.Setenv("CODEX_CONTROLLER_STRONG_WORKER_MODEL", "unsupported-model")
+	if _, err := loadRouteConfig(); err == nil {
+		t.Fatal("accepted unsupported CODEX_CONTROLLER_STRONG_WORKER_MODEL")
 	}
 }

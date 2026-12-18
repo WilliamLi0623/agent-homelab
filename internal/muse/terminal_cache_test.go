@@ -43,3 +43,12 @@ func TestTerminalIsolatesCacheAndHomeOutsideWorkspace(t *testing.T) {
 		t.Fatalf("expected isolated GOCACHE file missing: %v", err)
 	}
 }
+
+func TestSanitizeAndBuildWorkerPathRejectsUnsafeEntries(t *testing.T) {
+	t.Parallel()
+	got := BuildWorkerPath("/opt/codex-toolchains/dart-sdk/bin:/etc/passwd:/opt/codex-toolchains/../root:/opt/codex-toolchains/dart-sdk/bin")
+	want := "/usr/local/bin:/usr/bin:/bin:/opt/codex-toolchains/dart-sdk/bin"
+	if got != want {
+		t.Fatalf("BuildWorkerPath() = %q, want %q", got, want)
+	}
+}

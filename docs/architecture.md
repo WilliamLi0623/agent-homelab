@@ -129,9 +129,11 @@ A route is resolved per attempt from the Controller's routing state and frozen o
 
 | Mode | Role | Provider / model | Wire API | Effort |
 | --- | --- | --- | --- | --- |
-| `normal` | orchestrator, worker | OpenAI `gpt-6-luna` | Responses | `high` |
-| `quota_fallback` | orchestrator | Muse Spark 1.3 Contributor (CC Hub) | Responses | `xhigh` |
-| `quota_fallback` | worker | GLM-5.3 Flash (CC Hub) | Chat Completions | `max` |
+| `normal` | orchestrator, worker (`worker-strong` when enabled) | OpenAI `gpt-6.3-astra` | Responses | `medium` |
+| `quota_fallback` / `fixed_spark` | orchestrator, `worker-strong` | Muse Spark 1.3 Contributor (CC Hub) | Responses | `xhigh` |
+| `quota_fallback` / `fixed_glm` | worker | GLM-5.3 Flash (CC Hub) | Chat Completions | `max` |
+
+Optional dual-tier worker routing (`CODEX_CONTROLLER_STRONG_WORKER_MODEL`) allows routine tasks (`profile: "worker"`) to stay on `glm-5.3-flash` while explicit `profile: "worker-strong"` attempts escalate to `muse-spark-1.3-contributor` (`xhigh`) or `gpt-6.3-astra` (`medium`). Language SDKs beyond Go/Node/Git can be exposed read-only via `KUBERNETES_TOOLCHAIN_HOST_PATH` (`/opt/codex-toolchains`) and `KUBERNETES_TOOLCHAIN_PATHS` without inflating base worker OCI images.
 
 `Resolve` is a pure lookup. It performs no health-based selection, retry or failover (`internal/modelrouter/routes.go:119-120`). The mode changes only through the protected routing-state endpoint, which is also the sink of an automatic switch: `cmd/codex-routing-agent` polls Codex quota (every 30 s by default) and, on a `rate_limit_reached`, credit or usage-depletion signal or `OrdinaryUsageAllowed=false`, posts `quota_fallback`, and posts `normal` again when ordinary usage is allowed (at startup it re-posts the saved generation only after a fresh quota read confirms the same mode; a changed mode is persisted as a new generation before posting, `internal/codexrouting/coordinator.go:47-60,121-160`), with `CODEX_ROUTING_STATE_TOKEN` to the endpoint (`cmd/codex-routing-agent/main.go:29-74,96-97`, `internal/codexrouting/quota.go:26-48`). Running that agent with the routing token therefore enables automatic same-account provider switching. Policy (`AGENTS.md`, D5) keeps automatic switching disabled until its gates pass, so the agent must not be deployed in production; whether it runs anywhere was not verified by this pass. A new or retried attempt is a new Attempt with a freshly resolved route; a dirty workspace is never handed to a different provider. The `profile` field on attempt and task requests is only a legacy role marker that maps to `worker` (`internal/api/server.go:1063-1081`); it cannot choose a provider or model.
 

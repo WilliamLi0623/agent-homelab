@@ -1,5 +1,14 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-12-18 (Dual-tier worker routing, gpt-6.3-astra medium upgrade, and read-only host toolchains)
+
+- **OpenAI default & Hermes planner upgrade (`gpt-6.3-astra`, `medium`)**:
+  Upgraded `internal/modelrouter` (`ModeNormal`), `cmd/controller`, `internal/codexsession`, and `LXC 231` Hermes `codex-b` profile from `gpt-6-luna`/`gpt-6.1-sol` to `gpt-6.3-astra` (`reasoning_effort: medium`), set `kanban.orchestrator_profile: codex-b`, and disabled Flash `kanban.auto_decompose`.
+- **Dual-tier Worker routing (`worker` vs `worker-strong`)**:
+  Added `ModeFixedSpark` (`fixed_spark`), `CODEX_CONTROLLER_STRONG_WORKER_MODEL`, and `profile: "worker-strong"` resolution in `internal/api` so routine tasks stay on `fixed_glm` (`glm-5.3-flash`, `max`) while high-complexity attempts can escalate cleanly.
+- **Read-only host toolchains (`KUBERNETES_TOOLCHAIN_HOST_PATH` / `KUBERNETES_TOOLCHAIN_PATHS`)**:
+  Mounted `/opt/codex-toolchains` read-only into K3s worker Pods and sanitized `CODEX_TOOLCHAIN_PATHS` + isolated `PUB_CACHE` inside `internal/muse` and `cmd/agentd` validation, enabling `WilliamLi0623/BoPoMoFo` Dart tests without bloating worker OCI images or weakening network egress isolation.
+
 ## Checkpoint: 2026-12-18 (5-language core guides, Alertmanager Telegram alerting, multi-repo onboarding, and DR backup verification)
 
 Recorded after merging PRs #265 (`9e933ac`), #266 (`600baf3`), #267 (`11314be`), #268 (`9a19039`), #269 (`bab4ecb`), and hardening backup/Ansible automation.

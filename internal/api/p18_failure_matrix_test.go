@@ -212,7 +212,7 @@ func TestP18RetryAfterFailureFailsOverToNewRouteOnFreshAttempt(t *testing.T) {
 	}
 	second := body.Attempt.ID
 	oldRoute, err := database.GetAttemptRoute(ctx, taskID, first)
-	if err != nil || oldRoute.Mode != "normal" || oldRoute.Generation != 3 || oldRoute.Model != "gpt-6-luna" {
+	if err != nil || oldRoute.Mode != "normal" || oldRoute.Generation != 3 || oldRoute.Model != "gpt-6.3-astra" {
 		t.Fatalf("failed attempt route = %+v err=%v; must keep its original route", oldRoute, err)
 	}
 	newRoute, err := database.GetAttemptRoute(ctx, taskID, second)
@@ -247,7 +247,7 @@ func TestP18RetryAfterFailureFailsOverToNewRouteOnFreshAttempt(t *testing.T) {
 	if firstRequest.WorkspacePath != "/workspace/"+first || secondRequest.WorkspacePath != "/workspace/"+second || firstRequest.WorkspacePath == secondRequest.WorkspacePath {
 		t.Fatalf("dispatch workspaces %q and %q; each attempt needs its own attempt-scoped workspace", firstRequest.WorkspacePath, secondRequest.WorkspacePath)
 	}
-	if firstRequest.Route == nil || secondRequest.Route == nil || firstRequest.Route.Model != "gpt-6-luna" || secondRequest.Route.Model != "glm-5.3-flash" {
+	if firstRequest.Route == nil || secondRequest.Route == nil || firstRequest.Route.Model != "gpt-6.3-astra" || secondRequest.Route.Model != "glm-5.3-flash" {
 		t.Fatalf("dispatched routes = %+v / %+v, want the failed attempt's route and the new route", firstRequest.Route, secondRequest.Route)
 	}
 }

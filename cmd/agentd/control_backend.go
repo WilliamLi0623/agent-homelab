@@ -14,6 +14,7 @@ import (
 
 	"github.com/WilliamLi0623/agent-homelab/internal/agentd"
 	"github.com/WilliamLi0623/agent-homelab/internal/jsonstrict"
+	"github.com/WilliamLi0623/agent-homelab/internal/muse"
 	"github.com/WilliamLi0623/agent-homelab/internal/repositorysource"
 	"github.com/WilliamLi0623/agent-homelab/internal/workerartifact"
 	"github.com/WilliamLi0623/agent-homelab/internal/workercontrol"
@@ -370,6 +371,8 @@ func commitControlled(ctx context.Context, work, gitBinary string, spec wp.Spec,
 	goModCache := filepath.Join(scratchRoot, "pkg", "mod")
 	goPath := filepath.Join(scratchRoot, "go")
 	tmpDir := filepath.Join(scratchRoot, "tmp")
+	pubCache := filepath.Join(cacheDir, "pub-cache")
+	validationPath := muse.BuildWorkerPath(os.Getenv("CODEX_TOOLCHAIN_PATHS"))
 
 	env := []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + homeDir, "LANG=C", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1"}
 	if name, email := values["CODEX_RESULT_AUTHOR_NAME"], values["CODEX_RESULT_AUTHOR_EMAIL"]; name != "" && email != "" && !strings.ContainsAny(name+email, "\x00\r\n") {
@@ -395,10 +398,11 @@ func commitControlled(ctx context.Context, work, gitBinary string, spec wp.Spec,
 	if e != nil || top != work {
 		return "", errControl
 	}
-	validation := exec.CommandContext(ctx, spec.ValidationCommand[0], spec.ValidationCommand[1:]...)
+	valBin := resolveExecutableInPath(spec.ValidationCommand[0], validationPath)
+	validation := exec.CommandContext(ctx, valBin, spec.ValidationCommand[1:]...)
 	validation.Dir = work
 	validation.Env = []string{
-		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"PATH=" + validationPath,
 		"HOME=" + homeDir,
 		"XDG_CACHE_HOME=" + cacheDir,
 		"GOCACHE=" + goCache,
@@ -406,6 +410,7 @@ func commitControlled(ctx context.Context, work, gitBinary string, spec wp.Spec,
 		"GOPATH=" + goPath,
 		"GOTMPDIR=" + tmpDir,
 		"TMPDIR=" + tmpDir,
+		"PUB_CACHE=" + pubCache,
 		"LANG=C",
 		"LC_ALL=C",
 	}
@@ -434,6 +439,22 @@ func commitControlled(ctx context.Context, work, gitBinary string, spec wp.Spec,
 		return "", errControl
 	}
 	return oid, nil
+}
+
+func resolveExecutableInPath(name, pathValue string) string {
+	if name == "" || strings.Contains(name, "/") {
+		return name
+	}
+	for _, dir := range strings.Split(pathValue, ":") {
+		if dir == "" {
+			continue
+		}
+		candidate := filepath.Join(dir, name)
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return candidate
+		}
+	}
+	return name
 }
 
 type boundedControlOutput struct {
