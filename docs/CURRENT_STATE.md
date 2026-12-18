@@ -1,5 +1,20 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-12-18 (Autonomous hardening & live convergence: StopUnknown fix, unified 5-binary release, custody timer, UI BFF & containerd cleanup)
+
+Recorded after merging PR #262 (`0860d80`) and aligning Ansible deployment templates.
+
+- **Cancellation & operator hardening (PR #262, `0860d80`)**:
+  - `WorkerCoordinator.ReconcileMaintenance` (`internal/executor/k3s/cancellation.go`) transitions `execution_maintenance` from `SUBMITTING` to `UNKNOWN` when a worker returns terminal `StopUnknown` (`State: "UNKNOWN"`).
+  - `cmd/codex-publish` strips leading UTF-8 BOM from `--github-token-file` and `GITHUB_TOKEN`.
+  - `cmd/codex-custody` supports `--max-usage-pct` and `--check-invariants` (`unknown_attempts=0`, `open_release=0`) for automated alerting.
+- **Unified `<controller-guest>` deployment & hourly custody timer (`0860d80`)**:
+  All 5 host binaries (`codex-controller-v3`, `codex-mcp-gateway`, `codex-task-ui-bff`, `codex-publish`, `codex-custody`) converged onto the single `<controller-guest>` release directory `0860d80`, superseded older binary directories removed, and `codex-custody-check.timer` enabled (`--max-usage-pct 80 --check-invariants`).
+- **Live UI BFF & containerd verification**:
+  Verified `codex-task-ui-bff` (`GET /ui/api/status` -> `200`, `read_only: true`, `tasks: 46`; `GET /ui/api/tasks/.../diff` -> `200` returning clean `CLEAN_CACHE_E2E.txt` diff; `POST /ui/api/tasks` -> `403 read_only_mode`). Pruned 3 superseded `codex-worker` containerd images on `<k3s-worker-vm>`, retaining only active `localhost/codex-worker@sha256:92b1e07bad0602e45f66f1beffd1e092c3bb74ea9361e279f092cbec83edefa9` (`4598563`).
+- **Ansible role alignment**:
+  Added optional `homelab_install_ops_clis` and `homelab_custody_check_enabled` support to `deploy/ansible/roles/controller`.
+
 ## Checkpoint: 2026-12-18 (Ops hardening, Draft PR E2E, Hermes gateway activation, chaos drills, legacy cleanup)
 
 Recorded after merging PR #258 (`9a8eae7`) and PR #259 (`4598563`) and completing full operational verification across `<controller-guest>`, `<k3s-worker-vm>`, `<build-guest>`, and `<hermes-guest>`.
