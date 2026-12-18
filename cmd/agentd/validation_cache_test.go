@@ -82,3 +82,14 @@ func TestResolveExecutableInPathAndPubCache(t *testing.T) {
 		t.Fatalf("resolveExecutableInPath(/bin/sh) = %q", passthrough)
 	}
 }
+
+func TestEmberModelUsesToolLoopWithXHighEffort(t *testing.T) {
+	t.Parallel()
+	if !isToolLoopEnvironment([]string{"CODEX_MODEL=muse-ember-1.1"}) {
+		t.Fatal("expected muse-ember-1.1 to select tool-loop runner")
+	}
+	effort, err := configuredReasoningEffort("muse-ember-1.1", "xhigh")
+	if err != nil || effort != "xhigh" {
+		t.Fatalf("configuredReasoningEffort(muse-ember-1.1) = (%q, %v), want (xhigh, nil)", effort, err)
+	}
+}

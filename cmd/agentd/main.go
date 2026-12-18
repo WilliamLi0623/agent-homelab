@@ -206,10 +206,10 @@ func newConfiguredRunner(environment []string) (runner, error) {
 	model := strings.TrimSpace(values["CODEX_MODEL"])
 	profile := strings.TrimSpace(values["CODEX_MODEL_PROFILE"])
 	loopModel := model
-	if loopModel != "muse-spark-1.3-contributor" && loopModel != "glm-5.3-flash" {
+	if loopModel != "muse-spark-1.3-contributor" && loopModel != "muse-ember-1.1" && loopModel != "glm-5.3-flash" {
 		loopModel = profile
 	}
-	if loopModel != "muse-spark-1.3-contributor" && loopModel != "glm-5.3-flash" {
+	if loopModel != "muse-spark-1.3-contributor" && loopModel != "muse-ember-1.1" && loopModel != "glm-5.3-flash" {
 		return nil, errors.New("tool-loop runner is not configured for this model profile")
 	}
 	workspace := strings.TrimSpace(values["CODEX_WORKSPACE"])
@@ -228,7 +228,7 @@ func newConfiguredRunner(environment []string) (runner, error) {
 	manualContinuation := false
 	switch values["CODEX_WIRE_API"] {
 	case "responses":
-		if loopModel != "muse-spark-1.3-contributor" {
+		if loopModel != "muse-spark-1.3-contributor" && loopModel != "muse-ember-1.1" {
 			return nil, errors.New("GLM requires CODEX_WIRE_API=chat-completions")
 		}
 		client = muse.NewHTTPClient(baseURL, values["CODEX_API_KEY"], nil)
@@ -249,6 +249,7 @@ func configuredReasoningEffort(model, configured string) (string, error) {
 	want := map[string]string{
 		"glm-5.3-flash":              "max",
 		"muse-spark-1.3-contributor": "xhigh",
+		"muse-ember-1.1":             "xhigh",
 	}[model]
 	if want == "" {
 		return strings.TrimSpace(configured), nil

@@ -269,11 +269,15 @@ func (c *RemoteController) CallTool(ctx context.Context, name string, args json.
 		return out, nil
 	case "dispatch_task":
 		var in dispatchTaskArguments
-		if remoteArgs(args, &in) != nil || !remoteID(in.TaskID) || !remoteID(in.AttemptID) || empty(in.Prompt) || len(in.ValidationCommand) == 0 || empty(in.ValidationCommand[0]) {
+		if remoteArgs(args, &in) != nil || !remoteID(in.TaskID) || !remoteID(in.AttemptID) || empty(in.Prompt) || (len(in.ValidationCommand) > 0 && empty(in.ValidationCommand[0])) {
 			return nil, ErrInvalidArguments
 		}
+		payload := map[string]any{"attempt_id": in.AttemptID, "prompt": in.Prompt}
+		if len(in.ValidationCommand) > 0 {
+			payload["validation_command"] = in.ValidationCommand
+		}
 		var out DispatchTaskResult
-		status, err := c.exchange(ctx, http.MethodPost, "/v1/tasks/"+url.PathEscape(in.TaskID)+"/dispatch", map[string]any{"attempt_id": in.AttemptID, "prompt": in.Prompt, "validation_command": in.ValidationCommand}, &out)
+		status, err := c.exchange(ctx, http.MethodPost, "/v1/tasks/"+url.PathEscape(in.TaskID)+"/dispatch", payload, &out)
 		if err != nil {
 			return nil, err
 		}

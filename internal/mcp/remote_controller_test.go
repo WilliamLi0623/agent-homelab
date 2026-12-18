@@ -27,8 +27,13 @@ func TestRemoteControllerRoutesEveryToolWithoutLocalState(t *testing.T) {
 		{"cancel_task", `{"task_id":"task-a"}`, "POST", "/v1/tasks/task-a/cancellations", `{"task":` + remoteTaskFixture + `,"cancellation":{"id":"cancel-a","task_id":"task-a","outcome":"CANCELLED","state":"REQUESTED","cleanup_state":"PENDING"}}`, 202},
 		{"get_task_events", `{"task_id":"task-a"}`, "GET", "/v1/tasks/task-a/events", `{"events":[{"id":"event-a","type":"task.created","created_at":"2026-11-10T00:00:00Z","payload":"do-not-forward"}]}`, 200},
 		{"dispatch_task", `{"task_id":"task-a","attempt_id":"attempt-a","prompt":"change","validation_command":["git","diff","--check"]}`, "POST", "/v1/tasks/task-a/dispatch", `{"task_id":"task-a","attempt_id":"attempt-a","claim_id":"claim-a","vmid":3001,"job_id":"job-a","state":"PENDING"}`, 202},
+		{"dispatch_task_workflow_default", `{"task_id":"task-a","attempt_id":"attempt-a","prompt":"change"}`, "POST", "/v1/tasks/task-a/dispatch", `{"task_id":"task-a","attempt_id":"attempt-a","claim_id":"claim-a","vmid":3001,"job_id":"job-a","state":"PENDING"}`, 202},
 	} {
 		t.Run(tc.tool, func(t *testing.T) {
+			toolName := tc.tool
+			if toolName == "dispatch_task_workflow_default" {
+				toolName = "dispatch_task"
+			}
 			calls := 0
 			token := strings.Repeat("upstream-", 5)
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -40,6 +45,15 @@ func TestRemoteControllerRoutesEveryToolWithoutLocalState(t *testing.T) {
 					var body map[string]string
 					if json.NewDecoder(r.Body).Decode(&body) != nil || body["idempotency_key"] != "same-key" || body["task_id"] != "" {
 						t.Error("continuation identity changed or introduced a second ledger key")
+					}
+				}
+				if tc.tool == "dispatch_task_workflow_default" {
+					var body map[string]any
+					if json.NewDecoder(r.Body).Decode(&body) != nil {
+						t.Error("invalid dispatch json body")
+					}
+					if _, exists := body["validation_command"]; exists {
+						t.Errorf("expected validation_command to be omitted when resolved by workflow contract: %+v", body)
 					}
 				}
 				w.Header().Set("Content-Type", "application/json")
@@ -55,7 +69,7 @@ func TestRemoteControllerRoutesEveryToolWithoutLocalState(t *testing.T) {
 			if err != nil || server.store != nil {
 				t.Fatalf("remote server acquired local state: %v", err)
 			}
-			result, err := server.CallTool(context.Background(), tc.tool, json.RawMessage(tc.arguments))
+			result, err := server.CallTool(context.Background(), toolName, json.RawMessage(tc.arguments))
 			if err != nil || calls != 1 {
 				t.Fatalf("proxy call: calls=%d err=%v", calls, err)
 			}

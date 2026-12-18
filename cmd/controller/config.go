@@ -454,6 +454,12 @@ func loadRouteConfig() (modelrouter.RouteConfig, error) {
 			if _, err := modelrouter.Resolve(modelrouter.ModeFixedSpark, modelrouter.RoleWorker, config); err != nil {
 				return modelrouter.RouteConfig{}, fmt.Errorf("strong spark worker route is not configured: %w", err)
 			}
+		case "muse-ember-1.1":
+			config.StrongWorkerMode = modelrouter.ModeFixedEmber
+			config.Ember = modelrouter.RouteSettings{Provider: "cch", Model: "muse-ember-1.1", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "xhigh", BaseURL: cchBase, SecretName: cchSecret, SecretKey: cchKey}
+			if _, err := modelrouter.Resolve(modelrouter.ModeFixedEmber, modelrouter.RoleWorker, config); err != nil {
+				return modelrouter.RouteConfig{}, fmt.Errorf("strong ember worker route is not configured: %w", err)
+			}
 		case "gpt-6.3-astra":
 			if openAIBase == "" {
 				openAIBase = "https://api.openai.com/v1"
@@ -464,7 +470,7 @@ func loadRouteConfig() (modelrouter.RouteConfig, error) {
 				return modelrouter.RouteConfig{}, fmt.Errorf("strong OpenAI worker route is not configured: %w", err)
 			}
 		default:
-			return modelrouter.RouteConfig{}, fmt.Errorf("CODEX_CONTROLLER_STRONG_WORKER_MODEL must be empty, muse-spark-1.3-contributor, or gpt-6.3-astra")
+			return modelrouter.RouteConfig{}, fmt.Errorf("CODEX_CONTROLLER_STRONG_WORKER_MODEL must be empty, muse-spark-1.3-contributor, muse-ember-1.1, or gpt-6.3-astra")
 		}
 		return config, nil
 	}
@@ -500,12 +506,13 @@ func routingStateTokenFromEnvironment() string {
 
 func configuredReasoningEffort(model, profile, configured string) (string, error) {
 	selected := strings.TrimSpace(model)
-	if selected != "muse-spark-1.3-contributor" && selected != "glm-5.3-flash" {
+	if selected != "muse-spark-1.3-contributor" && selected != "muse-ember-1.1" && selected != "glm-5.3-flash" {
 		selected = strings.TrimSpace(profile)
 	}
 	want := map[string]string{
 		"glm-5.3-flash":              "max",
 		"muse-spark-1.3-contributor": "xhigh",
+		"muse-ember-1.1":             "xhigh",
 		"gpt-6.3-astra":              "medium",
 	}[selected]
 	configured = strings.TrimSpace(configured)

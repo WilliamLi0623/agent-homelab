@@ -235,6 +235,7 @@ func TestDualTierStrongWorkerRoutingAndToolchainConfig(t *testing.T) {
 		wantWire   string
 	}{
 		{"spark strong", "muse-spark-1.3-contributor", "fixed_spark", "muse-spark-1.3-contributor", "xhigh", "cch", "responses"},
+		{"ember strong", "muse-ember-1.1", "fixed_ember", "muse-ember-1.1", "xhigh", "cch", "responses"},
 		{"astra63 strong", "gpt-6.3-astra", "normal", "gpt-6.3-astra", "medium", "openai", "responses"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -1,5 +1,14 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-12-18 (Repository WORKFLOW.md, MCP optional validation, Ansible role sync, and `muse-ember-1.1` strong-tier readiness)
+
+- **Repository `WORKFLOW.md` & MCP gateway pass-through**:
+  Added root `WORKFLOW.md` (`validation_command: ["go", "test", "./internal/workflowcontract/..."]`, `profile: "worker"`), updated `internal/mcp/server.go` and `internal/mcp/remote_controller.go` so `dispatch_task` permits omitted `validation_command` (resolved and gated by Controller `WORKFLOW.md` + `CODEX_WORKFLOW_ALLOWLIST_FILE`), and deployed the updated `codex-mcp-gateway` alongside `codex-controller-v3` and `workflow-allowlist.json` on `<controller-guest>`.
+- **Ansible controller role convergence**:
+  Synced `CODEX_CONTROLLER_STRONG_WORKER_MODEL`, `KUBERNETES_TOOLCHAIN_HOST_PATH`, `KUBERNETES_TOOLCHAIN_PATHS`, `KUBERNETES_RUNTIME_CLASS_NAME`, and `CODEX_WORKFLOW_ALLOWLIST_FILE` into `deploy/ansible/roles/controller/{defaults/main.yml,templates/controller.env.j2}`.
+- **`muse-ember-1.1` (`fixed_ember`) strong-tier route readiness**:
+  Added `ModeFixedEmber` (`fixed_ember`, `muse-ember-1.1`, `responses`, `xhigh`) across `internal/modelrouter`, `internal/store`, `cmd/controller`, and `cmd/agentd` alongside `gpt-6.3-astra` (`medium`) so either CC Hub Ember capacity or direct OpenAI Secrets can power `worker-strong`.
+
 ## Checkpoint: 2026-12-18 (Phase 1–3 Evolution: Console UX, Workflow Contracts, Write-back, Observability & Tightening)
 
 - **Phase 1 — Read-only Task Console UX overhaul (PR #274, `0275304`)**:
