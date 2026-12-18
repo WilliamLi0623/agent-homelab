@@ -32,8 +32,10 @@ type Runner struct {
 	ManualContinuation bool
 }
 
+const defaultMaxTurns = 32
+
 func NewRunner(client ResponsesClient, terminal *Terminal, model string) *Runner {
-	return &Runner{Client: client, Terminal: terminal, Model: model, MaxTurns: 8}
+	return &Runner{Client: client, Terminal: terminal, Model: model, MaxTurns: defaultMaxTurns}
 }
 
 func (r *Runner) Run(ctx context.Context, prompt string) (RunResult, error) {
@@ -51,7 +53,7 @@ func (r *Runner) Run(ctx context.Context, prompt string) (RunResult, error) {
 	}
 	maxTurns := r.MaxTurns
 	if maxTurns <= 0 {
-		maxTurns = 8
+		maxTurns = defaultMaxTurns
 	}
 	request := Request{
 		Model:           r.Model,

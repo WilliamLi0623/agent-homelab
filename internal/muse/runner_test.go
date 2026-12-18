@@ -108,6 +108,26 @@ func TestRunnerPropagatesProviderErrorAndTurnLimit(t *testing.T) {
 	}
 }
 
+func TestNewRunnerDefaultMaxTurnsSupportsMultiStepTasks(t *testing.T) {
+	t.Parallel()
+	responses := make([]Response, 0, 10)
+	for i := 1; i <= 9; i++ {
+		responses = append(responses, functionCallResponse(fmt.Sprintf("resp-%d", i), fmt.Sprintf("call-%d", i), `{"command":"printf ok"}`))
+	}
+	responses = append(responses, messageResponse("resp-10", "done"))
+	runner := NewRunner(&scriptedClient{responses: responses}, NewTerminal(t.TempDir()), "glm-5.3-flash")
+	if runner.MaxTurns != 32 {
+		t.Fatalf("NewRunner().MaxTurns = %d, want 32", runner.MaxTurns)
+	}
+	res, err := runner.Run(context.Background(), "multi-step")
+	if err != nil {
+		t.Fatalf("10-turn Run() error = %v", err)
+	}
+	if res.ResponseID != "resp-10" || res.Text != "done" {
+		t.Fatalf("unexpected RunResult = %+v", res)
+	}
+}
+
 func functionCallResponse(id, callID, arguments string) Response {
 	item, _ := json.Marshal(map[string]any{"type": "function_call", "call_id": callID, "name": "terminal", "arguments": arguments})
 	return Response{ID: id, Status: "requires_action", Output: []json.RawMessage{item}}
