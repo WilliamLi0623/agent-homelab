@@ -33,6 +33,8 @@ type config struct {
 	executionConfig string
 	custodyRoot     string
 	quotaBytes      int64
+	maxUsagePct     float64
+	checkInvariants bool
 	prune           bool
 	olderThan       time.Duration
 	keepLatest      int
@@ -53,6 +55,11 @@ type dbBinding struct {
 	TaskState string
 }
 
+type dbInvariants struct {
+	UnknownAttempts int
+	OpenRelease     int
+}
+
 type keyRecord struct {
 	Key       string    `json:"key"`
 	TaskID    string    `json:"task_id,omitempty"`
@@ -64,20 +71,22 @@ type keyRecord struct {
 }
 
 type outputSummary struct {
-	Mode           string      `json:"mode"`
-	Confirmed      bool        `json:"confirmed"`
-	CustodyRoot    string      `json:"custody_root"`
-	QuotaBytes     int64       `json:"quota_bytes"`
-	TotalBytes     int64       `json:"total_bytes"`
-	UsagePercent   float64     `json:"usage_percent"`
-	TotalKeys      int         `json:"total_keys"`
-	SettledKeys    int         `json:"settled_keys"`
-	LiveKeys       int         `json:"live_keys"`
-	KeptKeys       int         `json:"kept_keys"`
-	DeletedKeys    int         `json:"deleted_keys"`
-	ReclaimedBytes int64       `json:"reclaimed_bytes"`
-	Candidates     []keyRecord `json:"candidates,omitempty"`
-	Keys           []keyRecord `json:"keys,omitempty"`
+	Mode            string      `json:"mode"`
+	Confirmed       bool        `json:"confirmed"`
+	CustodyRoot     string      `json:"custody_root"`
+	QuotaBytes      int64       `json:"quota_bytes"`
+	TotalBytes      int64       `json:"total_bytes"`
+	UsagePercent    float64     `json:"usage_percent"`
+	TotalKeys       int         `json:"total_keys"`
+	SettledKeys     int         `json:"settled_keys"`
+	LiveKeys        int         `json:"live_keys"`
+	KeptKeys        int         `json:"kept_keys"`
+	DeletedKeys     int         `json:"deleted_keys"`
+	ReclaimedBytes  int64       `json:"reclaimed_bytes"`
+	UnknownAttempts *int        `json:"unknown_attempts,omitempty"`
+	OpenRelease     *int        `json:"open_release,omitempty"`
+	Candidates      []keyRecord `json:"candidates,omitempty"`
+	Keys            []keyRecord `json:"keys,omitempty"`
 }
 
 func main() {
@@ -100,6 +109,9 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 	}
 	if cfg.olderThan < 0 {
 		return errors.New("--older-than must be >= 0")
+	}
+	if cfg.maxUsagePct < 0 || cfg.maxUsagePct > 100 {
+		return errors.New("--max-usage-pct must be within [0, 100]")
 	}
 
 	if cfg.executionConfig != "" {
@@ -125,7 +137,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 		cfg.quotaBytes = defaultQuotaBytes
 	}
 
-	bindings, err := loadBindings(ctx, cfg.dbPath)
+	bindings, inv, err := loadBindingsAndInvariants(ctx, cfg.dbPath, cfg.checkInvariants)
 	if err != nil {
 		return err
 	}
@@ -166,8 +178,16 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 		Keys:         records,
 	}
 
+	if cfg.checkInvariants {
+		summary.UnknownAttempts = &inv.UnknownAttempts
+		summary.OpenRelease = &inv.OpenRelease
+	}
+
 	if !cfg.prune {
-		return writeJSON(stdout, summary)
+		if err := writeJSON(stdout, summary); err != nil {
+			return err
+		}
+		return enforceThresholds(cfg, summary, inv)
 	}
 
 	sort.Slice(settled, func(i, j int) bool {
@@ -215,7 +235,20 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 	summary.SettledKeys -= summary.DeletedKeys
 	summary.UsagePercent = roundTwoDecimals(float64(summary.TotalBytes) * 100 / float64(cfg.quotaBytes))
 
-	return writeJSON(stdout, summary)
+	if err := writeJSON(stdout, summary); err != nil {
+		return err
+	}
+	return enforceThresholds(cfg, summary, inv)
+}
+
+func enforceThresholds(cfg config, summary outputSummary, inv dbInvariants) error {
+	if cfg.maxUsagePct > 0 && summary.UsagePercent >= cfg.maxUsagePct {
+		return fmt.Errorf("custody usage %.2f%% reached threshold %.2f%%", summary.UsagePercent, cfg.maxUsagePct)
+	}
+	if cfg.checkInvariants && (inv.UnknownAttempts > 0 || inv.OpenRelease > 0) {
+		return fmt.Errorf("database invariants failed: unknown_attempts=%d open_release=%d", inv.UnknownAttempts, inv.OpenRelease)
+	}
+	return nil
 }
 
 func parseFlags(args []string, getenv func(string) string) (config, error) {
@@ -235,6 +268,8 @@ func parseFlags(args []string, getenv func(string) string) (config, error) {
 	fs.StringVar(&cfg.executionConfig, "execution-config", cfg.executionConfig, "Path to controller execution JSON")
 	fs.StringVar(&cfg.custodyRoot, "custody-root", "", "Path to controller custody root")
 	fs.Int64Var(&cfg.quotaBytes, "quota-bytes", 0, "Custody byte quota override")
+	fs.Float64Var(&cfg.maxUsagePct, "max-usage-pct", 0, "Fail if custody usage reaches this percentage (0 disables)")
+	fs.BoolVar(&cfg.checkInvariants, "check-invariants", false, "Verify SQLite unknown_attempts=0 and open_release=0")
 	fs.BoolVar(&cfg.prune, "prune", false, "Identify (and with --confirm, remove) stale settled custody keys")
 	fs.DurationVar(&cfg.olderThan, "older-than", cfg.olderThan, "Minimum age of settled keys eligible for pruning")
 	fs.IntVar(&cfg.keepLatest, "keep-latest", cfg.keepLatest, "Minimum number of newest settled keys to retain")
@@ -245,17 +280,21 @@ func parseFlags(args []string, getenv func(string) string) (config, error) {
 	return cfg, nil
 }
 
-func loadBindings(ctx context.Context, dbPath string) (map[string]dbBinding, error) {
+func loadBindingsAndInvariants(ctx context.Context, dbPath string, checkInvariants bool) (map[string]dbBinding, dbInvariants, error) {
 	out := make(map[string]dbBinding)
+	var inv dbInvariants
 	if dbPath == "" {
-		return out, nil
+		if checkInvariants {
+			return nil, inv, errors.New("--check-invariants requires a valid --db path")
+		}
+		return out, inv, nil
 	}
 	if _, err := os.Stat(dbPath); err != nil {
-		return nil, fmt.Errorf("stat controller database: %w", err)
+		return nil, inv, fmt.Errorf("stat controller database: %w", err)
 	}
 	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout%3d5000&_pragma=query_only%3dON")
 	if err != nil {
-		return nil, fmt.Errorf("open controller database: %w", err)
+		return nil, inv, fmt.Errorf("open controller database: %w", err)
 	}
 	defer db.Close()
 
@@ -264,7 +303,7 @@ func loadBindings(ctx context.Context, dbPath string) (map[string]dbBinding, err
 		FROM execution_inputs ei
 		LEFT JOIN tasks t ON t.id = ei.task_id`)
 	if err != nil {
-		return nil, fmt.Errorf("query execution inputs: %w", err)
+		return nil, inv, fmt.Errorf("query execution inputs: %w", err)
 	}
 	defer rows.Close()
 
@@ -272,15 +311,23 @@ func loadBindings(ctx context.Context, dbPath string) (map[string]dbBinding, err
 		var taskID, attemptID, specSHA, state string
 		var rev int64
 		if err := rows.Scan(&taskID, &attemptID, &specSHA, &rev, &state); err != nil {
-			return nil, fmt.Errorf("scan execution input: %w", err)
+			return nil, inv, fmt.Errorf("scan execution input: %w", err)
 		}
 		key := custodyKey(specSHA, rev)
 		out[key] = dbBinding{TaskID: taskID, AttemptID: attemptID, TaskState: state}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate execution inputs: %w", err)
+		return nil, inv, fmt.Errorf("iterate execution inputs: %w", err)
 	}
-	return out, nil
+	if checkInvariants {
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM task_attempts WHERE state='UNKNOWN'`).Scan(&inv.UnknownAttempts); err != nil {
+			return nil, inv, fmt.Errorf("query unknown_attempts: %w", err)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM release_progress WHERE state!='COMPLETED'`).Scan(&inv.OpenRelease); err != nil {
+			return nil, inv, fmt.Errorf("query open_release: %w", err)
+		}
+	}
+	return out, inv, nil
 }
 
 func custodyKey(specSHA string, revision int64) string {
