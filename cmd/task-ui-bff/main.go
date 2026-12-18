@@ -354,6 +354,8 @@ func setSecurityHeaders(header http.Header) {
 	header.Set("X-Content-Type-Options", "nosniff")
 	header.Set("X-Frame-Options", "DENY")
 	header.Set("Referrer-Policy", "no-referrer")
+	header.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+	header.Set("Cross-Origin-Opener-Policy", "same-origin")
 }
 
 func tryAcquire(slots chan struct{}) bool {
@@ -381,6 +383,11 @@ func serveStatic(writer http.ResponseWriter, request *http.Request, directory st
 		return
 	}
 	defer root.Close()
+	if strings.HasPrefix(request.URL.Path, "/assets/") {
+		writer.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		writer.Header().Set("Cache-Control", "no-cache")
+	}
 	http.FileServerFS(staticFS{root.FS()}).ServeHTTP(writer, request)
 }
 

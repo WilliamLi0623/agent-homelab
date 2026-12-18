@@ -24,4 +24,28 @@ func TestUIBFFServesOptionalStaticDirectoryWithoutExposingAPIToken(t *testing.T)
 	if response.Code != http.StatusOK || response.Body.String() != "<title>Codex task console</title>" {
 		t.Fatalf("static response = %d %q, want fixture", response.Code, response.Body.String())
 	}
+	if got := response.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("index Cache-Control = %q, want no-cache", got)
+	}
+	if got := response.Header().Get("Permissions-Policy"); got != "camera=(), microphone=(), geolocation=()" {
+		t.Fatalf("Permissions-Policy = %q", got)
+	}
+	if got := response.Header().Get("Cross-Origin-Opener-Policy"); got != "same-origin" {
+		t.Fatalf("Cross-Origin-Opener-Policy = %q, want same-origin", got)
+	}
+
+	if err := os.MkdirAll(filepath.Join(directory, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(directory, "assets", "app-abc123.js"), []byte("console.log(1)"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	assetResp := httptest.NewRecorder()
+	newUIHandler(config).ServeHTTP(assetResp, httptest.NewRequest(http.MethodGet, "/assets/app-abc123.js", nil))
+	if assetResp.Code != http.StatusOK {
+		t.Fatalf("asset status = %d", assetResp.Code)
+	}
+	if got := assetResp.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+		t.Fatalf("asset Cache-Control = %q, want immutable", got)
+	}
 }

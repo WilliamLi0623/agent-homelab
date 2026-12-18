@@ -14,6 +14,7 @@ export const en = {
   "common.copy": "Copy",
   "common.copied": "Copied",
   "common.copyFailed": "Copy failed",
+  "common.skipToContent": "Skip to main content",
 
   // Task console page
   "console.documentTitle": "Codex Task Console",
@@ -79,6 +80,8 @@ export const en = {
   "detail.baseRef": "Base ref",
   "detail.execution": "Execution",
   "detail.taskId": "Task ID",
+  "detail.createdAt": "Created at",
+  "detail.idempotencyKey": "Idempotency key",
   "detail.attempts": "Attempts",
   "detail.startAttempt": "Start attempt",
   "detail.attemptNumber": "Attempt {number}",
@@ -115,6 +118,9 @@ export const en = {
   "detail.custody.truncated": "Showing a bounded excerpt; the full patch exceeded the display limit.",
   "detail.diff.fileSummary": "+{additions} / -{deletions}",
   "detail.diff.fileCount": { one: "{count} file", other: "{count} files" },
+  "detail.diff.expandAll": "Expand all",
+  "detail.diff.collapseAll": "Collapse all",
+  "detail.diff.jumpToFile": "Jump to file",
   "detail.handoff.title": "Operator publication handoff",
   "detail.handoff.hint": "Run dry-run on the Controller host to verify the commit before adding --confirm.",
   "detail.handoff.notPushed": "PUBLISHING / SUCCEEDED stays local until published",
@@ -126,6 +132,11 @@ export const en = {
   "detail.handoff.pullRequest": "Pull request",
   "detail.reconcileHold": "An attempt is in UNKNOWN state: reconcile on the Controller before retrying.",
   "detail.handleInHermes": "This console is read-only; Hermes Kanban schedules retries and follow-up cards.",
+  "detail.retryHandoff.title": "Failure & retry handoff",
+  "detail.retryHandoff.hint": "Follow D40: create a linked retry card in Hermes Kanban instead of mutating the old Controller task.",
+  "detail.retryHandoff.failureClass": "Failure class",
+  "detail.retryHandoff.nextKey": "Next retry key",
+  "detail.retryHandoff.command": "Hermes retry command",
 
   // Cancellation notices
   "cancel.attempt.pending": "Attempt {id}: cancellation is pending; work is not yet confirmed stopped.",

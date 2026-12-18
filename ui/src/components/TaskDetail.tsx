@@ -6,7 +6,9 @@ import type { CancellationIdentity } from "../api/controller";
 import { useI18n } from "../i18n/context";
 import type { Message, MessageKey } from "../i18n/types";
 import DiffView from "./DiffView";
+import CopyButton from "./CopyButton";
 import HandoffCard from "./HandoffCard";
+import RetryHandoffCard from "./RetryHandoffCard";
 import { failureCodeKey, failureDetailMessages, stateKey } from "./labels";
 import StateBadge from "./StateBadge";
 
@@ -140,6 +142,8 @@ export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: 
   const nextGeneration = useRef(0);
   const shownGeneration = useRef(0);
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const seenEventIDs = useRef<Set<string>>(new Set());
+  const loadedDiffAttemptID = useRef<string | undefined>(undefined);
 
   const latestAttempt = useMemo(() => attempts.reduce<TaskAttempt | undefined>((latest, attempt) => !latest || attempt.number > latest.number ? attempt : latest, undefined), [attempts]);
   const completedAttempt = useMemo(
@@ -169,7 +173,7 @@ export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: 
     return true;
   }
 
-  async function refresh(requestedID = taskID): Promise<void> {
+  async function refresh(requestedID = taskID, forceDiff = false): Promise<Task | undefined> {
     const generation = claim(requestedID);
     const [nextTask, nextAttempts, nextMessages, nextEvents] = await Promise.all([
       getTask(requestedID),
@@ -177,7 +181,10 @@ export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: 
       getTaskMessages(requestedID),
       getTaskEvents(requestedID),
     ]);
-    if (!showTask(requestedID, nextTask, generation)) return;
+    if (!showTask(requestedID, nextTask, generation)) return undefined;
+    for (const item of nextEvents) {
+      seenEventIDs.current.add(item.id);
+    }
     setAttempts(nextAttempts);
     setMessages(nextMessages);
     setEvents(nextEvents);
@@ -185,86 +192,107 @@ export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: 
       .filter((item) => item.state === "COMPLETED")
       .reduce<TaskAttempt | undefined>((latest, item) => !latest || item.number > latest.number ? item : latest, undefined);
     if (completed) {
-      setDiffLoading(true);
-      setDiffError(undefined);
-      getAttemptDiff(requestedID, completed.id)
-        .then((nextDiff) => {
-          if (mounted.current && requestedID === currentTaskID.current) {
-            setDiff(nextDiff);
-            setDiffError(undefined);
-          }
-        })
-        .catch((cause: unknown) => {
-          if (mounted.current && requestedID === currentTaskID.current) {
-            setDiff(undefined);
-            setDiffError(cause instanceof ControllerError && cause.errorClass === "not-found" ? "not-found" : "load-failed");
-          }
-        })
-        .finally(() => {
-          if (mounted.current && requestedID === currentTaskID.current) setDiffLoading(false);
-        });
+      if (forceDiff || loadedDiffAttemptID.current !== completed.id) {
+        loadedDiffAttemptID.current = completed.id;
+        setDiffLoading(true);
+        setDiffError(undefined);
+        getAttemptDiff(requestedID, completed.id)
+          .then((nextDiff) => {
+            if (mounted.current && requestedID === currentTaskID.current) {
+              setDiff(nextDiff);
+              setDiffError(undefined);
+            }
+          })
+          .catch((cause: unknown) => {
+            if (mounted.current && requestedID === currentTaskID.current) {
+              loadedDiffAttemptID.current = undefined;
+              setDiff(undefined);
+              setDiffError(cause instanceof ControllerError && cause.errorClass === "not-found" ? "not-found" : "load-failed");
+            }
+          })
+          .finally(() => {
+            if (mounted.current && requestedID === currentTaskID.current) setDiffLoading(false);
+          });
+      }
     } else {
+      loadedDiffAttemptID.current = undefined;
       setDiff(undefined);
       setDiffError(undefined);
       setDiffLoading(false);
     }
+    return nextTask;
   }
 
   useEffect(() => {
     let active = true;
     let reconnectStreak = 0;
+    let subscription: { close(): void } | undefined;
+    seenEventIDs.current = new Set();
+    loadedDiffAttemptID.current = undefined;
     setLoading(true);
     setError(undefined);
     setNotice(undefined);
+    setDiff(undefined);
     setStreamStatus("connecting");
     setSessionExpired(false);
+
     void refresh(taskID)
+      .then((initialTask) => {
+        if (!active) return;
+        if (initialTask && terminalTaskStates.has(initialTask.state)) {
+          setStreamStatus("ended");
+          return;
+        }
+        subscription = subscribeToTaskEvents(taskID, {
+          onEvent(event) {
+            if (!active) return;
+            if (seenEventIDs.current.has(event.id)) return;
+            seenEventIDs.current.add(event.id);
+            setEvents((current) => current.some((item) => item.id === event.id) ? current : [...current, event]);
+            if (refreshTimer.current !== undefined) clearTimeout(refreshTimer.current);
+            refreshTimer.current = setTimeout(() => {
+              refreshTimer.current = undefined;
+              if (active) void refresh(taskID).catch(() => undefined);
+            }, EVENT_REFRESH_DEBOUNCE_MS);
+          },
+          onStatus(status) {
+            if (!active) return;
+            setStreamStatus(status);
+            if (status === "live" || status === "ended") {
+              reconnectStreak = 0;
+              setSessionExpired(false);
+              return;
+            }
+            if (status === "reconnecting") {
+              reconnectStreak += 1;
+              if (reconnectStreak >= 3) {
+                void getUIStatus()
+                  .then(() => undefined)
+                  .catch((cause: unknown) => {
+                    if (active && cause instanceof ControllerError && cause.errorClass === "access-session") {
+                      setSessionExpired(true);
+                    }
+                  });
+              }
+            }
+          },
+          onError() {
+            if (active) setError(new ControllerError(0, "error.events.malformed"));
+          },
+        });
+      })
       .catch((cause: unknown) => {
         if (active) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "error.task.loadDetail"));
       })
       .finally(() => active && setLoading(false));
-    const subscription = subscribeToTaskEvents(taskID, {
-      onEvent(event) {
-        if (!active) return;
-        setEvents((current) => current.some((item) => item.id === event.id) ? current : [...current, event]);
-        if (refreshTimer.current !== undefined) clearTimeout(refreshTimer.current);
-        refreshTimer.current = setTimeout(() => {
-          refreshTimer.current = undefined;
-          if (active) void refresh(taskID).catch(() => undefined);
-        }, EVENT_REFRESH_DEBOUNCE_MS);
-      },
-      onStatus(status) {
-        if (!active) return;
-        setStreamStatus(status);
-        if (status === "live" || status === "ended") {
-          reconnectStreak = 0;
-          setSessionExpired(false);
-          return;
-        }
-        if (status === "reconnecting") {
-          reconnectStreak += 1;
-          if (reconnectStreak >= 3) {
-            void getUIStatus()
-              .then(() => undefined)
-              .catch((cause: unknown) => {
-                if (active && cause instanceof ControllerError && cause.errorClass === "access-session") {
-                  setSessionExpired(true);
-                }
-              });
-          }
-        }
-      },
-      onError() {
-        if (active) setError(new ControllerError(0, "error.events.malformed"));
-      },
-    });
+
     return () => {
       active = false;
       if (refreshTimer.current !== undefined) {
         clearTimeout(refreshTimer.current);
         refreshTimer.current = undefined;
       }
-      subscription.close();
+      subscription?.close();
     };
   }, [taskID]);
 
@@ -393,7 +421,15 @@ export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: 
       {notice && <div className="notice notice-success" role="status">{t.message(localiseNotice(notice))}</div>}
       {hasUnknownAttempt && <div className="notice notice-warning" role="status">{t("detail.reconcileHold")}</div>}
       {readOnly && ["FAILED", "BLOCKED"].includes(task.state) && <div className="notice notice-info" role="status">{t("detail.handleInHermes")}</div>}
-      <dl className="detail-list"><div><dt>{t("detail.repository")}</dt><dd>{task.repository}</dd></div><div><dt>{t("detail.baseRef")}</dt><dd>{task.base_ref}</dd></div><div><dt>{t("detail.execution")}</dt><dd>{task.execution_class}</dd></div><div><dt>{t("detail.taskId")}</dt><dd className="mono">{task.id}</dd></div></dl>
+      <dl className="detail-list">
+        <div><dt>{t("detail.repository")}</dt><dd>{task.repository}</dd></div>
+        <div><dt>{t("detail.baseRef")}</dt><dd>{task.base_ref}</dd></div>
+        <div><dt>{t("detail.execution")}</dt><dd>{task.execution_class}</dd></div>
+        <div><dt>{t("detail.taskId")}</dt><dd className="mono">{task.id}</dd></div>
+        {task.created_at && <div><dt>{t("detail.createdAt")}</dt><dd><time dateTime={task.created_at}>{format.dateTime(task.created_at)}</time></dd></div>}
+        {task.idempotency_key && <div><dt>{t("detail.idempotencyKey")}</dt><dd className="detail-key-value mono"><span>{task.idempotency_key}</span><CopyButton value={task.idempotency_key} label={t("detail.idempotencyKey")} /></dd></div>}
+      </dl>
+      {readOnly && ["FAILED", "CANCELLED"].includes(task.state) && !hasUnknownAttempt && <RetryHandoffCard task={task} latestAttempt={latestAttempt} />}
 
       <section className="detail-section" aria-labelledby="attempts-title"><div className="subsection-heading"><h3 id="attempts-title">{t("detail.attempts")}</h3><span className="muted-label">{format.number(attempts.length)}</span></div>
         {!readOnly && attempts.length === 0 && <form className="inline-form" onSubmit={submitAttempt}><label htmlFor="attempt-profile">{t("console.form.workerRole")}<output id="attempt-profile" aria-readonly="true">{t("console.form.workerRoleAutomatic")}</output></label><button className="button button-primary" disabled={working}>{t("detail.startAttempt")}</button></form>}

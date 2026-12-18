@@ -63,6 +63,8 @@ function TaskConsole() {
   const [toolchains, setToolchains] = useState<string[]>([]);
   const submission = useRef<SubmissionIntent | undefined>(undefined);
   const hasLoadedTasks = useRef(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const taskRowRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
 
   const loadTaskList = useCallback((initial = false) => {
     return listTasks()
@@ -188,8 +190,49 @@ function TaskConsole() {
   const attention = tasks.filter((task) => ["FAILED", "BLOCKED"].includes(task.state)).length;
   const effectiveReadOnly = readOnly !== false;
 
+  useEffect(() => {
+    function isEditableTarget(target: EventTarget | null): boolean {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+    }
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.key === "Escape" && document.activeElement === searchInputRef.current) {
+        event.preventDefault();
+        if (searchQuery) setSearchQuery("");
+        else searchInputRef.current?.blur();
+        return;
+      }
+      if (isEditableTarget(event.target)) return;
+      if (event.key === "/") {
+        event.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
+      if ((event.key === "j" || event.key === "ArrowDown" || event.key === "k" || event.key === "ArrowUp") && visibleTasks.length > 0) {
+        event.preventDefault();
+        const delta = event.key === "j" || event.key === "ArrowDown" ? 1 : -1;
+        const currentIndex = visibleTasks.findIndex((task) => task.id === selectedID);
+        const nextIndex = currentIndex < 0 ? 0 : Math.min(visibleTasks.length - 1, Math.max(0, currentIndex + delta));
+        const nextTask = visibleTasks[nextIndex];
+        if (nextTask) {
+          setSelectedID(nextTask.id);
+          const button = taskRowRefs.current.get(nextTask.id);
+          button?.scrollIntoView?.({ block: "nearest" });
+        }
+      }
+    }
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [visibleTasks, selectedID, searchQuery]);
+
   return (
     <div className="app-shell">
+      <a className="skip-link" href="#main-content">{t("common.skipToContent")}</a>
       <header className="topbar">
         <div className="brand"><span className="brand-mark" aria-hidden="true" /> <span>{t("console.brand")}</span></div>
         <button type="button" className="menu-button" aria-expanded={mobileNavOpen} aria-controls="main-nav" onClick={() => setMobileNavOpen((open) => !open)}>{t("console.menu")}</button>
@@ -203,7 +246,7 @@ function TaskConsole() {
         <LanguageSwitcher />
       </header>
 
-      <main className="main-content">
+      <main id="main-content" className="main-content" tabIndex={-1}>
         <section className="page-intro" aria-labelledby="page-title">
           <div>
             <p className="eyebrow">{t("console.intro.eyebrow")}</p>
@@ -246,13 +289,13 @@ function TaskConsole() {
               </label>
               <label className="task-filter task-filter--search">
                 <span>{t("console.filter.search")}</span>
-                <input type="search" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder={t("console.filter.searchPlaceholder")} />
+                <input ref={searchInputRef} type="search" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder={t("console.filter.searchPlaceholder")} />
               </label>
             </div>
             {loading && <p className="state-message" role="status">{t("console.list.loading")}</p>}
             {!loading && tasks.length === 0 && <p className="state-message">{effectiveReadOnly ? t("console.list.emptyReadOnly") : t("console.list.empty")}</p>}
             {!loading && tasks.length > 0 && visibleTasks.length === 0 && <p className="state-message">{t("console.filter.noMatch")}</p>}
-            {!loading && visibleTasks.length > 0 && <ul className="task-list" role="list">{visibleTasks.map((task) => <li key={task.id}><button type="button" aria-current={task.id === selectedID ? "true" : undefined} className={task.id === selectedID ? "task-row is-selected" : "task-row"} onClick={() => setSelectedID(task.id)}><span className="task-row-main"><strong>{task.objective}</strong><span>{task.repository} · {task.base_ref}</span></span><StateBadge kind="task" code={task.state} /></button></li>)}</ul>}
+            {!loading && visibleTasks.length > 0 && <ul className="task-list" role="list">{visibleTasks.map((task) => <li key={task.id}><button ref={(el) => { if (el) taskRowRefs.current.set(task.id, el); else taskRowRefs.current.delete(task.id); }} type="button" aria-current={task.id === selectedID ? "true" : undefined} className={task.id === selectedID ? "task-row is-selected" : "task-row"} onClick={() => setSelectedID(task.id)}><span className="task-row-main"><strong title={task.objective}>{task.objective}</strong><span>{task.repository} · {task.base_ref}</span></span><StateBadge kind="task" code={task.state} /></button></li>)}</ul>}
           </div>
 
           {selectedID ? <TaskDetail key={selectedID} taskID={selectedID} readOnly={effectiveReadOnly} onTaskChanged={updateTask} /> : <aside className="task-detail-panel"><p className="state-message">{effectiveReadOnly ? t("console.detail.placeholderReadOnly") : t("console.detail.placeholder")}</p></aside>}
