@@ -2,68 +2,54 @@
 
 # Agent Homelab
 
-Agent Homelab은 헤드리스 코딩 에이전트를 Proxmox VE 호스트 한 대에서 실행하기 위한 실험적인 셀프 호스팅 컨트롤 플레인입니다. 각 코딩 작업은 수명이 짧은 전용 컨테이너에서 실행됩니다. Controller(컨트롤러)가 템플릿에서 워커를 복제하고, 시도마다 범위를 좁게 제한한 프로토콜로 그 안에서 에이전트를 실행한 뒤, 결과를 Git bundle로 회수하고 워커를 해제합니다. 스케줄링과 우선순위 결정은 Hermes Kanban이 맡고, 실행은 오직 Controller만 맡습니다.
+Agent Homelab은 헤드리스 코딩 에이전트를 격리된 워커에서 실행하기 위한 실험적인 셀프 호스팅 컨트롤 플레인입니다. 각 코딩 작업은 전용 KVM K3s VM 위의 수명이 짧은 Kubernetes Pod에서 실행되며(`CODEX_CAPACITY_MODE=k3s-pod` 및 Kueue 어드미션 스케줄링을 사용하여 기존 동적 Proxmox LXC 워커를 대체), 시도마다 범위를 좁게 제한한 프로토콜로 에이전트를 실행한 뒤 결과를 검증된 Git bundle로 회수하고 Pod를 삭제합니다. 스케줄링과 우선순위 결정은 Hermes Kanban이 맡고, 실행은 오직 Controller만 맡습니다.
 
-> **상태: 개발 중입니다.** 바로 설치해 쓸 수 있는 형태가 아니며, 지원되는 릴리스도 없습니다. 현재 동작하는 부분은 [프로젝트 현황](#프로젝트-현황)을 참고하세요.
-
-이 페이지는 영어 README를 번역한 것입니다. `cmd/`, `deploy/`, `tools/`, `tests/`, `docs/` 아래의 구성 요소 문서는 현재 [영어로만](README.md#repository-layout) 제공됩니다.
+> **상태:** 유지관리자 홈랩에서 실운영 중입니다(전용 KVM K3s 워커 VM의 `k3s-pod` + Kueue, Hermes 인증 TLS MCP 브리지, 읽기 전용 작업 콘솔, Prometheus/Grafana 커스터디 모니터링). 검증된 기능과 배포 경계는 [프로젝트 현황](#프로젝트-현황) 및 [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)를 참고하세요.
 
 ## 아키텍처
 
 ```mermaid
 flowchart LR
-    kanban["Hermes Kanban<br/>(스케줄링)"] -->|"작업"| gateway["MCP 게이트웨이"]
+    kanban["Hermes Kanban<br/>(스케줄링)"] -->|"TLS MCP"| gateway["MCP gateway"]
     gateway --> controller["Controller<br/>(실행)"]
-    console["작업 콘솔<br/>(Cloudflare Access 뒤에 위치)"] --> bff["작업 UI 백엔드"]
+    console["작업 콘솔<br/>(Cloudflare Access 뒤)"] --> bff["Task UI 백엔드<br/>(읽기 전용)"]
     bff --> controller
-    controller -->|"복제 / 해제"| proxmox["Proxmox VE"]
-    controller -->|"Kubernetes Job"| k3s["K3s 서버"]
-    proxmox --> worker["워커 컨테이너<br/>(K3s 에이전트)"]
-    k3s --> worker
-    controller <-->|"워커 프로토콜"| worker
+    controller -->|"Job + Kueue"| k3s["K3s 서버<br/>(KVM 워커 VM)"]
+    k3s --> pod["단기 Worker Pod"]
+    controller <-->|"worker 프로토콜"| pod
+    custody["codex-custody + node_exporter"] -->|"스크랩(방화벽 제한)"| monitor["Prometheus + Grafana"]
 ```
 
-목표 설계입니다. Hermes 연결은 아직 이루어지지 않았습니다([프로젝트 현황](#프로젝트-현황) 참고).
-
-- **Hermes Kanban**은 해야 할 일, 그 우선순위와 기록을 관리합니다. MCP 게이트웨이를 통해 작업 단위로 Controller와 통신합니다. 카드의 시도 하나가 Controller 작업 하나에 대응하며, 카드는 Controller의 실행 상태를 그대로 반영합니다.
-- **Controller**([`cmd/controller`](cmd/controller/))는 실행 상태를 관리합니다. 워커를 생성하고 해제하며, 실행을 시작하고 취소하고, 결과를 수집하는 일은 Controller만 할 수 있습니다. 브랜치를 푸시하거나 풀 리퀘스트를 열지는 않습니다.
-- **워커**는 템플릿에서 복제되는, 수명이 짧은 Proxmox LXC 컨테이너입니다. 각 워커 안에서는 중첩된 K3s 에이전트가 실행되어 클러스터에 합류하고, Controller는 그 노드에서 시도마다 Kubernetes Job을 하나 시작합니다. 워커는 3000–3899, 템플릿은 3900–3902 범위의 VMID를 사용합니다.
-- **워커 프로토콜**([`internal/workerprotocol`](internal/workerprotocol/))은 각 시도를 버전이 매겨진 실행 명세(저장소, 기준 커밋, 브랜치, 검증 명령)에 묶습니다. 제어 요청은 시도마다 따로 인증되며, 결과는 크기 제한이 있는 Git bundle로 반환되고 Controller가 이를 검증한 뒤 보관합니다.
-- **작업 콘솔**([`ui/`](ui/))은 운영과 진단을 위한 UI로, 작업 UI 백엔드([`cmd/task-ui-bff`](cmd/task-ui-bff/))를 통해 제공됩니다. 지원되는 설계에서는 콘솔을 ID 인식 프록시(Cloudflare Access) 뒤에 둡니다. 백엔드는 기본적으로 루프백 주소에서만 수신하며, Access 모드에서는 Access 토큰을 직접 검증합니다.
-
-스케줄링과 실행의 경계는 [소유자 결정](docs/design/controller-kanban-boundary-owner-decision-20261110.md)과 [카드-작업 매핑 설계](docs/design/hermes-controller-card-task-mapping.md)에 기록되어 있습니다. 자세한 내용과 이전 설계에서 대체된 문서 목록은 [docs/architecture.md](docs/architecture.md)를 참고하세요.
+실제 실행은 전용 KVM K3s 워커 VM(`CODEX_CAPACITY_MODE=k3s-pod`) 위에서 Kueue 스케줄링으로 처리되며, Proxmox 호스트는 이미지 갱신 및 헬스체크 운영 스크립트(`tools/ops/refresh-worker-image.sh`, `tools/ops/homelab-healthcheck.sh`)를 담당합니다. [프로젝트 현황](#프로젝트-현황)을 참고하세요.
 
 ## 프로젝트 현황
 
-현재 갖추어진 것:
+실운영 홈랩 환경에서 검증되어 동작 중인 항목:
 
-- Controller, MCP 게이트웨이, 작업 UI 백엔드, 워커 에이전트, 작업 콘솔이 이 저장소에 구현되어 있으며 소스 테스트도 갖추고 있습니다.
-- `main`에서 빌드한 버전이 유지 관리자의 홈랩에서 실행 중이며, 단계적으로 운영에 투입되고 있습니다.
+- **Controller 및 K3s Pod 실행(`k3s-pod` + Kueue)**: 전용 KVM K3s 워커 VM의 단기 Kubernetes Pod에서 작업을 실행하며, 실행 중 Controller 재시작 복구, 프로세스 그룹 단위 취소(`cancel_task` -> `CANCELLED`), 검증된 Git bundle 회수, 완료 후 Pod/Job 자동 정리를 지원합니다.
+- **Hermes TLS MCP 통합**: `hermes-gateway`가 비공개 인증 TLS(`https://<controller-guest>:8090/mcp`)를 통해 8개 실행 도구 허용 목록(`submit_task`, `start_attempt`, `dispatch_task`, `cancel_task`, `get_task`, `get_task_by_idempotency_key`, `list_task_attempts`, `get_task_events`)으로 연결됩니다.
+- **읽기 전용 작업 콘솔(`codex-task-ui-bff` + `ui/dist`)**: React 콘솔, `/ui/api/status`, 시도 diff를 제공하며 모든 쓰기 요청을 차단합니다(`403 read_only_mode`).
+- **운영자 커스터디, 게시 및 모니터링**: `cmd/codex-publish`(`--draft` PR 워크플로 포함), `cmd/codex-custody`(JSON 할당량 조회, `flock` 정리, `--prom-out` Prometheus 메트릭), `tools/ops/`(`homelab-healthcheck.sh`, `refresh-worker-image.sh`), `deploy/monitoring/`(경보 규칙 5개 및 Grafana 대시보드, TCP `9100` 방화벽은 모니터링 게스트만 허용).
 
-아직 연결되지 않았거나 검증되지 않은 것:
-
-- 현재 빌드에서 Controller가 작업을 엔드투엔드로 완료한 적은 아직 없습니다.
-- Hermes Kanban은 아직 Controller에 연결되지 않았습니다.
-
-이전 설계는 동결된 채 참고용으로 보존되어 있습니다. Controller를 거치지 않는 워커 경로(`homelab-ops-mcp`, `homelab-run-agent`)와 예전 Session 도구가 이에 해당합니다. 프로젝트의 공식 현황, 결정 사항, 아직 닫히지 않은 게이트는 [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)에 정리되어 있습니다.
+이전 설계는 동결되어 참고용으로 남아 있습니다: Controller가 없는 워커 경로(`homelab-ops-mcp`, `homelab-run-agent`), 동적 Proxmox LXC 워커, 이전 Session 도구들. 프로젝트의 공식 현황, 설계 결정 및 남은 게이트는 [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)에 정리되어 있습니다.
 
 ## 요구 사항
 
-소스를 빌드하고 테스트하는 데에는 홈랩, 모델 제공자 로그인, 자격 증명이 필요하지 않습니다.
+소스를 빌드하고 테스트하는 데에는 홈랩 환경, 공급자 로그인, 자격 증명이 필요하지 않습니다:
 
-- Go(`go.mod`는 1.25.0을 선언하며, CI는 1.27.5를 사용합니다)
-- Git, Bash, 표준 Unix 유틸리티
-- Python 3(일부 계약 테스트에는 [`tests/requirements.txt`](tests/requirements.txt)의 `PyYAML`도 필요합니다)
-- OpenSSH `ssh-keygen`(로컬 테스트 픽스처에서 사용합니다)
-- Node.js 22와 npm(작업 콘솔용)
+- Go(`go.mod`는 1.25.0을 선언하며 CI는 1.27.5를 사용)
+- Git, Bash 및 표준 Unix 유틸리티
+- Python 3; 일부 계약 테스트에는 [`tests/requirements.txt`](tests/requirements.txt)의 `PyYAML`도 필요함
+- OpenSSH `ssh-keygen`(로컬 테스트 픽스처에 사용)
+- Node.js 22 및 npm(작업 콘솔용)
 
-Linux 전용 동작은 Linux에서 실행해 확인해야 합니다. 시스템 자체를 실행하려면 Proxmox VE 호스트, K3s 클러스터, 워커 템플릿, 비공개 배포 설정이 추가로 필요합니다. 이 저장소는 아직 이를 재현 가능한 방식으로 설치하는 방법을 제공하지 않습니다.
+Linux 전용 동작은 Linux 환경에서 실행해야 합니다. 시스템 전체를 실행하려면 Proxmox VE 호스트, K3s 워커 VM, 빌드된 워커 이미지, 비공개 배포 설정이 필요합니다(Ansible 역할 및 수동 사전 조건은 [docs/deploy/README.md](docs/deploy/README.md) 및 [`deploy/ansible`](deploy/ansible) 참고).
 
 ## 빠른 시작
 
-### 빌드와 테스트
+### 빌드 및 테스트
 
-저장소 루트에서 병합 게이트를 실행합니다.
+저장소 루트에서 머지 게이트를 실행합니다:
 
 ```sh
 go build ./...
@@ -73,13 +59,13 @@ git diff --check
 bash scripts/check-public-hygiene.sh
 ```
 
-Python 계약 테스트를 실행합니다([`tests/requirements.txt`](tests/requirements.txt)를 먼저 설치하세요. 전체 실행에는 몇 분이 걸립니다).
+Python 계약 테스트를 실행합니다(먼저 [`tests/requirements.txt`](tests/requirements.txt)를 설치하세요. 전체 실행에는 몇 분이 걸립니다):
 
 ```sh
 go run ./cmd/contract-runner
 ```
 
-`scripts/` 아래를 변경한 경우에는 `bash scripts/test-check-scripts.sh`도 실행합니다. 사전 요구 사항, 오프라인 모듈 캐시, 임시 디렉터리 설정은 [소스 부트스트랩 가이드](docs/development/bootstrap.md)에서 다룹니다.
+`scripts/` 아래 내용을 변경했다면 `bash scripts/test-check-scripts.sh`도 함께 실행해야 합니다. 사전 요구 사항, 오프라인 모듈 캐시, 임시 디렉터리 설정은 [소스 부트스트랩 가이드](docs/development/bootstrap.md)에서 다룹니다.
 
 ### 작업 콘솔
 
@@ -90,40 +76,42 @@ npm --prefix ui run build
 npm --prefix ui run dev
 ```
 
-개발 서버는 4173번 포트에서 수신하며, `/ui/api` 요청을 `127.0.0.1:8081`의 작업 UI 백엔드로 프록시합니다. 백엔드의 Cloudflare Access 설정은 셀프 호스팅 UI 가이드의 [Cloudflare Access 모드](docs/integrations/self-hosted-ui.md#cloudflare-access-mode) 절을 참고하세요.
+개발 서버는 포트 4173에서 대기하며 `/ui/api`를 `127.0.0.1:8081`의 Task UI 백엔드로 프록시합니다. 백엔드의 Cloudflare Access 설정은 셀프 호스팅 UI 가이드의 [Cloudflare Access 모드](docs/integrations/self-hosted-ui.md#cloudflare-access-mode) 절을 참고하세요.
 
 ## 저장소 구조
 
 | 경로 | 내용 |
 | --- | --- |
-| `cmd/controller`, `internal/api`, `internal/orchestrator` | Controller: 작업 API, 실행 상태, 관찰 루프 |
-| `internal/capacity`, `internal/executor` | Proxmox에서의 워커 생성과 K3s의 Kubernetes Job |
-| `cmd/agentd`, `internal/workerprotocol`, `internal/workercontrol` | 워커 에이전트와 Controller–워커 간 프로토콜 |
-| `cmd/mcp-gateway`, `internal/mcp` | MCP 게이트웨이(작업 단위 도구) |
-| `cmd/task-ui-bff`, `ui/` | 작업 UI 백엔드와 React 기반 작업 콘솔 |
-| `cmd/responses-bridge` | 인증을 거치는 독립형 Responses API 브리지 |
-| `cmd/homelab-ops-mcp`, `cmd/homelab-run-agent` | 동결된, Controller를 거치지 않는 워커 경로(보존용) |
-| `deploy/` | 서비스 유닛, K3s, Hermes, CI 러너 관련 자료 |
-| `tools/`, `tests/` | 오프라인 프로비저닝 도구와 Python 계약 테스트 |
-| `docs/` | 아키텍처, 설계 기록, 런북, [프로젝트 보드](docs/CURRENT_STATE.md) |
+| `cmd/controller`, `internal/api`, `internal/orchestrator` | Controller: 작업 API, 실행 상태, 관측 루프 |
+| `internal/capacity`, `internal/executor` | 워커 용량 수명 주기 및 K3s + Kueue 기반 Kubernetes Job/Pod 실행 |
+| `cmd/agentd`, `internal/workerprotocol`, `internal/workercontrol` | 워커 에이전트와 Controller-워커 프로토콜 |
+| `cmd/mcp-gateway`, `internal/mcp` | 인증 TLS MCP 게이트웨이(작업 수준 8개 도구) |
+| `cmd/task-ui-bff`, `ui/` | 읽기 전용 Task UI 백엔드와 React 작업 콘솔 |
+| `cmd/codex-publish`, `cmd/codex-custody` | 커스터디 검증 Git/Draft PR 게시 및 할당량·메트릭·정리 CLI |
+| `cmd/responses-bridge` | 인증된 독립형 Responses API 브리지 |
+| `cmd/homelab-ops-mcp`, `cmd/homelab-run-agent` | Controller 없는 동결된 워커 경로(보존) |
+| `deploy/`, `deploy/monitoring/` | Ansible 역할, systemd 유닛, K3s/Kueue 매니페스트, Prometheus 경보 및 Grafana 대시보드 |
+| `tools/`, `tools/ops/`, `tests/` | 이미지 갱신, 헬스체크 스크립트, 오프라인 프로비저닝 도구 및 Python 계약 테스트 |
+| `docs/` | 아키텍처, 설계 기록, 런북 및 [프로젝트 보드](docs/CURRENT_STATE.md) |
 
-운영자용 참조 문서는 `cmd/`, `deploy/`, `tools/`, `tests/`, `docs/` 아래의 구성 요소별 README(영어)에 있습니다.
+`cmd/`, `deploy/`, `tools/`, `tests/`, `docs/` 아래의 구성 요소 README에 운영 참고 자료가 담겨 있습니다.
 
 ## 보안 모델
 
-아래 내용은 설계 규칙이며, 실제 운영 중인 배포에서 이 규칙이 지켜지는지는 아직 검증되지 않았습니다.
+다음 규칙은 실운영 배포에서 검증되었으며 자동화로 강제됩니다:
 
-- 에이전트가 접근할 수 있는 범위는 에이전트 프롬프트가 아니라 플랫폼이 제한합니다. 권한이 제한된 Proxmox 토큰과 리소스 풀, 고정된 워커 VMID 범위, 시도별 자격 증명과 격리, 배포 설정으로 정한 한도가 그것입니다.
-- 워커에는 Proxmox 자격 증명, 하이퍼바이저 SSH 키, 호스트 마운트, Docker 소켓을 주어서는 안 됩니다. 실행과 관련해 Hermes가 가지는 것은 게이트웨이 자격 증명뿐이며, Proxmox 토큰, Kubernetes 자격 증명, 워커 SSH 키는 가지지 않습니다.
-- 결과를 알 수 없는(`UNKNOWN`) 오퍼레이션은 기준이 되는 기록을 다시 읽어서 확정하며, 같은 오퍼레이션을 반복해서 해결하는 일은 절대 없습니다.
-- 자격 증명과 실제 호스트 이름이나 주소는 저장소에 절대 포함하지 않습니다. 예시에는 `192.0.2.0/24`, `example.invalid` 같은 문서용 값을 사용합니다.
+- 에이전트 프롬프트가 아니라 플랫폼이 접근 범위를 제한합니다: 전용 KVM K3s 워커 VM 위의 일회용 단기 Pod, 시도별 자격 증명 및 격리, 작업 공간과 분리된 Go/임시 캐시, 배포 설정 기반 제한.
+- 워커에는 Proxmox 자격 증명, 하이퍼바이저 SSH 키, 호스트 마운트, Docker 소켓을 제공해서는 안 됩니다. 실행과 관련해 Hermes는 TLS MCP 게이트웨이 자격 증명만 보유하며 Proxmox 토큰, Kubernetes 자격 증명, 워커 SSH 키는 갖지 않습니다.
+- 결과를 알 수 없는 작업(`UNKNOWN`)은 다시 시도하지 않고 공식 기록을 다시 읽어 확정합니다(`--check-invariants`로 검증).
+- TCP `9100`의 Prometheus `node_exporter` 메트릭은 `iptables`로 모니터링 호스트와 루프백에만 허용됩니다.
+- 자격 증명과 실제 호스트 이름 또는 주소는 저장소에 커밋할 수 없습니다. 예시에는 `192.0.2.0/24`, `example.invalid` 같은 문서용 값을 사용합니다.
 
-보안 취약점은 [SECURITY.md](SECURITY.md)에 안내된 대로 비공개로 보고하세요. 이 파일에는 절대 커밋해서는 안 되는 항목도 정리되어 있습니다.
+보안 취약점은 [SECURITY.md](SECURITY.md)에 안내된 대로 비공개로 제보해 주세요. 이 문서에는 커밋해서는 안 되는 항목 목록도 함께 정리되어 있습니다.
 
 ## 기여하기
 
-시작하기 전에 [CONTRIBUTING.md](CONTRIBUTING.md)를 읽어 주세요. 모든 변경은 위의 병합 게이트를 통과해야 하며, 모든 커밋에는 GitHub noreply 이메일 주소를 사용해야 합니다. [AGENTS.md](AGENTS.md)는 유지 관리자의 코딩 에이전트가 따르는 지침 파일입니다.
+시작하기 전에 [CONTRIBUTING.md](CONTRIBUTING.md)를 읽어 주세요. 모든 변경 사항은 위의 머지 게이트를 통과해야 하며, 모든 커밋에는 GitHub noreply 이메일 주소를 사용해야 합니다. [AGENTS.md](AGENTS.md)에는 유지관리자의 코딩 에이전트를 위한 지침이 정리되어 있습니다.
 
 ## 라이선스
 
-[Apache-2.0](LICENSE) 또는 [MIT](LICENSE-MIT) 듀얼 라이선스로 제공되며, 둘 중 하나를 선택할 수 있습니다.
+선택에 따라 [Apache-2.0](LICENSE) 또는 [MIT](LICENSE-MIT) 라이선스 아래 이중 라이선스로 제공됩니다.
