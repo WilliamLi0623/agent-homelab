@@ -49,15 +49,17 @@ SELECT 'open_release', count(*) FROM release_progress WHERE state!='COMPLETED';
 "
 if [ -x /usr/local/bin/codex-custody ]; then
   CUSTODY_JSON="$(/usr/local/bin/codex-custody --db /var/lib/codex-controller/controller.sqlite --execution-config /etc/codex-controller/revival-20261110/execution.json)"
-  python3 -c '
+  python3 - "$CUSTODY_JSON" "$WARN_PCT" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 warn = float(sys.argv[2])
-print(f"custody_keys={d[\"total_keys\"]} settled={d[\"settled_keys\"]} live={d[\"live_keys\"]} used_bytes={d[\"total_bytes\"]} usage_pct={d[\"usage_percent\"]}%")
+print("custody_keys=%s settled=%s live=%s used_bytes=%s usage_pct=%s%%" % (
+    d["total_keys"], d["settled_keys"], d["live_keys"], d["total_bytes"], d["usage_percent"]
+))
 if d["usage_percent"] >= warn:
-    print(f"WARNING: custody usage {d[\"usage_percent\"]}% >= {warn}%", file=sys.stderr)
+    print("WARNING: custody usage %s%% >= %s%%" % (d["usage_percent"], warn), file=sys.stderr)
     sys.exit(1)
-' "$CUSTODY_JSON" "$WARN_PCT"
+PY
 fi
 EOF
 
