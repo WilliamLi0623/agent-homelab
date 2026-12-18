@@ -964,6 +964,105 @@ func TestKubernetesRuntimeCleanupRejectsRecreatedJobUID(t *testing.T) {
 	}
 }
 
+func TestKubernetesRuntimeCreateJobSupportsHardeningAndNodeSelector(t *testing.T) {
+	t.Parallel()
+	var manifest map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			writeNotFound(w, r)
+			return
+		}
+		if err := json.NewDecoder(r.Body).Decode(&manifest); err != nil {
+			t.Fatal(err)
+		}
+		w.WriteHeader(http.StatusCreated)
+		writeCreatedJob(w, manifest)
+	}))
+	defer server.Close()
+	r := NewKubernetesRuntime(KubernetesConfig{
+		BaseURL:               server.URL,
+		Namespace:             "codex",
+		Token:                 "secret",
+		WorkerImage:           "worker:latest",
+		ServiceAccount:        "codex-worker",
+		QueueName:             "default",
+		CPURequest:            "500m",
+		MemoryRequest:         "512Mi",
+		CPULimit:              "1",
+		MemoryLimit:           "1Gi",
+		NodeSelector:          map[string]string{"codex.homelab/role": "worker"},
+		EphemeralStorageLimit: "8Gi",
+		ActiveDeadlineSeconds: 1800,
+		HardenedPodSecurity:   true,
+		HTTPClient:            server.Client(),
+	})
+	if _, err := r.CreateJob(context.Background(), JobRequest{TaskID: "task-hard", AttemptID: "attempt-hard"}); err != nil {
+		t.Fatal(err)
+	}
+	jobSpec := manifest["spec"].(map[string]any)
+	if jobSpec["activeDeadlineSeconds"] != float64(1800) {
+		t.Fatalf("activeDeadlineSeconds = %v, want 1800", jobSpec["activeDeadlineSeconds"])
+	}
+	podSpec := jobSpec["template"].(map[string]any)["spec"].(map[string]any)
+	if _, hasNodeName := podSpec["nodeName"]; hasNodeName {
+		t.Fatalf("nodeName unexpectedly set: %v", podSpec["nodeName"])
+	}
+	nodeSelector := podSpec["nodeSelector"].(map[string]any)
+	if nodeSelector["codex.homelab/role"] != "worker" {
+		t.Fatalf("nodeSelector = %v", nodeSelector)
+	}
+	if podSpec["hostNetwork"] != false || podSpec["hostIPC"] != false {
+		t.Fatalf("hostNetwork/hostIPC = %v/%v", podSpec["hostNetwork"], podSpec["hostIPC"])
+	}
+	podSC := podSpec["securityContext"].(map[string]any)
+	if podSC["seccompProfile"].(map[string]any)["type"] != "RuntimeDefault" {
+		t.Fatalf("pod securityContext = %v", podSC)
+	}
+	emptyDir := podSpec["volumes"].([]any)[0].(map[string]any)["emptyDir"].(map[string]any)
+	if emptyDir["sizeLimit"] != "8Gi" {
+		t.Fatalf("emptyDir = %v, want sizeLimit 8Gi", emptyDir)
+	}
+	container := podSpec["containers"].([]any)[0].(map[string]any)
+	limits := container["resources"].(map[string]any)["limits"].(map[string]any)
+	if limits["ephemeral-storage"] != "8Gi" {
+		t.Fatalf("limits = %v", limits)
+	}
+	sc := container["securityContext"].(map[string]any)
+	if sc["allowPrivilegeEscalation"] != false {
+		t.Fatalf("allowPrivilegeEscalation = %v", sc["allowPrivilegeEscalation"])
+	}
+	drops := sc["capabilities"].(map[string]any)["drop"].([]any)
+	if len(drops) != 1 || drops[0] != "ALL" {
+		t.Fatalf("capabilities.drop = %v", drops)
+	}
+}
+
+func TestKubernetesConfigRejectsInvalidHardeningAndSelectorSettings(t *testing.T) {
+	t.Parallel()
+	base := KubernetesConfig{
+		BaseURL:        "https://k3s.example:6443",
+		Namespace:      "codex",
+		Token:          "secret",
+		WorkerImage:    "worker:latest",
+		ServiceAccount: "codex-worker",
+	}
+	badSelector := base
+	badSelector.NodeSelector = map[string]string{"bad key!": "worker"}
+	if err := badSelector.ValidateConfig(); err == nil {
+		t.Fatal("accepted invalid nodeSelector key")
+	}
+	badStorage := base
+	badStorage.EphemeralStorageLimit = "not-a-qty"
+	if err := badStorage.ValidateConfig(); err == nil {
+		t.Fatal("accepted invalid ephemeral-storage limit")
+	}
+	badDeadline := base
+	badDeadline.ActiveDeadlineSeconds = -1
+	if err := badDeadline.ValidateConfig(); err == nil {
+		t.Fatal("accepted negative activeDeadlineSeconds")
+	}
+}
+
 func TestKubernetesRuntimeCleanupDoesNotDeleteOrphanPodWithoutKnownJobUID(t *testing.T) {
 	t.Parallel()
 	jobID := jobName("task", "attempt")

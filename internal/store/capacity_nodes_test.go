@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/WilliamLi0623/agent-homelab/internal/domain"
 )
 
 func openCapacityTestStore(t *testing.T) *Store {
@@ -382,6 +384,51 @@ func TestClaimCapacitySameAttemptIndependentStoresReturnsWinner(t *testing.T) {
 		if claim.VMID != first.VMID || claim.ID != first.ID {
 			t.Fatalf("winner claims differ: first=%+v current=%+v", first, claim)
 		}
+	}
+}
+
+func TestClaimStaticCapacityRecordsReadyAndEnforcesGuards(t *testing.T) {
+	t.Parallel()
+	s := openCapacityTestStore(t)
+	ctx := context.Background()
+
+	claim, created, err := s.ClaimStaticCapacity(ctx, capacityRequest("task-static-1", "attempt-static-1", "gen-1", 1))
+	if err != nil || !created {
+		t.Fatalf("ClaimStaticCapacity() = (%+v, %t, %v)", claim, created, err)
+	}
+	if claim.State != CapacityClaimed {
+		t.Fatalf("State = %q, want %q", claim.State, CapacityClaimed)
+	}
+	phase, err := s.CapacityAdmissionPhase(ctx, "task-static-1", "attempt-static-1")
+	if err != nil || phase != "READY" {
+		t.Fatalf("CapacityAdmissionPhase() = (%q, %v), want READY", phase, err)
+	}
+
+	repeat, created, err := s.ClaimStaticCapacity(ctx, capacityRequest("task-static-1", "attempt-static-1", "gen-1", 1))
+	if err != nil || created || repeat.ID != claim.ID || repeat.VMID != claim.VMID {
+		t.Fatalf("repeat ClaimStaticCapacity() = (%+v, %t, %v), want idempotent match %+v", repeat, created, err, claim)
+	}
+
+	if _, _, err := s.ClaimStaticCapacity(ctx, capacityRequest("task-static-1", "attempt-static-1", "gen-other", 1)); !errors.Is(err, ErrCapacityClaimConflict) {
+		t.Fatalf("mismatched repeat error = %v, want ErrCapacityClaimConflict", err)
+	}
+
+	if _, _, err := s.CreateTask(ctx, domain.NewTask("task-unk", "owner/repo", "main", "obj", "k-unk")); err != nil {
+		t.Fatal(err)
+	}
+	if _, attemptUnk, err := s.StartAttempt(ctx, "task-unk", "worker"); err != nil {
+		t.Fatal(err)
+	} else if _, err := s.db.ExecContext(ctx, `UPDATE task_attempts SET state = 'UNKNOWN' WHERE id = ?`, attemptUnk.ID); err != nil {
+		t.Fatal(err)
+	} else if _, _, err := s.ClaimStaticCapacity(ctx, capacityRequest("task-unk", attemptUnk.ID, "gen-unk", 1)); err == nil {
+		t.Fatal("ClaimStaticCapacity() succeeded for UNKNOWN attempt")
+	}
+
+	if _, _, err := s.EnsureReleaseProgress(ctx, ReleaseProgressRequest{TaskID: "task-rel", AttemptID: "attempt-rel", VMID: 3050, Generation: "gen-rel", KubeNode: "node-rel"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ClaimStaticCapacity(ctx, capacityRequest("task-rel", "attempt-rel", "gen-rel", 1)); !errors.Is(err, ErrCapacityAttemptReleased) {
+		t.Fatalf("post-release ClaimStaticCapacity() error = %v, want ErrCapacityAttemptReleased", err)
 	}
 }
 

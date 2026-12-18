@@ -12,7 +12,10 @@ import (
 
 	"github.com/WilliamLi0623/agent-homelab/internal/api"
 	"github.com/WilliamLi0623/agent-homelab/internal/capacity"
+	"github.com/WilliamLi0623/agent-homelab/internal/controllercustody"
 	"github.com/WilliamLi0623/agent-homelab/internal/orchestrator"
+	"github.com/WilliamLi0623/agent-homelab/internal/repositorysource"
+	"github.com/WilliamLi0623/agent-homelab/internal/workercontrol"
 )
 
 func TestNewHandlerServesControllerHealth(t *testing.T) {
@@ -379,5 +382,77 @@ func TestNewHandlerFromEnvironmentFailsWhenRecoveryTokenSetButEnvironmentInvalid
 	t.Setenv("CODEX_TASK_RECOVERY_OPERATOR_TOKEN", "task-recovery-operator-token-0123456789abcdef")
 	if _, _, err := newTestHandlerFromEnvironment(t, filepath.Join(t.TempDir(), "controller.sqlite")); err == nil {
 		t.Fatal("recovery token was silently ignored in degraded mode, want startup error")
+	}
+}
+
+func TestNewHandlerFromEnvironmentK3sPodModeServesReadyWithoutProxmox(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("controlled Controller assembly and owned-file checks require Linux")
+	}
+	k8sServer := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(k8sServer.Close)
+	clearControllerEnvironment(t)
+	setRequestAuthTestEnvironment(t)
+	t.Setenv("CODEX_CAPACITY_MODE", "k3s-pod")
+	t.Setenv("KUBERNETES_BASE_URL", k8sServer.URL)
+	t.Setenv("KUBERNETES_NAMESPACE", "codex")
+	t.Setenv("KUBERNETES_TOKEN", "kubernetes-token")
+	t.Setenv("KUBERNETES_WORKER_IMAGE", "localhost/codex-worker:latest")
+	t.Setenv("KUBERNETES_SERVICE_ACCOUNT", "codex-worker")
+	t.Setenv("KUBERNETES_NODE_SELECTOR", "codex.homelab/role=worker")
+
+	root, _ := hermeticBootstrapRoot(t)
+	signer, err := workercontrol.NewSigner("key-1", []byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	custodyDir := filepath.Join(root, "custody")
+	if err := os.Mkdir(custodyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	objects, err := controllercustody.New(custodyDir, "/usr/bin/git", uint32(os.Geteuid()), controllercustody.Limits{QuotaBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratchDir := filepath.Join(root, "scratch")
+	if err := os.Mkdir(scratchDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	resolver, err := repositorysource.New(repositorysource.SourcePolicy{
+		GitBinary:             "/usr/bin/git",
+		ResourceLimiterBinary: "/usr/bin/prlimit",
+		ScratchRoot:           scratchDir,
+		Repositories:          map[string]repositorysource.Source{"owner/repo": {Transport: "https", Location: "https://example.invalid/repo.git"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assembly := controllerAssemblyOptions{
+		prepare: func(_ string, cfg *environmentConfig) (*preparedExecution, error) {
+			cfg.Kubernetes.WorkerControlRoot = "/var/lib/codex-worker/control"
+			cfg.Kubernetes.WorkerPolicyPath = "/etc/codex-worker/policy.json"
+			cfg.Kubernetes.WorkerPolicySecretName = "worker-policy"
+			cfg.Kubernetes.WorkerPolicySecretKey = "policy.json"
+			cfg.Kubernetes.WorkerResultAuthorName = "Test"
+			cfg.Kubernetes.WorkerResultAuthorEmail = "test@users.noreply.github.com"
+			return &preparedExecution{
+				keyID:    "key-1",
+				signer:   signer,
+				objects:  objects,
+				resolver: resolver,
+			}, nil
+		},
+	}
+
+	handler, closeStore, err := newHandlerFromEnvironmentWithLock(filepath.Join(t.TempDir(), "controller.sqlite"), func(string) error { return nil }, assembly)
+	if err != nil {
+		t.Fatalf("newHandlerFromEnvironmentWithLock() in k3s-pod mode error = %v", err)
+	}
+	t.Cleanup(closeStore)
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/v1/ready", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("readiness status = %d, want %d; body=%s", recorder.Code, http.StatusOK, recorder.Body.String())
 	}
 }
