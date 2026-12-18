@@ -54,8 +54,18 @@ var blankTokenHashes = func() map[[sha256.Size]byte]struct{} {
 // Principal is an authenticated gateway client. A nil allowlist permits every
 // tool, which is the behavior of the single shared token.
 type Principal struct {
-	Name    string
-	allowed map[string]struct{}
+	Name            string
+	allowed         map[string]struct{}
+	controllerToken string
+}
+
+// ControllerToken returns the optional upstream Controller bearer token bound to
+// this principal, or empty when the gateway's default Controller token applies.
+func (p *Principal) ControllerToken() string {
+	if p == nil {
+		return ""
+	}
+	return p.controllerToken
 }
 
 // DefaultPrincipal is the principal of the shared gateway token: every tool.
@@ -91,15 +101,17 @@ type PrincipalAuthenticator interface {
 
 // PrincipalCredential binds a principal to the SHA-256 of its bearer token.
 type PrincipalCredential struct {
-	Name        string
-	TokenSHA256 [sha256.Size]byte
-	Principal   *Principal
+	Name            string
+	TokenSHA256     [sha256.Size]byte
+	ControllerToken string
+	Principal       *Principal
 }
 
 type principalEntry struct {
-	Name        *string   `json:"name"`
-	TokenSHA256 *string   `json:"token_sha256"`
-	Tools       *[]string `json:"tools"`
+	Name                *string   `json:"name"`
+	TokenSHA256         *string   `json:"token_sha256"`
+	Tools               *[]string `json:"tools"`
+	ControllerTokenFile *string   `json:"controller_token_file"`
 }
 
 // LoadPrincipalsFile reads and validates a principals file. The file must be a
@@ -200,9 +212,58 @@ func parsePrincipals(data []byte, defaultToken string, toolNames []string) ([]Pr
 			}
 			seen[tool] = struct{}{}
 		}
-		credentials = append(credentials, PrincipalCredential{Name: name, TokenSHA256: hash, Principal: NewPrincipal(name, *entry.Tools)})
+		p := NewPrincipal(name, *entry.Tools)
+		var controllerToken string
+		if entry.ControllerTokenFile != nil {
+			tokPath := strings.TrimSpace(*entry.ControllerTokenFile)
+			if tokPath == "" || tokPath != *entry.ControllerTokenFile || strings.ContainsRune(tokPath, 0) {
+				return nil, fmt.Errorf("principal %q: invalid controller_token_file path", name)
+			}
+			tok, err := loadPrincipalControllerToken(tokPath, defaultToken, hash)
+			if err != nil {
+				return nil, fmt.Errorf("principal %q: controller_token_file rejected: %w", name, err)
+			}
+			controllerToken = tok
+			p.controllerToken = tok
+		}
+		credentials = append(credentials, PrincipalCredential{Name: name, TokenSHA256: hash, ControllerToken: controllerToken, Principal: p})
 	}
 	return credentials, nil
+}
+
+func loadPrincipalControllerToken(path, defaultGatewayToken string, principalHash [sha256.Size]byte) (string, error) {
+	file, err := openPrincipalsFile(path)
+	if err != nil {
+		return "", unwrapPathError(err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return "", unwrapPathError(err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("must be a regular file")
+	}
+	if info.Mode()&^maxPrincipalsFileMode != 0 {
+		return "", fmt.Errorf("file mode %s is wider than 0640", info.Mode())
+	}
+	const maxTokenBytes = 4096
+	data, err := io.ReadAll(io.LimitReader(file, maxTokenBytes+1))
+	if err != nil {
+		return "", unwrapPathError(err)
+	}
+	if len(data) > maxTokenBytes {
+		return "", errors.New("token file exceeds limit")
+	}
+	tok := strings.TrimSpace(string(data))
+	if len(tok) < 32 || !remoteBearerPattern.MatchString(tok) {
+		return "", errors.New("invalid controller bearer token")
+	}
+	tokHash := sha256.Sum256([]byte(tok))
+	if subtle.ConstantTimeCompare([]byte(tok), []byte(defaultGatewayToken)) == 1 || subtle.ConstantTimeCompare(tokHash[:], principalHash[:]) == 1 {
+		return "", errors.New("controller token must differ from gateway token")
+	}
+	return tok, nil
 }
 
 // unwrapPathError drops the path from an *os.PathError so operators see the

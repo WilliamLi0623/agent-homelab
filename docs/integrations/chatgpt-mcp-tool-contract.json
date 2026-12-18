@@ -30,7 +30,17 @@
       "required": ["task_id"],
       "properties": {"task_id": {"type": "string", "minLength": 1}}
     },
+    {
+      "name": "get_task_by_idempotency_key",
+      "required": ["idempotency_key"],
+      "properties": {"idempotency_key": {"type": "string", "minLength": 1}}
+    },
     {"name": "list_tasks", "required": [], "properties": {}},
+    {
+      "name": "list_task_attempts",
+      "required": ["task_id"],
+      "properties": {"task_id": {"type": "string", "minLength": 1}}
+    },
     {
       "name": "send_message",
       "required": ["task_id", "body"],

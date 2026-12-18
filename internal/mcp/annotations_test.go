@@ -9,16 +9,18 @@ import (
 func TestToolAnnotationsExactContent(t *testing.T) {
 	type hints struct{ readOnly, destructive, idempotent, openWorld bool }
 	want := map[string]hints{
-		"get_task":        {readOnly: true, idempotent: true},
-		"list_tasks":      {readOnly: true, idempotent: true},
-		"get_task_events": {readOnly: true, idempotent: true},
-		"submit_task":     {idempotent: true},
-		"continue_task":   {idempotent: true},
-		"send_message":    {},
-		"cancel_task":     {destructive: true, idempotent: true, openWorld: true},
-		"retry_task":      {},
-		"start_attempt":   {},
-		"dispatch_task":   {},
+		"get_task":                    {readOnly: true, idempotent: true},
+		"get_task_by_idempotency_key": {readOnly: true, idempotent: true},
+		"list_tasks":                  {readOnly: true, idempotent: true},
+		"list_task_attempts":          {readOnly: true, idempotent: true},
+		"get_task_events":             {readOnly: true, idempotent: true},
+		"submit_task":                 {idempotent: true},
+		"continue_task":               {idempotent: true},
+		"send_message":                {},
+		"cancel_task":                 {destructive: true, idempotent: true, openWorld: true},
+		"retry_task":                  {},
+		"start_attempt":               {},
+		"dispatch_task":               {},
 	}
 	tools := NewServer(nil).Tools()
 	if len(tools) != len(want) {

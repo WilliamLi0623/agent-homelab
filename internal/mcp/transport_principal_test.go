@@ -59,7 +59,7 @@ func auditTransport(server *Server, auth Authenticator) (*Transport, *bytes.Buff
 	return transport, &buffer
 }
 
-var allToolNames = []string{"submit_task", "start_attempt", "get_task", "list_tasks", "send_message", "continue_task", "cancel_task", "retry_task", "get_task_events", "dispatch_task"}
+var allToolNames = []string{"submit_task", "start_attempt", "get_task", "get_task_by_idempotency_key", "list_tasks", "list_task_attempts", "send_message", "continue_task", "cancel_task", "retry_task", "get_task_events", "dispatch_task"}
 
 func toolCallBody(name string) string {
 	return `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + name + `","arguments":{"task_id":"task-secret-objective"}}}`
