@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/controllercustody"
+	"github.com/WilliamLi0623/agent-homelab/internal/domain"
 	"github.com/WilliamLi0623/agent-homelab/internal/modelrouter"
 	"github.com/WilliamLi0623/agent-homelab/internal/repositorysource"
 	"github.com/WilliamLi0623/agent-homelab/internal/store"
@@ -133,6 +134,7 @@ func (c *WorkerCoordinator) PrepareJob(ctx context.Context, request JobRequest) 
 	if err = c.runtime.validateProtocolLaunch(request); err != nil {
 		return JobRequest{}, err
 	}
+	c.advanceLifecycle(ctx, request.TaskID, request.AttemptID, domain.TaskWaitingForCapacity, "")
 	return request, nil
 }
 func (c *WorkerCoordinator) PinCreated(ctx context.Context, job Job) error {
@@ -393,6 +395,15 @@ func (c *WorkerCoordinator) reconcilePendingCreate(ctx context.Context, task, at
 	return err
 }
 
+func (c *WorkerCoordinator) advanceLifecycle(ctx context.Context, taskID, attemptID string, targetTask domain.TaskState, targetAttempt domain.AttemptState) {
+	if c == nil || c.database == nil {
+		return
+	}
+	if err := c.database.AdvanceAttemptLifecycle(ctx, taskID, attemptID, targetTask, targetAttempt); err != nil && !errors.Is(err, store.ErrTaskNotFound) && !errors.Is(err, store.ErrAttemptNotFound) {
+		log.Printf("advance attempt lifecycle task=%s attempt=%s: %v", taskID, attemptID, err)
+	}
+}
+
 func (c *WorkerCoordinator) ensureStarted(ctx context.Context, task, attempt string) (store.ExecutionInput, error) {
 	in, err := c.database.GetExecutionInput(ctx, task, attempt)
 	if err != nil || in.CancelRequested {
@@ -409,6 +420,7 @@ func (c *WorkerCoordinator) ensureStarted(ctx context.Context, task, attempt str
 		return in, ErrWorkerControl
 	}
 	if in.Revision > 0 {
+		c.advanceLifecycle(ctx, task, attempt, domain.TaskRunning, domain.AttemptRunning)
 		return in, nil
 	}
 	handle, err := c.database.GetExecutionHandle(ctx, attempt)
@@ -435,6 +447,7 @@ func (c *WorkerCoordinator) ensureStarted(ctx context.Context, task, attempt str
 	if err != nil {
 		return in, err
 	}
+	c.advanceLifecycle(ctx, task, attempt, domain.TaskDispatched, domain.AttemptStarting)
 	// The health read verifies the target; the admitted start below repeats
 	// no read-only preparation.
 	var health wp.Health
@@ -459,6 +472,7 @@ func (c *WorkerCoordinator) ensureStarted(ctx context.Context, task, attempt str
 		}
 		logTurnFailure(receipt)
 	}
+	c.advanceLifecycle(ctx, task, attempt, domain.TaskRunning, domain.AttemptRunning)
 	return c.database.GetExecutionInput(ctx, task, attempt)
 }
 func (c *WorkerCoordinator) readTurn(ctx context.Context, in store.ExecutionInput) (wp.TurnReceipt, error) {

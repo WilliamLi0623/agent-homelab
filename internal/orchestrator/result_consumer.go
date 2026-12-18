@@ -8,6 +8,7 @@ import (
 
 	"github.com/WilliamLi0623/agent-homelab/internal/capacity"
 	"github.com/WilliamLi0623/agent-homelab/internal/controllercustody"
+	"github.com/WilliamLi0623/agent-homelab/internal/domain"
 	"github.com/WilliamLi0623/agent-homelab/internal/executor/k3s"
 	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
@@ -361,6 +362,7 @@ func (c *ResultConsumer) Complete(ctx context.Context, input CompletionInput) (s
 	if result.CommitSHA == "" {
 		return store.CompletionRecord{}, ErrCompletionResultMissing
 	}
+	_ = c.store.AdvanceAttemptLifecycle(ctx, input.TaskID, input.AttemptID, domain.TaskValidating, "")
 	if c.requireCustody {
 		completion, err = c.results.(CustodiedResults).RecordCustodiedCompletion(ctx, input.TaskID, input.AttemptID, input.Branch, input.ValidationCommand, result.CommitSHA)
 	} else {
@@ -374,6 +376,7 @@ func (c *ResultConsumer) Complete(ctx context.Context, input CompletionInput) (s
 			return completion, err
 		}
 	}
+	_ = c.store.AdvanceAttemptLifecycle(ctx, input.TaskID, input.AttemptID, domain.TaskPublishing, "")
 	// A release that already holds the admission has deleted (or is deleting)
 	// the Job itself; the executor is refused for its lifetime and a second
 	// cancellation is neither needed nor admissible.
