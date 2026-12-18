@@ -1,5 +1,17 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-12-18 (UI console restoration & live Prometheus/Grafana monitoring deployment, PR #264)
+
+Recorded after restoring the live task console on `<controller-guest>`, merging PR #264 (`2e805cf`), and deploying Prometheus scraping, alerting rules, and Grafana dashboards across `<controller-guest>` and `<monitor-guest>`.
+
+- **Live Web UI restored (`codex-task-ui-bff` on `<controller-guest>`)**:
+  Built `ui/dist` (`16` test files, `155` tests passed) and deployed static assets to `<controller-guest>` with `TASK_UI_STATIC_DIR` configured in `ui-live.env`. Verified `GET /` (`200`), `/assets/*` (`200`), `GET /ui/api/status` (`200`, `read_only: true`), `GET /ui/api/tasks/<task_id>/attempts/<attempt_id>/diff` (`200`), and `POST /ui/api/tasks` (`403 read_only_mode`).
+- **Prometheus custody metrics & healthcheck probes (PR #264, `2e805cf`)**:
+  Added `--prom-out` to `cmd/codex-custody` (atomically writing `.prom.tmp` and renaming to `.prom`), extended `tools/ops/homelab-healthcheck.sh` with UI BFF and custody invariant probes, added `deploy/monitoring/` (`prometheus-alerts.yml`, `codex-homelab-dashboard.json`, `README.md`), and added `homelab_custody_prom_out` to `deploy/ansible/roles/controller`.
+- **Live monitoring & firewall isolation (`<controller-guest>` -> `<monitor-guest>`)**:
+  - Deployed `prometheus-node-exporter` (port `9100`) and 5-minute `codex-custody-check.timer` on `<controller-guest>` writing `/var/lib/prometheus/node-exporter/codex_homelab.prom`, with `iptables` restricting TCP `9100` exclusively to `<monitor-guest>` and loopback (`DROP` verified from `<hermes-guest>`).
+  - Configured `<monitor-guest>` Prometheus scrape (`job_name: codex-controller`), loaded `codex-homelab-alerts.yml` (5 alert rules), and provisioned `codex-homelab-overview.json` into Grafana (`/var/lib/grafana/dashboards`); verified `up{job="codex-controller"} == 1` and live `codex_controller_*` series.
+
 ## Checkpoint: 2026-12-18 (Autonomous hardening & live convergence: StopUnknown fix, unified 5-binary release, custody timer, UI BFF & containerd cleanup)
 
 Recorded after merging PR #262 (`0860d80`) and aligning Ansible deployment templates.
