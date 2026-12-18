@@ -75,3 +75,30 @@
   ansible.builtin.debug:
     msg: "Check mode: would install and start {{ homelab_unit_files.results | rejectattr('stat.exists') | map(attribute='item') | list }}"
   when: ansible_check_mode and homelab_unit_files.results | rejectattr('stat.exists') | list | length > 0
+
+- name: Install optional custody quota and invariant check unit
+  ansible.builtin.template:
+    src: codex-custody-check.service.j2
+    dest: "{{ homelab_target_root }}/etc/systemd/system/{{ homelab_custody_check_unit }}.service"
+    mode: "0644"
+    owner: "{{ homelab_file_owner }}"
+    group: "{{ homelab_file_group }}"
+  when: homelab_custody_check_enabled | bool
+  notify: [Reload systemd]
+
+- name: Install optional custody check timer
+  ansible.builtin.template:
+    src: codex-custody-check.timer.j2
+    dest: "{{ homelab_target_root }}/etc/systemd/system/{{ homelab_custody_check_unit }}.timer"
+    mode: "0644"
+    owner: "{{ homelab_file_owner }}"
+    group: "{{ homelab_file_group }}"
+  when: homelab_custody_check_enabled | bool
+  notify: [Reload systemd]
+
+- name: Enable and start optional custody check timer
+  ansible.builtin.systemd_service:
+    name: "{{ homelab_custody_check_unit }}.timer"
+    enabled: true
+    state: started
+  when: homelab_custody_check_enabled | bool and homelab_manage_system | bool and homelab_guest_proof == '' and not ansible_check_mode
