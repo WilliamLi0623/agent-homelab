@@ -2,24 +2,24 @@
 
 ## Checkpoint: 2026-12-18 (5-language core guides, Alertmanager Telegram alerting, multi-repo onboarding, and DR backup verification)
 
-Recorded after merging PRs #265 (`8185c3b`), #266 (`badfdf8`), #267 (`52c53ab`), #268 (`d20f339`), #269 (`7759cbc`), and hardening backup/Ansible automation.
+Recorded after merging PRs #265 (`9e933ac`), #266 (`600baf3`), #267 (`11314be`), #268 (`9a19039`), #269 (`bab4ecb`), and hardening backup/Ansible automation.
 
 - **5-language core documentation convergence (PRs #265, #267)**:
   Synced all five root READMEs (`README.{md,zh-CN.md,zh-TW.md,ja.md,ko.md}`), updated `docs/architecture.md` (removing stale undeployed notes and reflecting live `k3s-pod` + TLS MCP + Prometheus/Alertmanager/Grafana), and created 5-language versions for `docs/architecture`, `docs/deploy/README`, `deploy/monitoring/README`, and `CONTRIBUTING`.
 - **Live Alertmanager -> Telegram alerting pipeline (PR #268)**:
   Added `deploy/monitoring/alertmanager.example.yml` (`bot_token_file`, numeric `chat_id`), deployed `prometheus-alertmanager` bound to loopback on `<monitor-guest>` with DNS aligned, wired `alerting.alertmanagers` in Prometheus, and verified a live smoke delivery (`alertmanager_notifications_total{integration="telegram"}=1`, `failed=0`).
 - **Multi-repo worker image & second repository onboarding (`WilliamLi0623/BoPoMoFo`, PR #269)**:
-  Extended `tools/provisioning/worker_image_{derive,layers}.py`, `tools/provisioning/test_worker_image.py`, and `tools/ops/refresh-worker-image.sh` with validated `--extra-source` / `--extra-bundle` and `--k3s-vmid` support (`tools/ops/homelab-healthcheck.sh` also gained `--k3s-vmid` in PR #266). Built and deployed dual-repo image `localhost/codex-worker:main-7759cbc-go1275-git2561` (`sha256:727603d4fafab49924fa373a781394fdadba934fca611a4e389c5b73b2b26246`), updated K8s Secret `controller-revival-repository-policy`, passed 3x `bwrap` checks for both repos, completed a live TLS MCP E2E task on `WilliamLi0623/BoPoMoFo` (`task-7be61378fad820b924ddcea6539ab38d`, `SUCCEEDED`, `codex-publish` dry-run `HOMELAB_ONBOARDING_E2E.txt | 1 +`, `diff_truncated: false`), and pruned superseded worker images.
+  Extended `tools/provisioning/worker_image_{derive,layers}.py`, `tools/provisioning/test_worker_image.py`, and `tools/ops/refresh-worker-image.sh` with validated `--extra-source` / `--extra-bundle` and `--k3s-vmid` support (`tools/ops/homelab-healthcheck.sh` also gained `--k3s-vmid` in PR #266). Built and deployed dual-repo image `localhost/codex-worker:main-bab4ecb-go1275-git2561` (`sha256:727603d4fafab49924fa373a781394fdadba934fca611a4e389c5b73b2b26246`), updated K8s Secret `controller-revival-repository-policy`, passed 3x `bwrap` checks for both repos, completed a live TLS MCP E2E task on `WilliamLi0623/BoPoMoFo` (`task-7be61378fad820b924ddcea6539ab38d`, `SUCCEEDED`, `codex-publish` dry-run `HOMELAB_ONBOARDING_E2E.txt | 1 +`, `diff_truncated: false`), and pruned superseded worker images.
 - **Backup/DR drill & Ansible role alignment**:
   Added `tools/ops/homelab-backup.sh` (hot `sqlite3 .backup`, `custody` archive, SHA-256 verification, `PRAGMA integrity_check`, custody `git fsck`), added optional `homelab_node_exporter_*` and `homelab_backup_*` support in `deploy/ansible/roles/controller`, and verified live scheduled backup + restore drill on the Proxmox host.
 
 ## Checkpoint: 2026-12-18 (UI console restoration & live Prometheus/Grafana monitoring deployment, PR #264)
 
-Recorded after restoring the live task console on `<controller-guest>`, merging PR #264 (`2e805cf`), and deploying Prometheus scraping, alerting rules, and Grafana dashboards across `<controller-guest>` and `<monitor-guest>`.
+Recorded after restoring the live task console on `<controller-guest>`, merging PR #264 (`998bc08`), and deploying Prometheus scraping, alerting rules, and Grafana dashboards across `<controller-guest>` and `<monitor-guest>`.
 
 - **Live Web UI restored (`codex-task-ui-bff` on `<controller-guest>`)**:
   Built `ui/dist` (`16` test files, `155` tests passed) and deployed static assets to `<controller-guest>` with `TASK_UI_STATIC_DIR` configured in `ui-live.env`. Verified `GET /` (`200`), `/assets/*` (`200`), `GET /ui/api/status` (`200`, `read_only: true`), `GET /ui/api/tasks/<task_id>/attempts/<attempt_id>/diff` (`200`), and `POST /ui/api/tasks` (`403 read_only_mode`).
-- **Prometheus custody metrics & healthcheck probes (PR #264, `2e805cf`)**:
+- **Prometheus custody metrics & healthcheck probes (PR #264, `998bc08`)**:
   Added `--prom-out` to `cmd/codex-custody` (atomically writing `.prom.tmp` and renaming to `.prom`), extended `tools/ops/homelab-healthcheck.sh` with UI BFF and custody invariant probes, added `deploy/monitoring/` (`prometheus-alerts.yml`, `codex-homelab-dashboard.json`, `README.md`), and added `homelab_custody_prom_out` to `deploy/ansible/roles/controller`.
 - **Live monitoring & firewall isolation (`<controller-guest>` -> `<monitor-guest>`)**:
   - Deployed `prometheus-node-exporter` (port `9100`) and 5-minute `codex-custody-check.timer` on `<controller-guest>` writing `/var/lib/prometheus/node-exporter/codex_homelab.prom`, with `iptables` restricting TCP `9100` exclusively to `<monitor-guest>` and loopback (`DROP` verified from `<hermes-guest>`).
@@ -27,13 +27,13 @@ Recorded after restoring the live task console on `<controller-guest>`, merging 
 
 ## Checkpoint: 2026-12-18 (Autonomous hardening & live convergence: StopUnknown fix, unified 5-binary release, custody timer, UI BFF & containerd cleanup)
 
-Recorded after merging PR #262 (`0860d80`) and aligning Ansible deployment templates.
+Recorded after merging PR #262 (`82a0e97`) and aligning Ansible deployment templates.
 
-- **Cancellation & operator hardening (PR #262, `0860d80`)**:
+- **Cancellation & operator hardening (PR #262, `82a0e97`)**:
   - `WorkerCoordinator.ReconcileMaintenance` (`internal/executor/k3s/cancellation.go`) transitions `execution_maintenance` from `SUBMITTING` to `UNKNOWN` when a worker returns terminal `StopUnknown` (`State: "UNKNOWN"`).
   - `cmd/codex-publish` strips leading UTF-8 BOM from `--github-token-file` and `GITHUB_TOKEN`.
   - `cmd/codex-custody` supports `--max-usage-pct` and `--check-invariants` (`unknown_attempts=0`, `open_release=0`) for automated alerting.
-- **Unified `<controller-guest>` deployment & hourly custody timer (`0860d80`)**:
+- **Unified `<controller-guest>` deployment & hourly custody timer (`82a0e97`)**:
   All 5 host binaries (`codex-controller-v3`, `codex-mcp-gateway`, `codex-task-ui-bff`, `codex-publish`, `codex-custody`) converged onto the single `<controller-guest>` release directory `0860d80`, superseded older binary directories removed, and `codex-custody-check.timer` enabled (`--max-usage-pct 80 --check-invariants`).
 - **Live UI BFF & containerd verification**:
   Verified `codex-task-ui-bff` (`GET /ui/api/status` -> `200`, `read_only: true`, `tasks: 46`; `GET /ui/api/tasks/.../diff` -> `200` returning clean `CLEAN_CACHE_E2E.txt` diff; `POST /ui/api/tasks` -> `403 read_only_mode`). Pruned 3 superseded `codex-worker` containerd images on `<k3s-worker-vm>`, retaining only active `localhost/codex-worker@sha256:92b1e07bad0602e45f66f1beffd1e092c3bb74ea9361e279f092cbec83edefa9` (`4598563`).
@@ -42,7 +42,7 @@ Recorded after merging PR #262 (`0860d80`) and aligning Ansible deployment templ
 
 ## Checkpoint: 2026-12-18 (Ops hardening, Draft PR E2E, Hermes gateway activation, chaos drills, legacy cleanup)
 
-Recorded after merging PR #258 (`9a8eae7`) and PR #259 (`4598563`) and completing full operational verification across `<controller-guest>`, `<k3s-worker-vm>`, `<build-guest>`, and `<hermes-guest>`.
+Recorded after merging PR #258 (`cc45732`) and PR #259 (`4598563`) and completing full operational verification across `<controller-guest>`, `<k3s-worker-vm>`, `<build-guest>`, and `<hermes-guest>`.
 
 - **Hermes gateway active & verified (`<hermes-guest>`)**:
   Cleaned stale `gateway.lock` / `gateway_state.json`, installed and started `hermes-gateway-7944f2ae.service` (`enabled`, running), and verified a live non-interactive conversational MCP turn (`get_task` returning `SUCCEEDED` for `task-26bd29364383a497fc55062ff20eba24`).
@@ -58,13 +58,13 @@ Recorded after merging PR #258 (`9a8eae7`) and PR #259 (`4598563`) and completin
 
 ## Checkpoint: 2026-12-18 (Worker cache isolation, operator publish CLI, clean Go E2E)
 
-Recorded after merging PR #255 (`559bffa`) and PR #256 (`f81183e`) and verifying live execution across `<controller-guest>`, `<k3s-worker-vm>`, `<build-guest>`, and `<hermes-guest>`.
+Recorded after merging PR #255 (`eb1656e`) and PR #256 (`d0380fd`) and verifying live execution across `<controller-guest>`, `<k3s-worker-vm>`, `<build-guest>`, and `<hermes-guest>`.
 
-- **Worker cache isolation (PR #255, `559bffa`)**:
+- **Worker cache isolation (PR #255, `eb1656e`)**:
   `internal/muse/terminal.go` and `cmd/agentd/control_backend.go` isolate `HOME`, `XDG_CACHE_HOME`, `GOCACHE`, `GOMODCACHE`, `GOPATH`, `GOTMPDIR`, and `TMPDIR` outside the worker repository workspace so Go builds/tests never pollute commits with `.cache/go-build` files.
-- **Operator-only controlled publication CLI (PR #256, `f81183e`)**:
+- **Operator-only controlled publication CLI (PR #256, `d0380fd`)**:
   Added `cmd/codex-publish` for the `<controller-guest>` host (`--confirm=false` dry-run default verifying SQLite task/attempt/execution/git-ref/custody state, bounded `ReadDiff`, and bare custody `repo.git` commit; `--confirm` / `--reconcile` HTTPS push with `http.followRedirects=false` and GitHub PR creation via `publication.Publisher`). Workers never receive GitHub credentials or `codex-publish`.
-- **Clean Go `1.27.5` worker image & E2E verification (`f81183e`)**:
+- **Clean Go `1.27.5` worker image & E2E verification (`d0380fd`)**:
   Rebuilt `codex-agentd`, `codex-publish`, and the 14-layer Go `1.27.5` / Git `2.56.1` OCI worker archive on `<build-guest>`, passed offline `worker_image_rootfs.py --expect-layers 14` and 3x `bwrap` `codex-agentd -self-test-source` (`4.750s`, `4.807s`, `4.763s`), deployed `codex-publish` on `<controller-guest>`, imported and activated `localhost/codex-worker@sha256:fc6c5c3b5cb9f663c0efac65dbe2feece4fd70417aa67cf01931fd0b90739e84` on `<k3s-worker-vm>`, and ran E2E task `task-26bd29364383a497fc55062ff20eba24` (`attempt-380eb237a9255c390758d3ce9976a4e8`) with `validation_command: ["go", "test", "./internal/domain/..."]`.
   - Observed real-time transitions (`DISPATCHED -> RUNNING -> VALIDATING -> SUCCEEDED` / `COMPLETED`).
   - Controller `/diff` and `codex-publish` dry-run on `<controller-guest>` both reported strictly `CLEAN_CACHE_E2E.txt | 1 +`, `1 file changed, 1 insertion(+)` (`truncated: false`) with zero `.cache/go-build` leakage.
@@ -125,8 +125,8 @@ and `<hermes-guest>`.
 
 ## Checkpoint: 2026-12-18 (Option B migration to dedicated KVM K3s Pod workers)
 
-Recorded following owner approval and execution of PR #249 (`e060d64` / merge
-`243a80c`, `feat/k3s-pod-worker-mode`).
+Recorded following owner approval and execution of PR #249 (`848f81f` / merge
+`050fbf5`, `feat/k3s-pod-worker-mode`).
 
 - **Worker execution model (`CODEX_CAPACITY_MODE=k3s-pod`)**: The Controller
   on `<controller-guest>` now runs in `k3s-pod` mode using
