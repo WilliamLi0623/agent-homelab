@@ -1,5 +1,14 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-12-18 (Mythos 5.2 absorptions completed: optional gVisor `RuntimeClass` & Hermes failure/review Kanban retry loop)
+
+- **Optional `gVisor` (`runsc`) `RuntimeClass` manifest & VM validation (`deploy/k3s/runtimeclass-gvisor.yaml`)**:
+  Installed `runsc` (`release-20261214.0`) + K3s containerd v3 `10-gvisor.toml` on `<k3s-worker-vm>`, applied `RuntimeClass/gvisor`, and passed standalone `gvisor` sandbox smoke verification (`Linux 4.19.0-gvisor`, `go1.27.5`, `git 2.56.1`, `prlimit`, `dart 3.14.4`). Live Controller `agent-homelab` task execution with `KUBERNETES_RUNTIME_CLASS_NAME="gvisor"` timed out >180s after entering `RUNNING`, so production `<controller-guest>` keeps default `runc` while `RuntimeClass/gvisor` remains available as optional opt-in for untrusted workloads.
+- **D40-safe failure/review -> new Hermes Kanban retry card CLI (`tools/ops/hermes-failure-retry-card.py`)**:
+  Added stdlib CLI + unit suite (`tests/ops/test_hermes_failure_retry_card.py`) and `<hermes-guest>` Hermes skill (`homelab-failure-retry-loop`) mapping settled `FAILED`/`CANCELLED` or review-rejected `SUCCEEDED` Controller tasks into linked `todo`/`triage` Kanban cards with derived `-retry-<n>` idempotency keys, strictly refusing `UNKNOWN`/non-terminal states and retry-budget overruns.
+- **Default `muse` multi-turn cap & live `BoPoMoFo` E2E (`4000e2c`)**:
+  Raised `internal/muse` `defaultMaxTurns` from `8` to `32` (matching `Terminal.MaxCommands`) and verified a full `WilliamLi0623/BoPoMoFo` Dart E2E task (`task-2761d35115c60d4146ce2d63a907320b`) via `WORKFLOW.md` + offline shared `PUB_CACHE` (`SUCCEEDED` / `COMPLETED`, `validation_exit_code: 0`, `packages/domain/test/entities_test.dart | 41 +`).
+
 ## Checkpoint: 2026-12-18 (Offline `PUB_CACHE`/`FLUTTER_ROOT` wiring, `sync-homelab-repos.sh`, Draft PR #277 publication verification, and 5-language README sync)
 
 - **Verified real Draft PR publication & write-back**:
