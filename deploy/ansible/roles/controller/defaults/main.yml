@@ -13,10 +13,21 @@ homelab_gateway_user: codex-mcp
 homelab_ui_user: codex-ui
 
 # Kubernetes settings of worker Jobs.
+homelab_capacity_mode: ""
 homelab_worker_cpu_request: "1"
 homelab_worker_memory_request: 2Gi
 homelab_worker_cpu_limit: "1"
 homelab_worker_memory_limit: 2Gi
+homelab_worker_node_selector: ""
+homelab_worker_ephemeral_storage_limit: ""
+homelab_worker_active_deadline_seconds: ""
+homelab_worker_pod_hardening: false
+
+# UI & MCP gateway optional settings.
+homelab_ui_read_only: false
+homelab_gateway_principals_file: ""
+homelab_gateway_tls_cert: ""
+homelab_gateway_tls_key: ""
 
 # Controller principals: name and scopes of each front service's credential.
 # Scopes: read task-write task-cancel attempt-write turn dispatch complete.

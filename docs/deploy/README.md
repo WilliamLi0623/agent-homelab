@@ -798,6 +798,26 @@ The domain logic stays in the tools: `worker_image_rootfs.py`,
    for browser traffic. Details:
    [self-hosted UI, Cloudflare Access mode](../integrations/self-hosted-ui.md#cloudflare-access-mode).
 
+### `k3s-pod` worker mode, read-only console, and TLS MCP gateway
+
+The `controller` role defaults (`deploy/ansible/roles/controller/defaults/main.yml`)
+also support:
+
+- **`k3s-pod` mode** (`homelab_capacity_mode: k3s-pod`, `homelab_worker_pod_hardening: true`,
+  `homelab_worker_ephemeral_storage_limit: 8Gi`, `homelab_worker_active_deadline_seconds: "1800"`,
+  `homelab_worker_node_selector: codex.homelab/role=worker`): runs ephemeral
+  hardened worker Pods scheduled via Kueue on a dedicated KVM K3s worker VM
+  without requiring runtime Proxmox LXC cloning. Keep `ephemeral-storage` quota
+  configured in `deploy/kueue/codex-queues.yaml`.
+- **Read-only Task Console** (`homelab_ui_read_only: true`): sets
+  `TASK_UI_READ_ONLY=true` on `codex-task-ui-bff` so browser views remain
+  strictly diagnostic while Hermes Kanban schedules work (`403 read_only_mode`
+  on mutations).
+- **Private TLS MCP gateway** (`homelab_gateway_principals_file`,
+  `homelab_gateway_tls_cert`, `homelab_gateway_tls_key`): serves HTTPS/TLS on a
+  firewall-restricted private address (such as `192.0.2.30:8090`) with
+  per-principal tool allowlists and per-principal Controller credentials.
+
 ## Security notes
 
 - **Vault.** `vault.yml` holds every credential and nothing else: the
