@@ -2,68 +2,54 @@
 
 # Agent Homelab
 
-Agent Homelab 是一個實驗性的自架控制平面，用來在單一 Proxmox VE 主機上執行無介面（headless）的程式開發代理程式。每個程式開發任務都在各自的短期容器中執行：Controller（控制器）從範本複製出一個工作節點，依照範圍嚴格限定、每次嘗試各自獨立的協定在其中執行代理程式，以 Git bundle 的形式取回結果，再釋放該工作節點。排程與優先順序由 Hermes Kanban 負責；執行則僅由 Controller 負責。
+Agent Homelab 是一個實驗性的自架控制平面，用來執行無介面（headless）的程式開發代理程式。每個程式開發任務都在專用 KVM K3s 虛擬機上的短期 Kubernetes Pod 中執行（透過 `CODEX_CAPACITY_MODE=k3s-pod` 與 Kueue 准入排程，取代早期的動態 Proxmox LXC 工作節點），依照範圍嚴格限定、每次嘗試各自獨立的協定執行代理程式，以受管 Git bundle 的形式取回結果，再銷毀工作 Pod。排程與優先順序由 Hermes Kanban 負責；執行則僅由 Controller 負責。
 
-> **狀態：開發中。** 本專案還無法直接安裝使用，也沒有受支援的正式版本。目前哪些部分已經可以使用，請參閱[專案狀態](#專案狀態)。
-
-本頁譯自英文版 README。`cmd/`、`deploy/`、`tools/`、`tests/` 與 `docs/` 底下的元件文件目前僅提供[英文版](README.md#repository-layout)。
+> **狀態：** 已在維護者的家庭實驗室投入運作（於專用 KVM K3s 工作 VM 運行 `k3s-pod` + Kueue、透過認證 TLS MCP 連接 Hermes、唯讀任務主控台，以及 Prometheus/Grafana 託管監控）。驗證細節與部署邊界請參閱[專案狀態](#專案狀態)與 [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)。
 
 ## 架構
 
 ```mermaid
 flowchart LR
-    kanban["Hermes Kanban<br/>（排程）"] -->|"任務"| gateway["MCP 閘道"]
+    kanban["Hermes Kanban<br/>（排程）"] -->|"TLS MCP"| gateway["MCP gateway"]
     gateway --> controller["Controller<br/>（執行）"]
-    console["任務主控台<br/>（位於 Cloudflare Access 之後）"] --> bff["任務 UI 後端"]
+    console["任務主控台<br/>（位於 Cloudflare Access 之後）"] --> bff["任務 UI 後端<br/>（唯讀）"]
     bff --> controller
-    controller -->|"複製 / 釋放"| proxmox["Proxmox VE"]
-    controller -->|"Kubernetes Job"| k3s["K3s 伺服器"]
-    proxmox --> worker["工作節點容器<br/>（K3s agent）"]
-    k3s --> worker
-    controller <-->|"工作節點協定"| worker
+    controller -->|"Job + Kueue"| k3s["K3s server<br/>（KVM 工作 VM）"]
+    k3s --> pod["短期 Worker Pod"]
+    controller <-->|"worker 協定"| pod
+    custody["codex-custody + node_exporter"] -->|"抓取（防火牆限制）"| monitor["Prometheus + Grafana"]
 ```
 
-目標設計：與 Hermes 的串接尚未建立（請參閱[專案狀態](#專案狀態)）。
-
-- **Hermes Kanban** 記錄要做的事、其優先順序與歷程。它透過 MCP 閘道在任務層級與 Controller 互動：看板卡片的每一次嘗試對應一個 Controller 任務，卡片則同步呈現 Controller 中的執行狀態。
-- **Controller**（[`cmd/controller`](cmd/controller/)）掌管執行狀態。只有它能建立與釋放工作節點、啟動與取消執行，以及收集結果。它不會推送分支，也不會建立 pull request。
-- **工作節點**是從範本複製而來的短期 Proxmox LXC 容器。每個工作節點內部執行一個巢狀的 K3s agent 並加入叢集；接著 Controller 會在該節點上為這次嘗試啟動一個 Kubernetes Job。工作節點使用 3000–3899 範圍內的 VMID，範本則使用 3900–3902。
-- **工作節點協定**（[`internal/workerprotocol`](internal/workerprotocol/)）會將每次嘗試繫結到一份附有版本號的執行規格（儲存庫、基準提交、分支、驗證指令）。控制要求依每次嘗試個別進行身分驗證，結果則以有大小上限的 Git bundle 傳回，由 Controller 檢查並保存。
-- **任務主控台**（[`ui/`](ui/)）是供維運與診斷使用的介面，透過任務 UI 後端（[`cmd/task-ui-bff`](cmd/task-ui-bff/)）提供。依支援的設計，主控台位於身分感知代理（Cloudflare Access）之後：後端預設只監聽回送位址，並在 Access 模式下自行驗證 Access 權杖。
-
-排程與執行之間的界線記錄在[擁有者的決定](docs/design/controller-kanban-boundary-owner-decision-20261110.md)與[卡片與任務的對應設計](docs/design/hermes-controller-card-task-mapping.md)中。更多細節以及早期設計中已被取代的文件清單，請參閱 [docs/architecture.md](docs/architecture.md)。
+線上任務於專用 KVM K3s 工作 VM（`CODEX_CAPACITY_MODE=k3s-pod`）透過 Kueue 排程執行；Proxmox 主機保留映像更新與維運健檢腳本（`tools/ops/refresh-worker-image.sh`、`tools/ops/homelab-healthcheck.sh`）。請參閱[專案狀態](#專案狀態)。
 
 ## 專案狀態
 
-目前已有的部分：
+目前已實作並在維護者環境實際驗證可用的項目：
 
-- Controller、MCP 閘道、任務 UI 後端、工作節點代理程式與任務主控台皆已在本儲存庫中實作，並附有原始碼測試。
-- 以 `main` 建置的版本正在維護者的家用實驗室中執行，並逐步投入使用。
+- **Controller 與 K3s Pod 執行（`k3s-pod` + Kueue）**：在專用 KVM K3s 工作 VM 的短期 Kubernetes Pod 中執行任務；支援 Controller 執行中重啟恢復、行程群組取消（`cancel_task` -> `CANCELLED`）、受管 Git bundle 託管，以及完成後自動清理 Pod/Job。
+- **Hermes TLS MCP 整合**：`hermes-gateway` 透過私有認證 TLS（`https://<controller-guest>:8090/mcp`）連接 8 個執行工具白名單（`submit_task`、`start_attempt`、`dispatch_task`、`cancel_task`、`get_task`、`get_task_by_idempotency_key`、`list_task_attempts`、`get_task_events`）。
+- **唯讀任務主控台（`codex-task-ui-bff` + `ui/dist`）**：提供 React 任務主控台、`/ui/api/status` 與嘗試 diff 檢視，並拒絕寫入請求（`403 read_only_mode`）。
+- **維運託管、發佈與監控**：`cmd/codex-publish`（含 `--draft` PR 工作流程）、`cmd/codex-custody`（JSON 配額檢視、`flock` 清理與 `--prom-out` Prometheus 指標輸出）、`tools/ops/`（`homelab-healthcheck.sh`、`refresh-worker-image.sh`），以及 `deploy/monitoring/`（5 條告警規則與 Grafana 總覽儀表板，TCP `9100` 防火牆僅開放給監控節點）。
 
-尚未串接或尚未驗證的部分：
+早期設計已凍結並保留作參考：沒有 Controller 的工作路徑（`homelab-ops-mcp`、`homelab-run-agent`）、動態 Proxmox LXC 工作節點及舊的 Session 工具。專案的規範狀態、設計決策與待決門檻請參閱 [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)。
 
-- 在目前的建置上，Controller 尚未端對端完成任何任務。
-- Hermes Kanban 尚未與 Controller 串接。
+## 需求
 
-早期設計已凍結並保留供參考：不經過 Controller 的工作節點路徑（`homelab-ops-mcp`、`homelab-run-agent`）以及舊版 Session 工具。專案的正式狀態、決定與尚未關閉的關卡記錄在 [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md) 中。
+建置並測試原始碼不需要 homelab、服務商登入帳號或憑證：
 
-## 環境需求
-
-建置與測試原始碼不需要家用實驗室、模型提供者的登入或任何憑證：
-
-- Go（`go.mod` 宣告 1.25.0；CI 使用 1.27.5）
+- Go（`go.mod` 宣告為 1.25.0；CI 使用 1.27.5）
 - Git、Bash 與標準 Unix 工具
-- Python 3；部分契約測試另需 [`tests/requirements.txt`](tests/requirements.txt) 中的 `PyYAML`
-- OpenSSH `ssh-keygen`（供本機測試 fixture 使用）
-- Node.js 22 與 npm，用於任務主控台
+- Python 3；部分契約測試還需要 [`tests/requirements.txt`](tests/requirements.txt) 中的 `PyYAML`
+- OpenSSH `ssh-keygen`（本機測試假資料使用）
+- Node.js 22 與 npm（用於建置與測試任務主控台）
 
-僅在 Linux 上才有的行為，需要在 Linux 上執行才能驗證。若要實際執行整個系統，還需要一台 Proxmox VE 主機、一個 K3s 叢集、一個工作節點範本以及私有的部署設定；本儲存庫目前尚未提供可重現的安裝方式。
+僅限 Linux 的行為需要於 Linux 環境執行。實際運行完整系統還需要一台 Proxmox VE 主機、一台 K3s 工作 VM、建置好的 worker 映像以及私有部署設定（Ansible 角色與手動前置步驟請參閱 [docs/deploy/README.md](docs/deploy/README.md) 與 [`deploy/ansible`](deploy/ansible)）。
 
 ## 快速開始
 
 ### 建置與測試
 
-在儲存庫根目錄執行合併關卡中的檢查：
+從儲存庫根目錄執行合併門禁檢查：
 
 ```sh
 go build ./...
@@ -73,13 +59,13 @@ git diff --check
 bash scripts/check-public-hygiene.sh
 ```
 
-執行 Python 契約測試（請先安裝 [`tests/requirements.txt`](tests/requirements.txt) 中的相依套件；完整執行需要數分鐘）：
+執行 Python 契約測試（請先安裝 [`tests/requirements.txt`](tests/requirements.txt)；完整執行需要數分鐘）：
 
 ```sh
 go run ./cmd/contract-runner
 ```
 
-修改 `scripts/` 底下的檔案時，另需執行 `bash scripts/test-check-scripts.sh`。[原始碼初始設定指南](docs/development/bootstrap.md)說明了先決條件、離線模組快取與暫存目錄的設定。
+變更 `scripts/` 底下的檔案時，還需執行 `bash scripts/test-check-scripts.sh`。先決條件、離線模組快取與暫存目錄設定說明見[原始碼引導指南](docs/development/bootstrap.md)。
 
 ### 任務主控台
 
@@ -90,40 +76,42 @@ npm --prefix ui run build
 npm --prefix ui run dev
 ```
 
-開發伺服器監聽 4173 連接埠，並將 `/ui/api` 代理至 `127.0.0.1:8081` 上的任務 UI 後端。後端的 Cloudflare Access 設定請參閱自架 UI 指南中的「[Cloudflare Access 模式](docs/integrations/self-hosted-ui.md#cloudflare-access-mode)」一節。
+開發伺服器監聽埠 4173，並將 `/ui/api` 代理至位於 `127.0.0.1:8081` 的任務 UI 後端。後端的 Cloudflare Access 設定位於自架 UI 指南的 [Cloudflare Access 模式](docs/integrations/self-hosted-ui.md#cloudflare-access-mode)一節。
 
-## 儲存庫結構
+## 儲存庫配置
 
 | 路徑 | 內容 |
 | --- | --- |
-| `cmd/controller`、`internal/api`、`internal/orchestrator` | Controller：任務 API、執行狀態、觀察迴圈 |
-| `internal/capacity`、`internal/executor` | 在 Proxmox 上建立工作節點，在 K3s 上執行 Kubernetes Job |
-| `cmd/agentd`、`internal/workerprotocol`、`internal/workercontrol` | 工作節點代理程式，以及 Controller 與工作節點之間的協定 |
-| `cmd/mcp-gateway`、`internal/mcp` | MCP 閘道（任務層級的工具） |
-| `cmd/task-ui-bff`、`ui/` | 任務 UI 後端與以 React 打造的任務主控台 |
-| `cmd/responses-bridge` | 具身分驗證的獨立 Responses API 橋接服務 |
-| `cmd/homelab-ops-mcp`、`cmd/homelab-run-agent` | 已凍結、不經過 Controller 的工作節點路徑（保留） |
-| `deploy/` | 服務單元、K3s、Hermes 與 CI 執行器相關資料 |
-| `tools/`、`tests/` | 離線佈建工具與 Python 契約測試 |
-| `docs/` | 架構、設計紀錄、維運手冊與[專案看板](docs/CURRENT_STATE.md) |
+| `cmd/controller`、`internal/api`、`internal/orchestrator` | Controller：任務 API、執行狀態機與觀測迴圈 |
+| `internal/capacity`、`internal/executor` | Worker 容量生命週期與 K3s + Kueue 上的 Kubernetes Job/Pod 執行 |
+| `cmd/agentd`、`internal/workerprotocol`、`internal/workercontrol` | Worker 代理與 Controller-worker 協定 |
+| `cmd/mcp-gateway`、`internal/mcp` | 認證 TLS MCP 閘道（8 個任務層級工具） |
+| `cmd/task-ui-bff`、`ui/` | 唯讀任務 UI 後端與 React 任務主控台 |
+| `cmd/codex-publish`、`cmd/codex-custody` | 經託管驗證的 Git/Draft PR 發佈與配額/指標/清理 CLI |
+| `cmd/responses-bridge` | 經認證的獨立 Responses API 橋接器 |
+| `cmd/homelab-ops-mcp`、`cmd/homelab-run-agent` | 不經 Controller 的凍結工作路徑（保留供參） |
+| `deploy/`、`deploy/monitoring/` | Ansible 角色、systemd 單元、K3s/Kueue 清單、Prometheus 告警與 Grafana 儀表板 |
+| `tools/`、`tools/ops/`、`tests/` | 映像更新、健檢腳本、離線佈建工具與 Python 契約測試 |
+| `docs/` | 架構、設計紀錄、維運手冊與[專案狀態板](docs/CURRENT_STATE.md) |
 
-`cmd/`、`deploy/`、`tools/`、`tests/` 與 `docs/` 底下各元件的 README 提供給操作人員的參考資料（英文）。
+`cmd/`、`deploy/`、`tools/`、`tests/` 與 `docs/` 底下的元件 README 載有操作參考資料。
 
-## 安全模型
+## 安全性模型
 
-以下為設計規則；這些規則在實際運作的部署上是否確實落實，尚未經過驗證。
+下列規則已於實機部署驗證並由自動化強制執行：
 
-- 代理程式能存取哪些資源，是由平台而非代理程式的提示詞來限制：受限的 Proxmox 權杖與資源池、固定的工作節點 VMID 範圍、每次嘗試各自獨立的憑證與隔離，以及由部署設定的上限。
-- 工作節點不得取得 Proxmox 憑證、虛擬化主機的 SSH 金鑰、主機掛載或 Docker socket。在執行方面，Hermes 只持有閘道的憑證，不持有 Proxmox 權杖、Kubernetes 憑證或工作節點的 SSH 金鑰。
-- 結果不明（`UNKNOWN`）的操作，只能透過讀回作為依據的紀錄來確認，絕不以重複執行的方式處理。
-- 憑證以及真實的主機名稱或位址絕不會進入儲存庫。範例使用 `192.0.2.0/24`、`example.invalid` 等文件專用值。
+- 由平台而非代理程式提示詞限制接觸範圍：專用 KVM K3s 工作 VM 上的短期隔離 Pod、每次嘗試獨立的憑證、與工作區隔離的 Go/暫存快取，以及部署設定的上限。
+- 不得向 Worker 提供 Proxmox 憑證、hypervisor SSH 金鑰、主機掛載或 Docker socket。就執行面而言，Hermes 僅持有 TLS MCP 閘道憑證，沒有 Proxmox 權杖、Kubernetes 憑證或 worker SSH 金鑰。
+- 結果不明（`UNKNOWN`）的操作透過回讀權威紀錄結算，絕不直接重複執行（以 `--check-invariants` 檢查）。
+- `node_exporter` 於 TCP `9100` 開放的指標埠由 `iptables` 限制僅允許監控主機與本機迴路存取。
+- 憑證與真實主機名稱或位址絕不可進入儲存庫；範例統一使用 `192.0.2.0/24` 與 `example.invalid` 等文件保留值。
 
-若發現安全性弱點，請依照 [SECURITY.md](SECURITY.md) 的說明私下回報；該檔案也列出了絕不可提交至儲存庫的內容。
+請依 [SECURITY.md](SECURITY.md) 所述方式私下回報安全性弱點，該文件同時列出嚴禁提交的內容。
 
 ## 參與貢獻
 
-開始之前，請先閱讀 [CONTRIBUTING.md](CONTRIBUTING.md)。每項變更都必須通過上述的合併關卡，且每個提交都必須使用 GitHub 的 noreply 電子郵件地址。[AGENTS.md](AGENTS.md) 是維護者的程式開發代理程式所使用的指示檔案。
+動手前請先閱讀 [CONTRIBUTING.md](CONTRIBUTING.md)。所有變更都需通過上述合併門禁，且每次提交均應使用 GitHub noreply 電子郵件位址。[AGENTS.md](AGENTS.md) 記載了維護者對開發代理程式的指引。
 
 ## 授權條款
 
-採用 [Apache-2.0](LICENSE) 或 [MIT](LICENSE-MIT) 雙授權條款，可任選其一。
+依您的選擇，採用 [Apache-2.0](LICENSE) 或 [MIT](LICENSE-MIT) 雙重授權。

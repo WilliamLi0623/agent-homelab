@@ -3,6 +3,8 @@
 This is the entry point for anyone who wants to run agent-homelab on their own
 Proxmox VE host. The playbooks live in [`deploy/ansible`](../../deploy/ansible).
 
+> **Live baseline update (2026-12-18):** The maintainer homelab now runs `k3s-pod` + Kueue on a dedicated KVM K3s worker VM, an active authenticated TLS MCP bridge from Hermes, a read-only `codex-task-ui-bff` console serving `ui/dist`, unified `cmd/codex-publish` / `cmd/codex-custody` ops CLIs (enabled via `homelab_install_ops_clis` and `homelab_custody_check_enabled` / `homelab_custody_prom_out`), and `node_exporter` textfile monitoring ([`deploy/monitoring`](../../deploy/monitoring/README.md), [`tools/ops`](../../tools/ops/homelab-healthcheck.sh)). See [`docs/CURRENT_STATE.md`](../CURRENT_STATE.md) for the live rollout record; the 2026-12-13 Ansible role audit notes below remain valid for turnkey Ansible bring-up limits.
+
 > **Status (2026-12-13). Read this box before you start.**
 >
 > **Run end to end once, then fixed; the fixed tree has not been re-run.**
