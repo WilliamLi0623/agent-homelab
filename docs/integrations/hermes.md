@@ -1,10 +1,12 @@
 # Hermes integration
 
+> **Live deployment status (2026-12-18):** Hermes (`hermes-gateway-7944f2ae.service` on `<hermes-guest>`) is **actively connected** to the Controller over private mutual/token-authenticated TLS MCP (`https://<controller-guest>:8090/mcp`, 8-tool allowlist: `submit_task`, `start_attempt`, `dispatch_task`, `cancel_task`, `get_task`, `get_task_by_idempotency_key`, `list_task_attempts`, `get_task_events`, `model_profile: "worker"`). The Controller executes jobs in `k3s-pod` mode with Kueue admission on `<k3s-worker-vm>`, custody results live under managed Git custody on `<controller-guest>`, and the read-only task console + Prometheus/Grafana monitoring are operational. See [Current state](../CURRENT_STATE.md) and [Monitoring](../../deploy/monitoring/README.md) for current operational details; sections below are kept as historical design and B17 remediation reference.
+
 [D40](../design/controller-kanban-boundary-owner-decision-20261110.md) keeps
 scheduling and card control in Hermes Kanban and assigns execution to the
-Controller through the MCP gateway. The connection is undeployed. See the
+Controller through the MCP gateway. See the
 [draft card-to-task mapping](../design/hermes-controller-card-task-mapping.md)
-for the proposed gateway contract and connection gates.
+for the original gateway contract and connection gates.
 
 ## Superseded D38 guest roles
 

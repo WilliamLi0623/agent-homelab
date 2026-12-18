@@ -10,26 +10,26 @@ agent under a narrow per-attempt protocol, collects the result as a verified
 Git bundle, and deletes the worker. Scheduling and prioritization belong to
 Hermes Kanban; execution belongs to the Controller alone.
 
-> **Status: work in progress.** This is not a turnkey install, and no release is
-> supported. See [Project status](#project-status) for what works today.
+> **Status:** Active homelab deployment (`k3s-pod` + Kueue on a dedicated KVM K3s worker VM, authenticated TLS MCP bridge from Hermes, read-only task console, and Prometheus/Grafana custody monitoring). See [Project status](#project-status) and [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md) for verified capabilities and deployment boundaries.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    kanban["Hermes Kanban<br/>(scheduling)"] -->|"tasks"| gateway["MCP gateway"]
+    kanban["Hermes Kanban<br/>(scheduling)"] -->|"TLS MCP"| gateway["MCP gateway"]
     gateway --> controller["Controller<br/>(execution)"]
-    console["Task console<br/>(behind Cloudflare Access)"] --> bff["Task UI backend"]
+    console["Task console<br/>(behind Cloudflare Access)"] --> bff["Task UI backend<br/>(read-only)"]
     bff --> controller
-    controller -->|"clone / release"| proxmox["Proxmox VE"]
-    controller -->|"Kubernetes Job"| k3s["K3s server"]
-    proxmox --> worker["Worker container<br/>(K3s agent)"]
-    k3s --> worker
-    controller <-->|"worker protocol"| worker
+    controller -->|"Job + Kueue"| k3s["K3s server<br/>(KVM worker VM)"]
+    k3s --> pod["Short-lived Worker Pod"]
+    controller <-->|"worker protocol"| pod
+    custody["codex-custody + node_exporter"] -->|"scrape (firewalled)"| monitor["Prometheus + Grafana"]
 ```
 
-Target design: the Hermes connection is not yet in place (see
-[Project status](#project-status)).
+Live execution runs on a dedicated KVM K3s worker VM (`CODEX_CAPACITY_MODE=k3s-pod`)
+with Kueue admission, while the Proxmox host retains lifecycle/ops automation
+(`tools/ops/refresh-worker-image.sh`, `tools/ops/homelab-healthcheck.sh`). See
+[Project status](#project-status).
 
 - **Hermes Kanban** keeps what is to be done, its priority and its record. It
   reaches the Controller at task level through the MCP gateway: one card
@@ -61,21 +61,14 @@ superseded documents of earlier designs.
 
 ## Project status
 
-What exists today:
+What works today (verified live on the maintainer homelab):
 
-- The Controller, MCP gateway, task UI backend, worker agent and task console
-  are implemented in this repository with source tests.
-- The Controller runs in the maintainer's homelab in `k3s-pod` mode against a
-  dedicated KVM K3s worker VM and has completed end-to-end tasks with verified
-  result custody and Pod cleanup.
+- **Controller & K3s Pod execution (`k3s-pod` + Kueue)**: runs coding tasks in short-lived Kubernetes Pods on a dedicated KVM K3s worker VM, handles mid-run Controller restarts cleanly, cancels process groups (`cancel_task` -> `CANCELLED`), collects verified Git bundle custody, and tears down finished Pods/Jobs automatically.
+- **Hermes TLS MCP integration**: `hermes-gateway` connects over private authenticated TLS (`https://<controller-guest>:8090/mcp`) with the 8-tool execution allowlist (`submit_task`, `start_attempt`, `dispatch_task`, `cancel_task`, `get_task`, `get_task_by_idempotency_key`, `list_task_attempts`, `get_task_events`).
+- **Read-only task console (`codex-task-ui-bff` + `ui/dist`)**: serves the React console, `/ui/api/status`, and attempt diffs while rejecting writes (`403 read_only_mode`).
+- **Operator custody, publication & monitoring**: `cmd/codex-publish` (including `--draft` PR workflows), `cmd/codex-custody` (JSON quota + `flock` pruning + `--prom-out` Prometheus metrics), `tools/ops/` (`homelab-healthcheck.sh`, `refresh-worker-image.sh`), and `deploy/monitoring/` (5 alert rules + Grafana overview dashboard, port `9100` firewalled to the monitoring guest).
 
-What is still in progress:
-
-- Connecting Hermes Kanban to the Controller over a private authenticated TLS
-  gateway, closing live state lag, and enforcing read-only mode on the UI.
-
-Earlier designs are frozen and kept for reference: a worker path without a
-Controller (`homelab-ops-mcp`, `homelab-run-agent`) and older Session tooling.
+Earlier designs are frozen and kept for reference: dynamic Proxmox LXC workers, a worker path without a Controller (`homelab-ops-mcp`, `homelab-run-agent`), and older Session tooling.
 The project's canonical status, decisions and open gates are in
 [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md).
 
@@ -90,10 +83,11 @@ To build and test the source you need no homelab, provider login or credential:
 - OpenSSH `ssh-keygen` (used by local test fixtures)
 - Node.js 22 and npm, for the task console
 
-Linux-only behavior needs a Linux run. Running the system itself additionally
-needs a Proxmox VE host, a K3s cluster, a worker template and private
-deployment configuration; this repository does not yet provide a reproducible
-install for them.
+Linux-only behavior needs a Linux run. Running the system itself needs
+a Proxmox VE host, a K3s worker VM, a built worker image, and private
+deployment configuration (see [docs/deploy/README.md](docs/deploy/README.md) and
+[`deploy/ansible`](deploy/ansible) for Ansible roles and documented manual
+prerequisites).
 
 ## Quick start
 
@@ -140,14 +134,15 @@ section of the self-hosted UI guide.
 | Path | Contents |
 | --- | --- |
 | `cmd/controller`, `internal/api`, `internal/orchestrator` | Controller: task API, execution state, observation loop |
-| `internal/capacity`, `internal/executor` | Worker creation on Proxmox and Kubernetes Jobs on K3s |
+| `internal/capacity`, `internal/executor` | Worker capacity lifecycle and Kubernetes Job/Pod execution on K3s + Kueue |
 | `cmd/agentd`, `internal/workerprotocol`, `internal/workercontrol` | Worker agent and the Controller–worker protocol |
-| `cmd/mcp-gateway`, `internal/mcp` | MCP gateway (task-level tools) |
-| `cmd/task-ui-bff`, `ui/` | Task UI backend and the React task console |
+| `cmd/mcp-gateway`, `internal/mcp` | Authenticated TLS MCP gateway (8 task-level tools) |
+| `cmd/task-ui-bff`, `ui/` | Read-only Task UI backend and React task console |
+| `cmd/codex-publish`, `cmd/codex-custody` | Operator custody-verified Git/Draft-PR publication and quota/metrics/prune CLIs |
 | `cmd/responses-bridge` | Authenticated standalone Responses API bridge |
 | `cmd/homelab-ops-mcp`, `cmd/homelab-run-agent` | Frozen worker path without a Controller (preserved) |
-| `deploy/` | Service units, K3s, Hermes and runner material |
-| `tools/`, `tests/` | Offline provisioning tools and Python contract tests |
+| `deploy/`, `deploy/monitoring/` | Ansible roles, systemd units, K3s/Kueue manifests, Prometheus alerts & Grafana dashboard |
+| `tools/`, `tools/ops/`, `tests/` | Image refresh, healthcheck scripts, provisioning tools and Python contract tests |
 | `docs/` | Architecture, design records, runbooks and the [project board](docs/CURRENT_STATE.md) |
 
 Component READMEs under `cmd/`, `deploy/`, `tools/`, `tests/` and `docs/` hold
@@ -155,17 +150,18 @@ the operator reference.
 
 ## Security model
 
-These are design rules; their enforcement on a running deployment has not yet
-been verified.
+These rules are verified on the live deployment and enforced by automation:
 
-- The platform, not an agent prompt, limits what an agent can touch: a
-  restricted Proxmox token and resource pool, the fixed worker VMID range,
-  per-attempt credentials and isolation, and deployment-configured limits.
+- The platform, not an agent prompt, limits what an agent can touch: ephemeral
+  short-lived Pods on a dedicated KVM K3s worker VM, per-attempt credentials
+  and isolation, isolated Go/tmp caches, and deployment-configured limits.
 - Workers must not receive a Proxmox credential, hypervisor SSH key, host
-  mount or Docker socket. For execution, Hermes holds only the gateway
+  mount or Docker socket. For execution, Hermes holds only the TLS gateway
   credential: no Proxmox token, Kubernetes credential or worker SSH key.
 - An operation whose outcome is unknown (`UNKNOWN`) is settled by reading back
-  the authoritative record, never by repeating it.
+  the authoritative record, never by repeating it (`--check-invariants`).
+- Prometheus `node_exporter` metrics on TCP `9100` are restricted by `iptables`
+  to the monitoring host and loopback.
 - Credentials and real hostnames or addresses never enter the repository.
   Examples use documentation values such as `192.0.2.0/24` and
   `example.invalid`.

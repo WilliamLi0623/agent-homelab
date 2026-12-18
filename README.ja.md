@@ -2,68 +2,54 @@
 
 # Agent Homelab
 
-Agent Homelab は、ヘッドレスなコーディングエージェントを 1 台の Proxmox VE ホスト上で動かすための、実験的なセルフホスト型コントロールプレーンです。コーディングタスクはそれぞれ専用の短命なコンテナーで実行されます。Controller（コントローラー）がテンプレートからワーカーをクローンし、試行ごとに範囲を絞ったプロトコルでエージェントを実行し、結果を Git bundle として回収してから、ワーカーを解放します。スケジューリングと優先度付けは Hermes Kanban が担い、実行は Controller だけが担います。
+Agent Homelab は、ヘッドレスなコーディングエージェントを実行するための実験的なセルフホスト型コントロールプレーンです。各コーディングタスクは専用の KVM K3s 仮想マシン上の短命な Kubernetes Pod で実行され（従来の動的 Proxmox LXC ワーカーに代わり `CODEX_CAPACITY_MODE=k3s-pod` と Kueue アドミッションを使用）、試行ごとに範囲を絞ったプロトコルでエージェントを実行し、結果を検証済み Git bundle として回収したうえで Pod を削除します。スケジューリングと優先度付けは Hermes Kanban が担い、実行は Controller だけが担います。
 
-> **ステータス：開発中です。** すぐに使えるインストール手順はまだなく、サポート対象のリリースもありません。現在動作している範囲は[プロジェクトの状況](#プロジェクトの状況)をご覧ください。
-
-このページは英語版 README の翻訳です。`cmd/`、`deploy/`、`tools/`、`tests/`、`docs/` 配下のコンポーネント文書は、現時点では[英語版](README.md#repository-layout)のみです。
+> **ステータス：** メンテナのホームラボで実稼働中（専用 KVM K3s ワーカー VM 上の `k3s-pod` + Kueue、Hermes との認証済み TLS MCP ブリッジ、読み取り専用タスクコンソール、Prometheus/Grafana カストディ監視）。検証済みの機能とデプロイ境界は[プロジェクトの状況](#プロジェクトの状況)と [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md) をご覧ください。
 
 ## アーキテクチャ
 
 ```mermaid
 flowchart LR
-    kanban["Hermes Kanban<br/>（スケジューリング）"] -->|"タスク"| gateway["MCP ゲートウェイ"]
+    kanban["Hermes Kanban<br/>（スケジューリング）"] -->|"TLS MCP"| gateway["MCP gateway"]
     gateway --> controller["Controller<br/>（実行）"]
-    console["タスクコンソール<br/>（Cloudflare Access 経由）"] --> bff["タスク UI バックエンド"]
+    console["タスクコンソール<br/>（Cloudflare Access 配下）"] --> bff["Task UI backend<br/>（読み取り専用）"]
     bff --> controller
-    controller -->|"クローン / 解放"| proxmox["Proxmox VE"]
-    controller -->|"Kubernetes Job"| k3s["K3s サーバー"]
-    proxmox --> worker["ワーカーコンテナー<br/>（K3s エージェント）"]
-    k3s --> worker
-    controller <-->|"ワーカープロトコル"| worker
+    controller -->|"Job + Kueue"| k3s["K3s server<br/>（KVM ワーカー VM）"]
+    k3s --> pod["短命 Worker Pod"]
+    controller <-->|"worker プロトコル"| pod
+    custody["codex-custody + node_exporter"] -->|"スクレイプ（FW 制限）"| monitor["Prometheus + Grafana"]
 ```
 
-目標とする設計です。Hermes との接続はまだ実現していません（[プロジェクトの状況](#プロジェクトの状況)を参照）。
-
-- **Hermes Kanban** は、何を行うか、その優先度、そして記録を管理します。MCP ゲートウェイを通じてタスク単位で Controller とやり取りします。カードの 1 回の試行が Controller の 1 タスクに対応し、カードには Controller 側の実行状態が反映されます。
-- **Controller**（[`cmd/controller`](cmd/controller/)）は実行状態を管理します。ワーカーの作成と解放、実行の開始とキャンセル、結果の回収を行えるのは Controller だけです。ブランチのプッシュやプルリクエストの作成は行いません。
-- **ワーカー**は、テンプレートからクローンされる短命な Proxmox LXC コンテナーです。各ワーカーの中ではネストされた K3s エージェントが動いてクラスターに参加し、Controller はそのノード上で試行ごとに Kubernetes Job を 1 つ起動します。ワーカーは 3000–3899、テンプレートは 3900–3902 の範囲の VMID を使います。
-- **ワーカープロトコル**（[`internal/workerprotocol`](internal/workerprotocol/)）は、各試行をバージョン付きの実行仕様（リポジトリ、ベースコミット、ブランチ、検証コマンド）に結び付けます。制御リクエストは試行ごとに認証され、結果はサイズ上限付きの Git bundle として返されます。Controller はこれを検証したうえで保管します。
-- **タスクコンソール**（[`ui/`](ui/)）は運用と診断のための UI で、タスク UI バックエンド（[`cmd/task-ui-bff`](cmd/task-ui-bff/)）から配信されます。サポートする構成では、コンソールを ID 認識型プロキシ（Cloudflare Access）の背後に置きます。バックエンドはデフォルトでループバックでのみ待ち受け、Access モードでは Access トークンを自ら検証します。
-
-スケジューリングと実行の境界は、[オーナーの決定](docs/design/controller-kanban-boundary-owner-decision-20261110.md)と[カードとタスクの対応付け](docs/design/hermes-controller-card-task-mapping.md)に記録されています。詳細と、以前の設計で置き換えられた文書の一覧は [docs/architecture.md](docs/architecture.md) をご覧ください。
+本番実行は専用 KVM K3s ワーカー VM（`CODEX_CAPACITY_MODE=k3s-pod`）上の Kueue スケジューリングで行われ、Proxmox ホスト側ではイメージ更新とヘルスチェック用スクリプト（`tools/ops/refresh-worker-image.sh`、`tools/ops/homelab-healthcheck.sh`）を保持しています。[プロジェクトの状況](#プロジェクトの状況)もあわせてご覧ください。
 
 ## プロジェクトの状況
 
-現在できていること：
+実環境（メンテナのホームラボ）で動作確認済みの機能：
 
-- Controller、MCP ゲートウェイ、タスク UI バックエンド、ワーカーエージェント、タスクコンソールは、このリポジトリに実装済みで、ソースのテストも揃っています。
-- `main` からビルドしたものがメンテナーのホームラボで動いており、段階的に本稼働へ移行しているところです。
+- **Controller と K3s Pod 実行（`k3s-pod` + Kueue）**：専用 KVM K3s ワーカー VM の短命 Kubernetes Pod 上でタスクを実行します。実行中の Controller 再起動からの復帰、プロセスグループ単位のキャンセル（`cancel_task` -> `CANCELLED`）、検証済み Git bundle カストディの回収、および完了後の Pod/Job 自動削除が動作します。
+- **Hermes TLS MCP 連携**：`hermes-gateway` がプライベート認証済み TLS（`https://<controller-guest>:8090/mcp`）経由で 8 ツールの許可リスト（`submit_task`、`start_attempt`、`dispatch_task`、`cancel_task`、`get_task`、`get_task_by_idempotency_key`、`list_task_attempts`、`get_task_events`）に接続しています。
+- **読み取り専用タスクコンソール（`codex-task-ui-bff` + `ui/dist`）**：React コンソール、`/ui/api/status`、試行 diff を配信し、書き込み操作は拒否します（`403 read_only_mode`）。
+- **カストディ・公開・監視ツール**：`cmd/codex-publish`（`--draft` PR ワークフロー対応）、`cmd/codex-custody`（JSON クォータ照会、`flock` プルーニング、`--prom-out` Prometheus 出力）、`tools/ops/`（`homelab-healthcheck.sh`、`refresh-worker-image.sh`）、`deploy/monitoring/`（5 つのアラートルールと Grafana 概要ダッシュボード、TCP `9100` は監視ゲストのみにファイアウォール制限）。
 
-まだ接続・検証されていないこと：
+以前の設計は凍結され、参考として残されています：Controller を介さないワーカーパス（`homelab-ops-mcp`、`homelab-run-agent`）、動的 Proxmox LXC ワーカー、および旧 Session ツール。プロジェクトの公式な状況、設計判断、未解決ゲートは [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md) にまとまっています。
 
-- 現在のビルドでは、Controller はまだタスクをエンドツーエンドで完了したことがありません。
-- Hermes Kanban はまだ Controller に接続されていません。
+## 要件
 
-以前の設計は凍結され、参考のために残されています。Controller を経由しないワーカー経路（`homelab-ops-mcp`、`homelab-run-agent`）と、旧来の Session 用ツールです。プロジェクトの正式な状況、決定事項、未完了のゲートは [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md) にまとめられています。
+ソースのビルドとテストには、ホームラボ環境、プロバイダーへのログイン、認証情報のいずれも不要です：
 
-## 必要な環境
-
-ソースのビルドとテストには、ホームラボ、モデルプロバイダーへのログイン、認証情報のいずれも必要ありません。
-
-- Go（`go.mod` の宣言は 1.25.0、CI では 1.27.5 を使用）
-- Git、Bash、標準的な Unix ユーティリティ
-- Python 3（一部の契約テストでは [`tests/requirements.txt`](tests/requirements.txt) の `PyYAML` も必要）
-- OpenSSH の `ssh-keygen`（ローカルのテストフィクスチャで使用）
+- Go（`go.mod` は 1.25.0 を指定、CI は 1.27.5 を使用）
+- Git、Bash、および標準的な Unix ユーティリティ
+- Python 3。一部の契約テストには [`tests/requirements.txt`](tests/requirements.txt) の `PyYAML` が必要
+- OpenSSH `ssh-keygen`（ローカルのテストフィクスチャで使用）
 - Node.js 22 と npm（タスクコンソール用）
 
-Linux 固有の動作は Linux 上で確認する必要があります。システム自体を動かすには、さらに Proxmox VE ホスト、K3s クラスター、ワーカーテンプレート、非公開のデプロイ設定が必要です。これらを再現可能な形でインストールする手順は、このリポジトリにはまだありません。
+Linux 固有の挙動は Linux 上での実行が必要です。システム自体を稼働させるには、Proxmox VE ホスト、K3s ワーカー VM、ビルド済みワーカーイメージ、およびプライベートなデプロイ設定が必要です（Ansible ロールと手動前提条件は [docs/deploy/README.md](docs/deploy/README.md) と [`deploy/ansible`](deploy/ansible) を参照）。
 
 ## クイックスタート
 
 ### ビルドとテスト
 
-リポジトリのルートでマージゲートを実行します。
+リポジトリのルートからマージゲートを実行します：
 
 ```sh
 go build ./...
@@ -73,13 +59,13 @@ git diff --check
 bash scripts/check-public-hygiene.sh
 ```
 
-Python の契約テストを実行します（先に [`tests/requirements.txt`](tests/requirements.txt) をインストールしてください。全体の実行には数分かかります）。
+Python 契約テストを実行します（あらかじめ [`tests/requirements.txt`](tests/requirements.txt) をインストールしてください。全件の実行には数分かかります）：
 
 ```sh
 go run ./cmd/contract-runner
 ```
 
-`scripts/` 配下を変更した場合は、`bash scripts/test-check-scripts.sh` も実行してください。前提条件、オフライン用のモジュールキャッシュ、一時ディレクトリの設定については[ソースのブートストラップガイド](docs/development/bootstrap.md)をご覧ください。
+`scripts/` 配下を変更した場合は `bash scripts/test-check-scripts.sh` も実行してください。前提条件、オフラインモジュールキャッシュ、一時ディレクトリの設定は[ソースブートストラップガイド](docs/development/bootstrap.md)で解説しています。
 
 ### タスクコンソール
 
@@ -90,40 +76,42 @@ npm --prefix ui run build
 npm --prefix ui run dev
 ```
 
-開発サーバーはポート 4173 で待ち受け、`/ui/api` を `127.0.0.1:8081` のタスク UI バックエンドへプロキシします。バックエンドの Cloudflare Access の設定は、セルフホスト UI ガイドの「[Cloudflare Access モード](docs/integrations/self-hosted-ui.md#cloudflare-access-mode)」の節をご覧ください。
+開発サーバーはポート 4173 で待ち受け、`/ui/api` を `127.0.0.1:8081` の Task UI バックエンドへプロキシします。バックエンドの Cloudflare Access 設定はセルフホスト UI ガイドの [Cloudflare Access mode](docs/integrations/self-hosted-ui.md#cloudflare-access-mode) を参照してください。
 
 ## リポジトリ構成
 
 | パス | 内容 |
 | --- | --- |
-| `cmd/controller`、`internal/api`、`internal/orchestrator` | Controller：タスク API、実行状態、観測ループ |
-| `internal/capacity`、`internal/executor` | Proxmox 上でのワーカー作成と、K3s 上の Kubernetes Job |
-| `cmd/agentd`、`internal/workerprotocol`、`internal/workercontrol` | ワーカーエージェントと、Controller とワーカーの間のプロトコル |
-| `cmd/mcp-gateway`、`internal/mcp` | MCP ゲートウェイ（タスク単位のツール） |
-| `cmd/task-ui-bff`、`ui/` | タスク UI バックエンドと React 製のタスクコンソール |
-| `cmd/responses-bridge` | 認証付きの単体 Responses API ブリッジ |
-| `cmd/homelab-ops-mcp`、`cmd/homelab-run-agent` | 凍結された、Controller を経由しないワーカー経路（参照用に保持） |
-| `deploy/` | サービスユニット、K3s、Hermes、CI ランナー関連の資材 |
-| `tools/`、`tests/` | オフラインのプロビジョニングツールと Python の契約テスト |
-| `docs/` | アーキテクチャ、設計記録、ランブック、[プロジェクトボード](docs/CURRENT_STATE.md) |
+| `cmd/controller`, `internal/api`, `internal/orchestrator` | Controller：タスク API、実行ステート、監視ループ |
+| `internal/capacity`, `internal/executor` | ワーカー容量ライフサイクルおよび K3s + Kueue 上の Kubernetes Job/Pod 実行 |
+| `cmd/agentd`, `internal/workerprotocol`, `internal/workercontrol` | ワーカーエージェントと Controller-worker プロトコル |
+| `cmd/mcp-gateway`, `internal/mcp` | 認証済み TLS MCP ゲートウェイ（タスクレベル 8 ツール） |
+| `cmd/task-ui-bff`, `ui/` | 読み取り専用 Task UI バックエンドと React タスクコンソール |
+| `cmd/codex-publish`, `cmd/codex-custody` | カストディ検証済み Git/Draft PR 公開およびクォータ・メトリクス・整理 CLI |
+| `cmd/responses-bridge` | 認証付きスタンドアロン Responses API ブリッジ |
+| `cmd/homelab-ops-mcp`, `cmd/homelab-run-agent` | Controller を介さない凍結済みワーカーパス（保存版） |
+| `deploy/`, `deploy/monitoring/` | Ansible ロール、systemd ユニット、K3s/Kueue マニフェスト、Prometheus アラート・Grafana ダッシュボード |
+| `tools/`, `tools/ops/`, `tests/` | イメージ更新、ヘルスチェック、オフラインプロビジョニングツールと Python 契約テスト |
+| `docs/` | アーキテクチャ、設計記録、運用手順書、および[プロジェクトボード](docs/CURRENT_STATE.md) |
 
-オペレーター向けのリファレンスは、`cmd/`、`deploy/`、`tools/`、`tests/`、`docs/` 配下にある各コンポーネントの README（英語）にあります。
+運用向けのリファレンスは `cmd/`、`deploy/`、`tools/`、`tests/`、`docs/` 配下の各コンポーネント README に記載しています。
 
 ## セキュリティモデル
 
-以下は設計上のルールです。稼働中のデプロイでこれらが実際に守られているかは、まだ検証されていません。
+以下の設計ルールは実機デプロイで検証され、自動化によって強制されています：
 
-- エージェントが触れられる範囲を制限するのは、エージェントへのプロンプトではなくプラットフォームです。具体的には、権限を絞った Proxmox トークンとリソースプール、固定されたワーカーの VMID 範囲、試行ごとの認証情報と分離、デプロイ設定による上限です。
-- ワーカーには Proxmox の認証情報、ハイパーバイザーの SSH 鍵、ホストのマウント、Docker ソケットのいずれも渡してはなりません。実行に関して Hermes が持つのはゲートウェイの認証情報だけで、Proxmox トークン、Kubernetes の認証情報、ワーカーの SSH 鍵は持ちません。
-- 結果が不明（`UNKNOWN`）の操作は、正となる記録を読み戻して確定させます。操作を繰り返して解決することは決してありません。
-- 認証情報や実際のホスト名・アドレスは、リポジトリに一切含めません。例には `192.0.2.0/24` や `example.invalid` などのドキュメント用の値を使います。
+- エージェントへのプロンプトではなくプラットフォーム側で触れる範囲を制限します：専用 KVM K3s ワーカー VM 上の短命なエフェメラル Pod、試行ごとの認証情報と隔離、分離された Go/一時キャッシュ、およびデプロイ設定の上限値。
+- ワーカーには Proxmox 認証情報、ハイパーバイザ SSH 鍵、ホストマウント、Docker ソケットを渡してはなりません。実行に関して Hermes が持つのは TLS MCP ゲートウェイ認証情報だけであり、Proxmox トークン、Kubernetes 認証情報、ワーカー SSH 鍵は持ちません。
+- 結果が不明な操作（`UNKNOWN`）は、再試行するのではなく正規の記録を読み返して決着させます（`--check-invariants` で検証）。
+- TCP `9100` 上の Prometheus `node_exporter` メトリクスは `iptables` により監視ホストとループバックのみに制限されています。
+- 認証情報および実際のホスト名やアドレスをリポジトリに入れてはなりません。例示には `192.0.2.0/24` や `example.invalid` などのドキュメント用の値を使います。
 
-脆弱性は [SECURITY.md](SECURITY.md) に従って非公開で報告してください。このファイルには、決してコミットしてはならないものの一覧も載っています。
+脆弱性の報告は [SECURITY.md](SECURITY.md) に記載された非公開の手順に従ってください。同ファイルにはコミット禁止事項の一覧も記載されています。
 
-## コントリビューション
+## コントリビュート
 
-始める前に [CONTRIBUTING.md](CONTRIBUTING.md) をお読みください。すべての変更は上記のマージゲートを通過する必要があり、各コミットには GitHub の noreply メールアドレスを使う必要があります。[AGENTS.md](AGENTS.md) は、メンテナーのコーディングエージェント向けの指示ファイルです。
+作業を始める前に [CONTRIBUTING.md](CONTRIBUTING.md) をお読みください。すべての変更は上記のマージゲートを通過する必要があり、各コミットには GitHub の noreply メールアドレスを使用します。メンテナのコーディングエージェント向け指示は [AGENTS.md](AGENTS.md) にあります。
 
 ## ライセンス
 
-[Apache-2.0](LICENSE) または [MIT](LICENSE-MIT) のデュアルライセンスで提供されており、いずれかを選択できます。
+選択により、[Apache-2.0](LICENSE) または [MIT](LICENSE-MIT) のデュアルライセンスで提供されます。
