@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/WilliamLi0623/agent-homelab/internal/orchestrator"
 	"github.com/WilliamLi0623/agent-homelab/internal/sessionruntime"
 	"github.com/WilliamLi0623/agent-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/workflowcontract"
 )
 
 const workerCommitBoundary = "\n\nExecution contract: use the terminal tool to perform and verify the requested changes. Do not run git commit or git push; the worker wrapper validates the workspace and creates the local commit."
@@ -86,6 +88,11 @@ type Server struct {
 	authAudit              *requestAuthAudit
 	rateLimiter            *principalRateLimiter
 	custody                *controllercustody.Store
+	toolchains             []string
+	workflowEnabled        bool
+	workflowAllowlist      *workflowcontract.Allowlist
+	workflowReader         func(context.Context, string, string) ([]byte, bool, error)
+	sseHeartbeat           time.Duration
 	// intakePaused refuses every work-creating route (see intakeRoute). It
 	// is set from deployment configuration before serving and never cleared.
 	intakePaused atomic.Bool
@@ -108,6 +115,8 @@ type taskResponse struct {
 	Objective      string `json:"objective"`
 	ExecutionClass string `json:"execution_class"`
 	State          string `json:"state"`
+	CreatedAt      string `json:"created_at,omitempty"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 type createTaskResponse struct {
@@ -120,9 +129,10 @@ type listTasksResponse struct {
 }
 
 type statusResponse struct {
-	Controller   string `json:"controller"`
-	Tasks        int    `json:"tasks"`
-	IntakePaused bool   `json:"intake_paused"`
+	Controller   string   `json:"controller"`
+	Tasks        int      `json:"tasks"`
+	IntakePaused bool     `json:"intake_paused"`
+	Toolchains   []string `json:"toolchains,omitempty"`
 }
 
 type messageRequest struct {
@@ -165,6 +175,14 @@ type listMessagesResponse struct {
 	Messages []messageResponse `json:"messages"`
 }
 
+type attemptRouteResponse struct {
+	Mode            string `json:"mode"`
+	Generation      int64  `json:"generation"`
+	Provider        string `json:"provider"`
+	Model           string `json:"model"`
+	ReasoningEffort string `json:"reasoning_effort"`
+}
+
 type attemptResponse struct {
 	ID           string `json:"id"`
 	Number       int    `json:"number"`
@@ -172,8 +190,9 @@ type attemptResponse struct {
 	State        string `json:"state"`
 	// Read-only, enumerated worker failure tokens from the attempt's failed
 	// turn receipt (for example setup_failed and source.budget/tool_unsupported:git).
-	FailureCode   string `json:"failure_code,omitempty"`
-	FailureDetail string `json:"failure_detail,omitempty"`
+	FailureCode   string                `json:"failure_code,omitempty"`
+	FailureDetail string                `json:"failure_detail,omitempty"`
+	Route         *attemptRouteResponse `json:"route,omitempty"`
 }
 
 type retryTaskResponse struct {
@@ -424,7 +443,7 @@ func (s *Server) dispatchTask(writer http.ResponseWriter, request *http.Request)
 		writeBodyError(writer, err, "attempt_id, prompt, and validation_command are required")
 		return
 	}
-	if strings.TrimSpace(input.AttemptID) == "" || strings.TrimSpace(input.Prompt) == "" || len(input.ValidationCommand) == 0 {
+	if strings.TrimSpace(input.AttemptID) == "" || strings.TrimSpace(input.Prompt) == "" || (!s.workflowEnabled && len(input.ValidationCommand) == 0) {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "attempt_id, prompt, and validation_command are required"})
 		return
 	}
@@ -439,6 +458,35 @@ func (s *Server) dispatchTask(writer http.ResponseWriter, request *http.Request)
 	} else if err != nil {
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "load attempt failed"})
 		return
+	}
+	validationCommand := input.ValidationCommand
+	if s.workflowEnabled {
+		var contractPtr *workflowcontract.Contract
+		if s.workflowReader != nil {
+			raw, found, readErr := s.workflowReader(request.Context(), task.Repository, task.BaseRef)
+			if readErr != nil {
+				writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "read WORKFLOW.md failed"})
+				return
+			}
+			if found {
+				parsed, parseErr := workflowcontract.Parse(raw)
+				if parseErr != nil {
+					writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid WORKFLOW.md contract"})
+					return
+				}
+				contractPtr = &parsed
+			}
+		}
+		resolvedContract, contractErr := workflowcontract.Resolve(task.Repository, input.ValidationCommand, attempt.ModelProfile, contractPtr, s.workflowAllowlist, s.toolchains)
+		if contractErr != nil {
+			status := http.StatusBadRequest
+			if errors.Is(contractErr, workflowcontract.ErrDisallowedContract) {
+				status = http.StatusForbidden
+			}
+			writeJSON(writer, status, map[string]string{"error": contractErr.Error()})
+			return
+		}
+		validationCommand = resolvedContract.ValidationCommand
 	}
 	// This preflight rejects stale or cancelled HTTP dispatches before work.
 	// The capacity/CREATE/turn transactions still own the final atomic fence.
@@ -467,7 +515,7 @@ func (s *Server) dispatchTask(writer http.ResponseWriter, request *http.Request)
 	if _, _, err := s.store.EnsureAttemptExecutionSpec(request.Context(), store.AttemptExecutionSpec{
 		TaskID: task.ID, AttemptID: input.AttemptID,
 		Branch:            deterministicAttemptBranch(task.ID, input.AttemptID),
-		ValidationCommand: input.ValidationCommand,
+		ValidationCommand: validationCommand,
 	}); err != nil {
 		if errors.Is(err, store.ErrExecutionSpecConflict) {
 			writeJSON(writer, http.StatusConflict, map[string]string{"error": "attempt execution spec conflicts with prior dispatch"})
@@ -476,7 +524,7 @@ func (s *Server) dispatchTask(writer http.ResponseWriter, request *http.Request)
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid execution spec"})
 		return
 	}
-	dispatch, err := s.dispatcher.Dispatch(request.Context(), orchestrator.Request{TaskID: task.ID, AttemptID: input.AttemptID, ModelProfile: attempt.ModelProfile, Route: route, Prompt: strings.TrimSpace(input.Prompt) + workerCommitBoundary, Repository: task.Repository, BaseRef: task.BaseRef, WorkspacePath: "/workspace/" + input.AttemptID, ValidationCommand: input.ValidationCommand})
+	dispatch, err := s.dispatcher.Dispatch(request.Context(), orchestrator.Request{TaskID: task.ID, AttemptID: input.AttemptID, ModelProfile: attempt.ModelProfile, Route: route, Prompt: strings.TrimSpace(input.Prompt) + workerCommitBoundary, Repository: task.Repository, BaseRef: task.BaseRef, WorkspacePath: "/workspace/" + input.AttemptID, ValidationCommand: validationCommand})
 	if err != nil {
 		log.Printf("task dispatch failed task=%s attempt=%s: %v", task.ID, input.AttemptID, err)
 		writeJSON(writer, http.StatusConflict, map[string]string{"error": "task dispatch failed"})
@@ -718,7 +766,7 @@ func (s *Server) startAttempt(writer http.ResponseWriter, request *http.Request)
 		writeJSON(writer, http.StatusConflict, map[string]string{"error": "attempt cannot be started"})
 		return
 	}
-	writeJSON(writer, http.StatusCreated, retryTaskResponse{Task: toTaskResponse(task), Attempt: attemptResponse{ID: attempt.ID, Number: attempt.Number, ModelProfile: attempt.ModelProfile, State: string(attempt.State)}})
+	writeJSON(writer, http.StatusCreated, retryTaskResponse{Task: s.toTaskResponseForTask(request.Context(), task), Attempt: s.toAttemptResponse(request.Context(), task.ID, attempt, store.AttemptTurnFailure{})})
 }
 func (s *Server) retryTask(writer http.ResponseWriter, request *http.Request) {
 	var input startAttemptRequest
@@ -755,8 +803,8 @@ func (s *Server) retryTask(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 	writeJSON(writer, http.StatusCreated, retryTaskResponse{
-		Task:    toTaskResponse(task),
-		Attempt: attemptResponse{ID: attempt.ID, Number: attempt.Number, ModelProfile: attempt.ModelProfile, State: string(attempt.State)},
+		Task:    s.toTaskResponseForTask(request.Context(), task),
+		Attempt: s.toAttemptResponse(request.Context(), task.ID, attempt, store.AttemptTurnFailure{}),
 	})
 }
 
@@ -770,7 +818,7 @@ func (s *Server) cancelLegacyTask(writer http.ResponseWriter, request *http.Requ
 		writeJSON(writer, http.StatusConflict, map[string]string{"error": "task cannot be cancelled"})
 		return
 	}
-	writeJSON(writer, http.StatusOK, createTaskResponse{Task: toTaskResponse(task)})
+	writeJSON(writer, http.StatusOK, createTaskResponse{Task: s.toTaskResponseForTask(request.Context(), task)})
 }
 
 func (s *Server) continueTask(writer http.ResponseWriter, request *http.Request) {
@@ -885,6 +933,23 @@ func (s *Server) EnableCustodyStore(custody *controllercustody.Store) {
 	s.custody = custody
 }
 
+// EnableToolchainSummary advertises only safe toolchain directory names (never
+// host filesystem paths) on /v1/status.
+func (s *Server) EnableToolchainSummary(names []string) {
+	s.toolchains = slices.Clone(names)
+}
+
+// EnableWorkflowContracts enables WORKFLOW.md parsing, controller allowlist
+// enforcement, and toolchain gating on task dispatch.
+func (s *Server) EnableWorkflowContracts(reader func(context.Context, string, string) ([]byte, bool, error), allowlist *workflowcontract.Allowlist, toolchains []string) {
+	s.workflowEnabled = true
+	s.workflowReader = reader
+	s.workflowAllowlist = allowlist
+	if len(toolchains) > 0 {
+		s.toolchains = slices.Clone(toolchains)
+	}
+}
+
 type attemptDiffResponse struct {
 	TaskID           string `json:"task_id"`
 	AttemptID        string `json:"attempt_id"`
@@ -895,6 +960,8 @@ type attemptDiffResponse struct {
 	Stat             string `json:"stat"`
 	Diff             string `json:"diff"`
 	Truncated        bool   `json:"truncated,omitempty"`
+	RemoteState      string `json:"remote_state,omitempty"`
+	PullRequestURL   string `json:"pull_request_url,omitempty"`
 }
 
 func (s *Server) getAttemptDiff(writer http.ResponseWriter, request *http.Request) {
@@ -921,6 +988,11 @@ func (s *Server) getAttemptDiff(writer http.ResponseWriter, request *http.Reques
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "custody diff not found"})
 		return
 	}
+	var remoteState, pullRequestURL string
+	if ref, refErr := s.store.GetGitRef(request.Context(), taskID, attemptID); refErr == nil {
+		remoteState = ref.RemoteState
+		pullRequestURL = ref.PullRequestURL
+	}
 	writeJSON(writer, http.StatusOK, attemptDiffResponse{
 		TaskID:           taskID,
 		AttemptID:        attemptID,
@@ -931,6 +1003,8 @@ func (s *Server) getAttemptDiff(writer http.ResponseWriter, request *http.Reques
 		Stat:             diff.Stat,
 		Diff:             diff.Diff,
 		Truncated:        diff.Truncated,
+		RemoteState:      remoteState,
+		PullRequestURL:   pullRequestURL,
 	})
 }
 
@@ -954,10 +1028,30 @@ func (s *Server) listAttempts(writer http.ResponseWriter, request *http.Request)
 	}
 	response := listAttemptsResponse{Attempts: make([]attemptResponse, 0, len(attempts))}
 	for _, attempt := range attempts {
-		failure := failures[attempt.ID]
-		response.Attempts = append(response.Attempts, attemptResponse{ID: attempt.ID, Number: attempt.Number, ModelProfile: attempt.ModelProfile, State: string(attempt.State), FailureCode: failure.Code, FailureDetail: failure.Detail})
+		response.Attempts = append(response.Attempts, s.toAttemptResponse(request.Context(), request.PathValue("id"), attempt, failures[attempt.ID]))
 	}
 	writeJSON(writer, http.StatusOK, response)
+}
+
+func (s *Server) toAttemptResponse(ctx context.Context, taskID string, attempt domain.Attempt, failure store.AttemptTurnFailure) attemptResponse {
+	resp := attemptResponse{
+		ID:            attempt.ID,
+		Number:        attempt.Number,
+		ModelProfile:  attempt.ModelProfile,
+		State:         string(attempt.State),
+		FailureCode:   failure.Code,
+		FailureDetail: failure.Detail,
+	}
+	if snapshot, err := s.store.GetAttemptRoute(ctx, taskID, attempt.ID); err == nil {
+		resp.Route = &attemptRouteResponse{
+			Mode:            snapshot.Mode,
+			Generation:      snapshot.Generation,
+			Provider:        snapshot.Provider,
+			Model:           snapshot.Model,
+			ReasoningEffort: snapshot.ReasoningEffort,
+		}
+	}
+	return resp
 }
 
 func (s *Server) listEvents(writer http.ResponseWriter, request *http.Request) {
@@ -1001,7 +1095,16 @@ func (s *Server) streamEvents(writer http.ResponseWriter, request *http.Request)
 	if after == "" {
 		after = request.Header.Get("Last-Event-ID")
 	}
-	ticker := time.NewTicker(250 * time.Millisecond)
+	heartbeat := s.sseHeartbeat
+	if heartbeat <= 0 {
+		heartbeat = 15 * time.Second
+	}
+	lastPing := time.Now()
+	poll := 250 * time.Millisecond
+	if heartbeat < poll {
+		poll = heartbeat
+	}
+	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 	for {
 		events, err := s.store.ListTaskEventsAfter(request.Context(), request.PathValue("id"), after)
@@ -1017,17 +1120,24 @@ func (s *Server) streamEvents(writer http.ResponseWriter, request *http.Request)
 			if err := writeSSEEvent(writer, eventResponse{ID: event.ID, Type: event.Type, CreatedAt: event.CreatedAt.Format(time.RFC3339Nano)}); err != nil {
 				return
 			}
+			lastPing = time.Now()
 			after = event.ID
 			if isTerminalEvent(event.Type) {
 				return
 			}
+		}
+		if time.Since(lastPing) >= heartbeat {
+			if _, err := fmt.Fprint(writer, ": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+			lastPing = time.Now()
 		}
 		select {
 		case <-request.Context().Done():
 			return
 		case <-ticker.C:
 		}
-		flusher.Flush()
 	}
 }
 
@@ -1052,7 +1162,9 @@ func writeSSEError(writer http.ResponseWriter, message string) {
 
 func isTerminalEvent(eventType string) bool {
 	switch eventType {
-	case "task.succeeded", "task.failed", "task.blocked", "task.cancelled", "attempt.COMPLETED", "attempt.PROVIDER_FAILED", "attempt.EXECUTION_FAILED", "attempt.VALIDATION_FAILED", "attempt.CANCELLED":
+	case "task.succeeded", "task.failed", "task.blocked", "task.cancelled",
+		"task.SUCCEEDED", "task.FAILED", "task.BLOCKED", "task.CANCELLED",
+		"attempt.COMPLETED", "attempt.PROVIDER_FAILED", "attempt.EXECUTION_FAILED", "attempt.VALIDATION_FAILED", "attempt.CANCELLED":
 		return true
 	default:
 		return false
@@ -1065,12 +1177,13 @@ func (s *Server) listTasks(writer http.ResponseWriter, request *http.Request) {
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "list tasks failed"})
 		return
 	}
+	metaByID, _ := s.store.ListTaskMetadata(request.Context())
 	response := listTasksResponse{Tasks: make([]taskResponse, 0, len(tasks))}
 	for _, task := range tasks {
 		if !s.taskVisibleTo(request, task, true) {
 			continue
 		}
-		response.Tasks = append(response.Tasks, toTaskResponse(task))
+		response.Tasks = append(response.Tasks, toTaskResponseWithMeta(task, metaByID[task.ID]))
 	}
 	writeJSON(writer, http.StatusOK, response)
 }
@@ -1090,7 +1203,7 @@ func (s *Server) getTaskByIdempotencyKey(writer http.ResponseWriter, request *ht
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "get task failed"})
 		return
 	}
-	writeJSON(writer, http.StatusOK, createTaskResponse{Task: toTaskResponse(task), IdempotencyKey: key})
+	writeJSON(writer, http.StatusOK, createTaskResponse{Task: s.toTaskResponseForTask(request.Context(), task), IdempotencyKey: key})
 }
 
 func (s *Server) getTask(writer http.ResponseWriter, request *http.Request) {
@@ -1098,7 +1211,7 @@ func (s *Server) getTask(writer http.ResponseWriter, request *http.Request) {
 	if err != nil {
 		return
 	}
-	writeJSON(writer, http.StatusOK, createTaskResponse{Task: toTaskResponse(task)})
+	writeJSON(writer, http.StatusOK, createTaskResponse{Task: s.toTaskResponseForTask(request.Context(), task)})
 }
 
 func (s *Server) taskVisibleTo(request *http.Request, task domain.Task, allowReadAll bool) bool {
@@ -1156,7 +1269,7 @@ func (s *Server) status(writer http.ResponseWriter, request *http.Request) {
 			visibleCount++
 		}
 	}
-	writeJSON(writer, http.StatusOK, statusResponse{Controller: "ok", Tasks: visibleCount, IntakePaused: s.IntakePaused()})
+	writeJSON(writer, http.StatusOK, statusResponse{Controller: "ok", Tasks: visibleCount, IntakePaused: s.IntakePaused(), Toolchains: slices.Clone(s.toolchains)})
 }
 
 func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
@@ -1193,7 +1306,7 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 	if created {
 		status = http.StatusCreated
 	}
-	writeJSON(writer, status, createTaskResponse{Task: toTaskResponse(persisted), IdempotencyKey: persisted.IdempotencyKey})
+	writeJSON(writer, status, createTaskResponse{Task: s.toTaskResponseForTask(request.Context(), persisted), IdempotencyKey: persisted.IdempotencyKey})
 }
 
 // workerRoleMarker accepts the fixed worker role or strong dual-tier marker
@@ -1303,7 +1416,25 @@ func toTaskResponse(task domain.Task) taskResponse {
 		Objective:      task.Objective,
 		ExecutionClass: string(task.ExecutionClass),
 		State:          string(task.State),
+		IdempotencyKey: task.IdempotencyKey,
 	}
+}
+
+func toTaskResponseWithMeta(task domain.Task, meta store.TaskMetadata) taskResponse {
+	resp := toTaskResponse(task)
+	resp.CreatedAt = meta.CreatedAt
+	if resp.IdempotencyKey == "" {
+		resp.IdempotencyKey = meta.IdempotencyKey
+	}
+	return resp
+}
+
+func (s *Server) toTaskResponseForTask(ctx context.Context, task domain.Task) taskResponse {
+	meta, err := s.store.GetTaskMetadata(ctx, task.ID)
+	if err != nil {
+		return toTaskResponse(task)
+	}
+	return toTaskResponseWithMeta(task, meta)
 }
 
 func isTerminalReconciliationOutcome(state domain.AttemptState) bool {

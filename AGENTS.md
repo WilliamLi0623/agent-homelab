@@ -179,17 +179,16 @@ irreversible deletion, credential changes or bypassing acceptance gates.
   deployment-configured limits) enforces what an agent can touch, not agent prompts.
   Protocol adapters and UIs never become a second scheduler or call Proxmox/K3s
   directly.
-- D40 is the decided direction, not the deployed state. Hermes is connected to the
-  Controller only after the revival slices have passed the merge gate, the legacy
-  UNKNOWN rows are settled and the scope of the Controller's Proxmox token is checked.
-  Until then only the revival lane named on the board works on the Controller,
-  operates its guest and submits anything to it (board D39,
-  [record](docs/design/controller-revival-owner-decisions-20261110.md)); every other
-  agent does not touch it. LXC210 is not destroyed, and its database and code are
-  preserved. The former worker path (the homelab-ops-mcp tools, the forced-command
-  homelab-run-agent and the W12 enrollment documents) is frozen and preserved: nothing
-  of it is deleted, no live step of it is prepared or run, and it creates no guest in
-  the worker range.
+- D40 is deployed on `<hermes-guest>` via the private TLS MCP gateway with an
+  8-tool allowlist (see `docs/CURRENT_STATE.md`); historical revival-lane gate
+  wording below is retained for auditability while owner-only gates,
+  custody-isolated publishing (`codex-publish --confirm`), and the frozen
+  former worker path (`homelab-run-agent` / W12) remain enforced. LXC210 is not
+  destroyed, and its database and code are preserved. The former worker path
+  (the homelab-ops-mcp tools, the forced-command homelab-run-agent and the W12
+  enrollment documents) is frozen and preserved: nothing of it is deleted, no
+  live step of it is prepared or run, and it creates no guest in the worker
+  range.
 - UNKNOWN is a reconciliation state, never permission to replay a mutation; an
   operation of unknown outcome is settled only by reading back the platform's own
   record (Proxmox tags and task records, Kubernetes objects, run-agent run records),
@@ -198,8 +197,9 @@ irreversible deletion, credential changes or bypassing acceptance gates.
   server. It still has no terminal, code-execution, browser or coding-CLI toolsets, no
   Proxmox root access and no generic shell key. That stdio server belongs to the
   frozen worker path. The [D40 card-to-task mapping design](docs/design/hermes-controller-card-task-mapping.md)
-  proposes the gateway connection and restates H-D3. Hermes remains unconnected;
-  the design does not authorize credential use, deployment or live tests.
+  proposes the gateway connection and restates H-D3 (now implemented via the
+  private TLS MCP gateway; direct Controller, K3s, and Proxmox API ports
+  remain firewall-blocked from `<hermes-guest>`).
 - Keep durable task, attempt and Session-generation identity idempotent. `UNKNOWN` is a
   reconciliation state, never permission to replay a mutation or tool action.
 - VMID ranges: workers 3000-3899, templates 3900-3902, key-source template 3990,

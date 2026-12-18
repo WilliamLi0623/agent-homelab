@@ -144,6 +144,46 @@ func (s *Store) ListTasks(ctx context.Context) ([]domain.Task, error) {
 	return tasks, nil
 }
 
+// TaskMetadata holds durable creation timestamp and intake idempotency key for
+// read-only task projections without altering domain.Task struct equality.
+type TaskMetadata struct {
+	CreatedAt      string
+	IdempotencyKey string
+}
+
+func (s *Store) GetTaskMetadata(ctx context.Context, id string) (TaskMetadata, error) {
+	var meta TaskMetadata
+	err := s.db.QueryRowContext(ctx, "SELECT t.created_at, COALESCE(i.idempotency_key, '') FROM tasks t LEFT JOIN task_intake i ON i.task_id = t.id WHERE t.id = ?", id).Scan(&meta.CreatedAt, &meta.IdempotencyKey)
+	if errors.Is(err, sql.ErrNoRows) {
+		return TaskMetadata{}, ErrTaskNotFound
+	}
+	if err != nil {
+		return TaskMetadata{}, fmt.Errorf("load task metadata: %w", err)
+	}
+	return meta, nil
+}
+
+func (s *Store) ListTaskMetadata(ctx context.Context) (map[string]TaskMetadata, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT t.id, t.created_at, COALESCE(i.idempotency_key, '') FROM tasks t LEFT JOIN task_intake i ON i.task_id = t.id")
+	if err != nil {
+		return nil, fmt.Errorf("list task metadata: %w", err)
+	}
+	defer rows.Close()
+	result := make(map[string]TaskMetadata)
+	for rows.Next() {
+		var id string
+		var meta TaskMetadata
+		if err := rows.Scan(&id, &meta.CreatedAt, &meta.IdempotencyKey); err != nil {
+			return nil, fmt.Errorf("scan task metadata: %w", err)
+		}
+		result[id] = meta
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate task metadata: %w", err)
+	}
+	return result, nil
+}
+
 func (s *Store) CancelTask(ctx context.Context, id string) (domain.Task, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

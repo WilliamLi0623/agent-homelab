@@ -155,6 +155,8 @@ Source references: [gateway wiring](../../cmd/mcp-gateway/main.go),
 [attempt states](../../internal/domain/attempt.go) and
 [result consumer](../../internal/orchestrator/result_consumer.go).
 
+Note (implemented post-D40): `taskResponse` and MCP `taskView` now return `created_at` and `idempotency_key`; `dispatchTask` optionally enforces `internal/workflowcontract` (3-tier validation command precedence: request -> pinned `WORKFLOW.md` -> controller allowlist default); and `codex-publish --confirm` writes back `remote_state` and `pull_request_url` to `git_refs` (schema v27), surfaced read-only in `attemptDiffResponse`.
+
 Use a dedicated named Hermes bearer principal and the gateway's
 server-enforced allowlist. Scope it to submission, the minimum task-level
 start/dispatch capability, read-back and cancellation after those

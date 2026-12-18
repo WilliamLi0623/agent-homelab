@@ -104,3 +104,32 @@ func createGitRefFixture(t *testing.T, s *Store, taskID, requestID string) {
 		t.Fatal(err)
 	}
 }
+
+func TestRecordGitPublicationUpdatesRemoteStateAndPRURL(t *testing.T) {
+	t.Parallel()
+	s := openGitRefStore(t)
+	ctx := context.Background()
+	createGitRefFixture(t, s, "task-pub-ref", "idem-pub-ref")
+	_, att, err := s.StartAttempt(ctx, "task-pub-ref", "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch := "refs/heads/codex/task-pub-ref/" + att.ID
+	if _, _, err := s.RecordGitRef(ctx, "task-pub-ref", att.ID, branch, testCommitSHA, "LOCAL"); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := s.RecordGitPublication(ctx, "task-pub-ref", att.ID, branch, testCommitSHA, "PR_READY", "https://example.invalid/owner/repo/pull/7")
+	if err != nil {
+		t.Fatalf("RecordGitPublication() error = %v", err)
+	}
+	if updated.RemoteState != "PR_READY" || updated.PullRequestURL != "https://example.invalid/owner/repo/pull/7" {
+		t.Fatalf("updated = %+v", updated)
+	}
+	got, err := s.GetGitRef(ctx, "task-pub-ref", att.ID)
+	if err != nil || got != updated {
+		t.Fatalf("GetGitRef() = %+v, err=%v", got, err)
+	}
+	if _, err := s.RecordGitPublication(ctx, "task-pub-ref", att.ID, branch, "2222222222222222222222222222222222222222", "PR_READY", ""); !errors.Is(err, ErrGitRefConflict) {
+		t.Fatalf("mismatched commit err = %v, want ErrGitRefConflict", err)
+	}
+}

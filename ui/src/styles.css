@@ -65,6 +65,7 @@ a { color: inherit; }
 .main-nav a, .nav-link { border: 0; background: transparent; padding: 0; color: inherit; text-decoration: none; cursor: pointer; }
 .main-nav a:hover, .main-nav a:focus-visible, .nav-link:hover, .nav-link:focus-visible { color: var(--ink); }
 .intake-paused { display: inline-flex; align-items: center; border-radius: 999px; padding: 3px 10px; background: var(--state-warn-bg); color: var(--state-warn-fg); font-size: 12px; font-weight: 600; }
+.toolchains-badge { display: inline-flex; align-items: center; border-radius: 999px; padding: 3px 10px; background: var(--well); color: var(--ink); font-size: 11px; }
 .connection-status { margin-left: auto; color: var(--muted); font-size: 13px; }
 .language-switcher { display: inline-flex; flex-shrink: 0; }
 .language-switcher select { min-height: 32px; max-width: 11rem; border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; background: var(--surface); color: var(--ink); font-size: 13px; outline-color: var(--accent); }
@@ -121,6 +122,8 @@ h2 { margin-bottom: 0; font-size: 1.2rem; line-height: 1.25; letter-spacing: -.0
 .state.state-cancelled { background: var(--well); color: var(--muted); }
 .profile-badge { display: inline-flex; width: fit-content; align-items: center; border-radius: 4px; padding: 2px 7px; background: var(--well); color: var(--ink); font-size: 11px; }
 .profile-badge--strong { background: var(--state-active-bg); color: var(--state-active-fg); font-weight: 600; }
+.route-meta { color: var(--muted); font-size: 11px; }
+.handoff-link { color: var(--accent-dark); text-decoration: underline; }
 .conn-state { display: inline-flex; align-items: center; border-radius: 999px; padding: 2px 9px; font-size: 12px; font-weight: 600; background: var(--well); color: var(--muted); }
 .conn-state--live { background: var(--state-ok-bg); color: var(--state-ok-fg); }
 .conn-state--reconnecting { background: var(--state-warn-bg); color: var(--state-warn-fg); }

@@ -23,6 +23,7 @@ import (
 	"github.com/WilliamLi0623/agent-homelab/internal/sessionruntime"
 	"github.com/WilliamLi0623/agent-homelab/internal/sessionthread"
 	"github.com/WilliamLi0623/agent-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/workflowcontract"
 )
 
 // guestLoginTimeout matches the lifetime of a Codex ChatGPT device code.
@@ -285,8 +286,20 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 		}
 	}
 	server := api.NewServerWithRoutingStateAndRoutesAndSessionRuntime(database, dispatcher, completer, releaser, executor, routingStateTokenFromEnvironment(), config.Routes, true, sessionManager)
+	toolchains := k3s.ToolchainNames(config.Kubernetes.ToolchainPaths)
+	server.EnableToolchainSummary(toolchains)
 	if prepared != nil && prepared.objects != nil {
 		server.EnableCustodyStore(prepared.objects)
+	}
+	if prepared != nil && prepared.workflowAllowlist != nil {
+		reader := func(ctx context.Context, repository, baseRef string) ([]byte, bool, error) {
+			gitBin, repoDir, ok := prepared.resolver.LocalMirrorInfo(repository)
+			if !ok {
+				return nil, false, nil
+			}
+			return workflowcontract.ReadFromBareRepo(ctx, gitBin, repoDir, baseRef)
+		}
+		server.EnableWorkflowContracts(reader, prepared.workflowAllowlist, toolchains)
 	}
 	if maintenance != nil {
 		if err := server.EnableTaskCancellation(maintenance); err != nil {

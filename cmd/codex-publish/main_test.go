@@ -199,6 +199,15 @@ func TestCodexPublishDryRunConfirmAndReconcile(t *testing.T) {
 	if pubSummary.RemoteState != string(publication.StatePRReady) || !pubSummary.Draft || pubSummary.PullRequest == nil || pubSummary.PullRequest.Number != 42 {
 		t.Fatalf("unexpected publish summary: %+v", pubSummary)
 	}
+	verifyStore, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	persistedRef, err := verifyStore.GetGitRef(ctx, task.ID, attempt.ID)
+	_ = verifyStore.Close()
+	if err != nil || persistedRef.RemoteState != string(publication.StatePRReady) || persistedRef.PullRequestURL != "https://example.invalid/octocat/demo/pull/42" {
+		t.Fatalf("persisted git ref = %+v, err=%v", persistedRef, err)
+	}
 
 	// 3. Reconcile finds existing PR without calling git push (even with invalid remote path).
 	var recOut bytes.Buffer

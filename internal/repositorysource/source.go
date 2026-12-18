@@ -194,6 +194,19 @@ func (r *Resolver) source(repository string) (Source, error) {
 	return source, nil
 }
 
+// LocalMirrorInfo returns the trusted Git binary and local bare mirror path
+// when the repository is backed by an explicit local `file` source.
+func (r *Resolver) LocalMirrorInfo(repository string) (gitBinary, repoDir string, ok bool) {
+	if r == nil {
+		return "", "", false
+	}
+	src, err := r.source(repository)
+	if err != nil || src.Transport != "file" || !src.AllowFile {
+		return "", "", false
+	}
+	return r.policy.GitBinary, src.Location, true
+}
+
 // ValidatePin checks a durable pin against configured policy without Git or I/O.
 func (r *Resolver) ValidatePin(pin Pin) error {
 	if r == nil {

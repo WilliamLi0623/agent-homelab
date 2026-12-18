@@ -58,13 +58,13 @@ var toolAnnotations = map[string]ToolAnnotations{
 	"list_tasks":                  {ReadOnlyHint: true, IdempotentHint: true},
 	"list_task_attempts":          {ReadOnlyHint: true, IdempotentHint: true},
 	"get_task_events":             {ReadOnlyHint: true, IdempotentHint: true},
-	"submit_task":     {IdempotentHint: true},
-	"continue_task":   {IdempotentHint: true},
-	"send_message":    {},
-	"cancel_task":     {DestructiveHint: true, IdempotentHint: true, OpenWorldHint: true},
-	"retry_task":      {},
-	"start_attempt":   {},
-	"dispatch_task":   {},
+	"submit_task":                 {IdempotentHint: true},
+	"continue_task":               {IdempotentHint: true},
+	"send_message":                {},
+	"cancel_task":                 {DestructiveHint: true, IdempotentHint: true, OpenWorldHint: true},
+	"retry_task":                  {},
+	"start_attempt":               {},
+	"dispatch_task":               {},
 }
 
 type Task struct {
@@ -74,6 +74,8 @@ type Task struct {
 	Objective      string `json:"objective"`
 	ExecutionClass string `json:"execution_class"`
 	State          string `json:"state"`
+	CreatedAt      string `json:"created_at,omitempty"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 type Attempt struct {
@@ -258,7 +260,14 @@ func (s *Server) CallTool(ctx context.Context, name string, arguments json.RawMe
 		if err != nil {
 			return nil, err
 		}
-		return SubmitTaskResult{Task: taskView(persisted), Created: created, IdempotencyKey: persisted.IdempotencyKey}, nil
+		view := taskView(persisted)
+		if meta, err := s.store.GetTaskMetadata(ctx, persisted.ID); err == nil {
+			view.CreatedAt = meta.CreatedAt
+			if view.IdempotencyKey == "" {
+				view.IdempotencyKey = meta.IdempotencyKey
+			}
+		}
+		return SubmitTaskResult{Task: view, Created: created, IdempotencyKey: persisted.IdempotencyKey}, nil
 
 	case "start_attempt":
 		var input startAttemptArguments
@@ -296,7 +305,12 @@ func (s *Server) CallTool(ctx context.Context, name string, arguments json.RawMe
 		if err != nil {
 			return nil, err
 		}
-		return GetTaskResult{Task: taskView(task)}, nil
+		view := taskView(task)
+		if meta, err := s.store.GetTaskMetadata(ctx, task.ID); err == nil {
+			view.CreatedAt = meta.CreatedAt
+			view.IdempotencyKey = meta.IdempotencyKey
+		}
+		return GetTaskResult{Task: view}, nil
 
 	case "get_task_by_idempotency_key":
 		var input idempotencyKeyArguments
@@ -310,7 +324,14 @@ func (s *Server) CallTool(ctx context.Context, name string, arguments json.RawMe
 		if err != nil {
 			return nil, err
 		}
-		return SubmitTaskResult{Task: taskView(task), Created: false, IdempotencyKey: input.IdempotencyKey}, nil
+		view := taskView(task)
+		if meta, err := s.store.GetTaskMetadata(ctx, task.ID); err == nil {
+			view.CreatedAt = meta.CreatedAt
+			if view.IdempotencyKey == "" {
+				view.IdempotencyKey = meta.IdempotencyKey
+			}
+		}
+		return SubmitTaskResult{Task: view, Created: false, IdempotencyKey: input.IdempotencyKey}, nil
 
 	case "list_task_attempts":
 		var input taskArguments
@@ -348,9 +369,17 @@ func (s *Server) CallTool(ctx context.Context, name string, arguments json.RawMe
 		if err != nil {
 			return nil, err
 		}
+		metaByID, _ := s.store.ListTaskMetadata(ctx)
 		result := ListTasksResult{Tasks: make([]Task, 0, len(tasks))}
 		for _, task := range tasks {
-			result.Tasks = append(result.Tasks, taskView(task))
+			view := taskView(task)
+			if meta, ok := metaByID[task.ID]; ok {
+				view.CreatedAt = meta.CreatedAt
+				if view.IdempotencyKey == "" {
+					view.IdempotencyKey = meta.IdempotencyKey
+				}
+			}
+			result.Tasks = append(result.Tasks, view)
 		}
 		return result, nil
 
@@ -540,7 +569,15 @@ func empty(values ...string) bool {
 }
 
 func taskView(task domain.Task) Task {
-	return Task{ID: task.ID, Repository: task.Repository, BaseRef: task.BaseRef, Objective: task.Objective, ExecutionClass: string(task.ExecutionClass), State: string(task.State)}
+	return Task{
+		ID:             task.ID,
+		Repository:     task.Repository,
+		BaseRef:        task.BaseRef,
+		Objective:      task.Objective,
+		ExecutionClass: string(task.ExecutionClass),
+		State:          string(task.State),
+		IdempotencyKey: task.IdempotencyKey,
+	}
 }
 
 func attemptView(attempt domain.Attempt) Attempt {

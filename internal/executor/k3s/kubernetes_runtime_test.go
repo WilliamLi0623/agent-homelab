@@ -1125,7 +1125,7 @@ func TestKubernetesRuntimeMountsReadOnlyHostToolchains(t *testing.T) {
 		v := item.(map[string]any)
 		if v["name"] == "codex-toolchains" {
 			hp := v["hostPath"].(map[string]any)
-			if hp["path"] == "/opt/codex-toolchains" && hp["type"] == "DirectoryOrCreate" {
+			if hp["path"] == "/opt/codex-toolchains" && hp["type"] == "Directory" {
 				foundVol = true
 			}
 		}
@@ -1154,9 +1154,43 @@ func TestKubernetesRuntimeMountsReadOnlyHostToolchains(t *testing.T) {
 		{BaseURL: "https://k3s.invalid", Namespace: "ns", WorkerImage: "img", ServiceAccount: "sa", Token: "t", ToolchainHostPath: "/etc/host"},
 		{BaseURL: "https://k3s.invalid", Namespace: "ns", WorkerImage: "img", ServiceAccount: "sa", Token: "t", ToolchainHostPath: "/opt/codex-toolchains", ToolchainPaths: []string{"/opt/codex-toolchains/../etc"}},
 		{BaseURL: "https://k3s.invalid", Namespace: "ns", WorkerImage: "img", ServiceAccount: "sa", Token: "t", ToolchainHostPath: "/opt/codex-toolchains", ToolchainPaths: []string{"/usr/local/evil"}},
+		{BaseURL: "https://k3s.invalid", Namespace: "ns", WorkerImage: "img", ServiceAccount: "sa", Token: "t", RuntimeClassName: "INVALID_CLASS!"},
 	} {
 		if err := bad.ValidateConfig(); err == nil {
-			t.Fatalf("ValidateConfig() unexpectedly accepted invalid toolchain config: %+v", bad)
+			t.Fatalf("ValidateConfig() unexpectedly accepted invalid toolchain/runtimeClass config: %+v", bad)
 		}
+	}
+}
+
+func TestKubernetesRuntimeClassName(t *testing.T) {
+	t.Parallel()
+	var manifest map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			writeNotFound(w, r)
+			return
+		}
+		if err := json.NewDecoder(r.Body).Decode(&manifest); err != nil {
+			t.Fatal(err)
+		}
+		w.WriteHeader(http.StatusCreated)
+		writeCreatedJob(w, manifest)
+	}))
+	defer server.Close()
+	r := NewKubernetesRuntime(KubernetesConfig{
+		BaseURL:          server.URL,
+		Namespace:        "default",
+		WorkerImage:      "worker:latest",
+		ServiceAccount:   "sa",
+		Token:            "secret",
+		RuntimeClassName: "kata",
+		HTTPClient:       server.Client(),
+	})
+	if _, err := r.CreateJob(context.Background(), JobRequest{TaskID: "task-rc", AttemptID: "attempt-rc"}); err != nil {
+		t.Fatalf("CreateJob() error = %v", err)
+	}
+	spec := manifest["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	if spec["runtimeClassName"] != "kata" {
+		t.Fatalf("runtimeClassName = %v, want kata", spec["runtimeClassName"])
 	}
 }

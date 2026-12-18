@@ -308,6 +308,9 @@ func run(ctx context.Context, args []string, deps dependencies) error {
 		pr := res.PR
 		summary.PullRequest = &pr
 	}
+	if _, err := st.RecordGitPublication(ctx, task.ID, attempt.ID, in.Spec.Branch, commitSHA, summary.RemoteState, res.PR.URL); err != nil {
+		return fmt.Errorf("record git publication: %w", err)
+	}
 	return writeJSON(deps.stdout, summary)
 }
 

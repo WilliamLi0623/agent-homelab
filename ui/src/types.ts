@@ -19,12 +19,22 @@ export interface Task {
   objective: string;
   execution_class: string;
   state: TaskState;
+  created_at?: string;
+  idempotency_key?: string;
 }
 
 export interface TaskEvent {
   id: string;
   type: string;
   created_at: string;
+}
+
+export interface AttemptRoute {
+  mode: string;
+  generation: number;
+  provider: string;
+  model: string;
+  reasoning_effort: string;
 }
 
 export interface TaskAttempt {
@@ -36,9 +46,10 @@ export interface TaskAttempt {
   // setup_failed and source.budget/tool_unsupported:git.
   failure_code?: string;
   failure_detail?: string;
+  route?: AttemptRoute;
 }
 
-export type WorkerModelProfile = "worker";
+export type WorkerModelProfile = "worker" | "worker-strong";
 
 export interface TaskMessage {
   id: string;
@@ -68,6 +79,7 @@ export interface UIStatus {
   tasks: number;
   intake_paused: boolean;
   read_only: boolean;
+  toolchains?: string[];
 }
 
 export interface AttemptDiff {
@@ -80,4 +92,6 @@ export interface AttemptDiff {
   stat: string;
   diff: string;
   truncated?: boolean;
+  remote_state?: string;
+  pull_request_url?: string;
 }
