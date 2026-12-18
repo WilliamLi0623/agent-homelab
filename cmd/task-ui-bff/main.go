@@ -69,6 +69,7 @@ const (
 	intakePausedReason         = "intake_paused"
 	controllerAuthFailedReason = "controller_auth_failed"
 	requestTooLargeReason      = "request_too_large"
+	readOnlyModeReason         = "read_only_mode"
 )
 
 // uiContentSecurityPolicy fits the Vite build: module scripts, stylesheets and
@@ -110,6 +111,7 @@ type uiConfig struct {
 	OperatorToken          string
 	ControllerServiceToken string
 	StaticDirectory        string
+	ReadOnly               bool
 	// PublicOrigin is the console's exact public origin; state-changing
 	// browser requests must come from it.
 	PublicOrigin string
@@ -127,8 +129,13 @@ func main() {
 	operatorToken := flag.String("operator-token", "", "operator Bearer token")
 	serviceToken := flag.String("controller-token", "", "optional Controller service token")
 	staticDirectory := flag.String("static-dir", "", "optional static UI directory; defaults to TASK_UI_STATIC_DIR")
+	readOnly := flag.Bool("read-only", false, "disable mutating UI routes; defaults to TASK_UI_READ_ONLY")
 	flag.Parse()
-	config, err := loadUIConfig(func(name string) string { return os.Getenv(name) }, *listen, *controller, *operatorToken, *serviceToken, *staticDirectory)
+	readOnlyArg := ""
+	if *readOnly {
+		readOnlyArg = "true"
+	}
+	config, err := loadUIConfig(func(name string) string { return os.Getenv(name) }, *listen, *controller, *operatorToken, *serviceToken, *staticDirectory, readOnlyArg)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -192,11 +199,27 @@ func loadUIConfig(getenv func(string) string, flagListen, flagController, flagOp
 	if staticDirectory == "" {
 		staticDirectory = strings.TrimSpace(getenv("TASK_UI_STATIC_DIR"))
 	}
+	readOnlyRaw := ""
+	if len(staticFlags) > 1 {
+		readOnlyRaw = strings.TrimSpace(staticFlags[1])
+	}
+	if readOnlyRaw == "" {
+		readOnlyRaw = getenv("TASK_UI_READ_ONLY")
+	}
+	var readOnly bool
+	switch readOnlyRaw {
+	case "", "0", "false":
+		readOnly = false
+	case "1", "true":
+		readOnly = true
+	default:
+		return uiConfig{}, errors.New("TASK_UI_READ_ONLY must be 1, true, 0, false or empty")
+	}
 	access, publicOrigin, err := loadAccessSettings(getenv)
 	if err != nil {
 		return uiConfig{}, err
 	}
-	return uiConfig{ListenAddress: listen, ControllerURL: controllerURL, OperatorToken: operator, ControllerServiceToken: service, StaticDirectory: staticDirectory, PublicOrigin: publicOrigin, Access: access, limits: defaultUILimits()}, nil
+	return uiConfig{ListenAddress: listen, ControllerURL: controllerURL, OperatorToken: operator, ControllerServiceToken: service, StaticDirectory: staticDirectory, ReadOnly: readOnly, PublicOrigin: publicOrigin, Access: access, limits: defaultUILimits()}, nil
 }
 
 func validatePrivateAddress(address string) error {
@@ -287,9 +310,22 @@ func (h *uiHandler) ServeHTTP(writer http.ResponseWriter, request *http.Request)
 		writeUIError(writer, http.StatusForbidden, crossSiteRefusedReason)
 		return
 	}
+	if request.Method == http.MethodGet && request.URL.Path == "/ui/api/status" {
+		if !tryAcquire(h.proxiedCalls) {
+			writeBusy(writer)
+			return
+		}
+		defer release(h.proxiedCalls)
+		h.serveStatus(writer, request)
+		return
+	}
 	upstreamPath, ok := allowlistedControllerPath(request.Method, request.URL.Path)
 	if !ok {
 		writeUIError(writer, http.StatusNotFound, "UI route not found")
+		return
+	}
+	if h.config.ReadOnly && isStateChanging(request.Method) {
+		writeUIError(writer, http.StatusForbidden, readOnlyModeReason)
 		return
 	}
 	if isStateChanging(request.Method) {
@@ -409,6 +445,9 @@ func allowlistedControllerPath(method, path string) (string, bool) {
 	if len(parts) == 2 && parts[1] == "attempts" && method == http.MethodGet {
 		return "/v1/tasks/" + parts[0] + "/attempts", true
 	}
+	if len(parts) == 4 && parts[1] == "attempts" && parts[3] == "diff" && method == http.MethodGet {
+		return "/v1/tasks/" + parts[0] + "/attempts/" + parts[2] + "/diff", true
+	}
 	if len(parts) == 2 && parts[1] == "messages" && (method == http.MethodGet || method == http.MethodPost) {
 		return "/v1/tasks/" + parts[0] + "/messages", true
 	}
@@ -510,6 +549,25 @@ func isIntakePaused(body io.Reader) bool {
 		return false
 	}
 	return payload.Error == intakePausedReason
+}
+
+func (h *uiHandler) serveStatus(writer http.ResponseWriter, request *http.Request) {
+	_ = http.NewResponseController(writer).SetWriteDeadline(time.Now().Add(h.limits.writeTimeout))
+	ctx, cancel := context.WithTimeout(request.Context(), h.limits.upstreamRequestTimeout)
+	defer cancel()
+	response := h.sendUpstream(ctx, writer, request, h.apiClient, "/v1/status", nil)
+	if response == nil {
+		return
+	}
+	defer response.Body.Close()
+	var payload map[string]any
+	if err := json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&payload); err != nil || payload == nil {
+		payload = map[string]any{}
+	}
+	payload["read_only"] = h.config.ReadOnly
+	writer.Header().Set("Content-Type", "application/json")
+	writer.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(writer).Encode(payload)
 }
 
 func (h *uiHandler) proxyController(writer http.ResponseWriter, request *http.Request, upstreamPath string) {

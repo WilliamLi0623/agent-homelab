@@ -134,3 +134,14 @@ func exactHex(value string, n int) bool {
 func validArtifact(a workerprotocol.Artifact) bool {
 	return a.Validate() == nil
 }
+
+// AttemptDiff holds a bounded read-only summary and patch between an attempt's
+// pinned base commit and its custody-verified result commit.
+type AttemptDiff struct {
+	Branch     string `json:"branch"`
+	BaseCommit string `json:"base_commit"`
+	CommitSHA  string `json:"commit_sha"`
+	Stat       string `json:"stat"`
+	Diff       string `json:"diff"`
+	Truncated  bool   `json:"truncated,omitempty"`
+}
