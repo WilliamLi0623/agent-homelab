@@ -20,8 +20,10 @@ receivers:
         parse_mode: HTML
         send_resolved: true
         message: |
-          {{ if eq .Status "firing" }}<b>[FIRING]</b>{{ else }}<b>[RESOLVED]</b>{{ end }} {{ .CommonLabels.alertname }} ({{ .CommonLabels.severity | default "info" }})
-          {{ range .Alerts }}
-          • <b>Summary:</b> {{ .Annotations.summary }}
-          {{ if .Annotations.description }}• <b>Detail:</b> {{ .Annotations.description }}{{ end }}
-          {{ end }}
+          {{- if eq .Status "firing" }}<b>[FIRING]</b>{{- else }}<b>[RESOLVED]</b>{{- end }} {{ .CommonLabels.alertname }} ({{- or .CommonLabels.severity "info" }})
+          {{- range .Alerts }}
+          • <b>Summary:</b> {{ or .Annotations.summary .Labels.alertname }}
+          {{- if .Annotations.description }}
+          • <b>Detail:</b> {{ .Annotations.description }}
+          {{- end }}
+          {{- end }}
