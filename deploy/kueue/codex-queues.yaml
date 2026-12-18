@@ -15,13 +15,16 @@ spec:
     - coveredResources:
         - cpu
         - memory
+        - ephemeral-storage
       flavors:
         - name: default-flavor
           resources:
             - name: cpu
-              nominalQuota: "4"
+              nominalQuota: "6"
             - name: memory
               nominalQuota: 8Gi
+            - name: ephemeral-storage
+              nominalQuota: 32Gi
 ---
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: LocalQueue
