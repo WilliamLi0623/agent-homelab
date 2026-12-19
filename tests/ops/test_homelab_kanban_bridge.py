@@ -182,14 +182,17 @@ class HomelabKanbanBridgeTests(unittest.TestCase):
             self.assertEqual(len(rep["retry_cards_created"]), 2)
             conn = sqlite3.connect(str(db))
             p1 = conn.execute("SELECT status, block_kind FROM tasks WHERE id='card-f1'").fetchone()
-            c1 = conn.execute("SELECT status, idempotency_key FROM tasks WHERE idempotency_key='k-1-retry-1'").fetchone()
+            c1 = conn.execute("SELECT status, idempotency_key, body FROM tasks WHERE idempotency_key='k-1-retry-1'").fetchone()
             c2 = conn.execute("SELECT status, idempotency_key FROM tasks WHERE idempotency_key='k-2-retry-3'").fetchone()
             link_cnt = conn.execute("SELECT count(*) FROM task_links WHERE parent_id='card-f1'").fetchone()[0]
+            ev_payload = conn.execute("SELECT payload FROM task_events WHERE kind='retry_card_created' AND task_id=(SELECT id FROM tasks WHERE idempotency_key='k-1-retry-1')").fetchone()[0]
             conn.close()
             self.assertEqual(p1, ("blocked", "transient"))
-            self.assertEqual(c1, ("todo", "k-1-retry-1"))
+            self.assertEqual(c1[:2], ("todo", "k-1-retry-1"))
+            self.assertIn("prior_card_id: `card-f1`", c1[2])
             self.assertEqual(c2, ("triage", "k-2-retry-3"))
-            self.assertEqual(link_cnt, 1)
+            self.assertEqual(link_cnt, 0)
+            self.assertEqual(json.loads(ev_payload)["parent_card_id"], "card-f1")
 
     def test_unknown_blocks_without_creating_retry_card(self):
         with tempfile.TemporaryDirectory() as tmp:

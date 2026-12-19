@@ -183,6 +183,10 @@ def build_retry_card(
         f"- failure_class: `{failure_class}`",
         f"- retry_index: `{retry_index}` (budget `{max_retries}`)",
         f"- new_idempotency_key: `{new_idempotency_key}`",
+    ]
+    if parent_card_id and parent_card_id.strip():
+        body_lines.append(f"- prior_card_id: `{parent_card_id.strip()}`")
+    body_lines += [
         "",
         "## Original Objective",
         objective,
@@ -221,7 +225,7 @@ def build_retry_card(
     }
 
 
-def persist_retry_card(db_path: Path, card: dict[str, Any]) -> None:
+def persist_retry_card(db_path: Path, card: dict[str, Any], *, link_parent: bool = False) -> None:
     if not db_path.exists():
         raise RetryCardError(f"kanban database does not exist: {db_path}")
     conn = sqlite3.connect(str(db_path), timeout=10.0)
@@ -257,22 +261,23 @@ def persist_retry_card(db_path: Path, card: dict[str, Any]) -> None:
             ),
         )
         parent_id = card.get("parent_card_id")
-        if parent_id:
+        if parent_id and link_parent:
             conn.execute(
                 "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?, ?)",
                 (parent_id, card["card_id"]),
             )
-        event_payload = json.dumps(
-            {
-                "prior_task_id": card["prior_task_id"],
-                "prior_attempt_id": card["prior_attempt_id"],
-                "failure_class": card["failure_class"],
-                "retry_index": card["retry_index"],
-                "idempotency_key": card["idempotency_key"],
-                "status": card["status"],
-            },
-            sort_keys=True,
-        )
+        event_data: dict[str, Any] = {
+            "prior_task_id": card["prior_task_id"],
+            "prior_attempt_id": card["prior_attempt_id"],
+            "failure_class": card["failure_class"],
+            "retry_index": card["retry_index"],
+            "idempotency_key": card["idempotency_key"],
+            "status": card["status"],
+        }
+        if parent_id:
+            event_data["parent_card_id"] = parent_id
+            event_data["blocking_link"] = bool(link_parent)
+        event_payload = json.dumps(event_data, sort_keys=True)
         conn.execute(
             "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, NULL, 'retry_card_created', ?, ?)",
             (card["card_id"], event_payload, card["created_at"]),
@@ -296,7 +301,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--task-json", required=True, help="Path to get_task JSON output, or '-' for stdin")
     parser.add_argument("--attempts-json", help="Optional path to list_task_attempts JSON output")
     parser.add_argument("--feedback", default="", help="CI failure or PR review feedback to attach")
-    parser.add_argument("--parent-card-id", help="Optional existing Kanban parent card ID for task_links")
+    parser.add_argument("--parent-card-id", help="Optional existing Kanban parent card ID recorded as non-blocking prior_card_id metadata")
+    parser.add_argument("--blocking-link", action="store_true", help="Also insert a blocking task_links(parent_id, child_id) edge (not recommended for blocked parents)")
     parser.add_argument("--kanban-db", default="/home/hermes/.hermes/kanban.db", help="Path to Hermes kanban.db")
     parser.add_argument("--max-retries", type=int, default=2, help="Maximum retry count before refusal/escalation (default: 2)")
     parser.add_argument("--escalate-triage", action="store_true", help="Route retry above --max-retries to 'triage' instead of refusing")
@@ -319,7 +325,7 @@ def main(argv: list[str] | None = None) -> int:
             escalate_triage=args.escalate_triage,
         )
         if not args.dry_run:
-            persist_retry_card(Path(args.kanban_db), card)
+            persist_retry_card(Path(args.kanban_db), card, link_parent=args.blocking_link)
     except (RetryCardError, json.JSONDecodeError, OSError, sqlite3.Error) as exc:
         print(f"hermes-failure-retry-card: error: {exc}", file=sys.stderr)
         return 1

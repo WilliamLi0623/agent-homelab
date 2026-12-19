@@ -48,4 +48,13 @@ func TestUIBFFServesOptionalStaticDirectoryWithoutExposingAPIToken(t *testing.T)
 	if got := assetResp.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
 		t.Fatalf("asset Cache-Control = %q, want immutable", got)
 	}
+
+	missingResp := httptest.NewRecorder()
+	newUIHandler(config).ServeHTTP(missingResp, httptest.NewRequest(http.MethodGet, "/assets/does-not-exist.js", nil))
+	if missingResp.Code != http.StatusNotFound {
+		t.Fatalf("missing asset status = %d, want 404", missingResp.Code)
+	}
+	if got := missingResp.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("missing asset Cache-Control = %q, want no-store", got)
+	}
 }

@@ -374,21 +374,48 @@ func writeBusy(writer http.ResponseWriter) {
 	writeUIError(writer, http.StatusServiceUnavailable, "UI backend is busy")
 }
 
+type staticCacheWriter struct {
+	http.ResponseWriter
+	immutable bool
+	wroteHead bool
+}
+
+func (w *staticCacheWriter) WriteHeader(code int) {
+	if !w.wroteHead {
+		w.wroteHead = true
+		if code >= 400 {
+			w.Header().Set("Cache-Control", "no-store")
+		} else if w.immutable {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *staticCacheWriter) Write(p []byte) (int, error) {
+	if !w.wroteHead {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
 // serveStatic serves the built UI. It never lists a directory, never serves a
 // name that starts with a dot, and never follows a symlink out of the root.
 func serveStatic(writer http.ResponseWriter, request *http.Request, directory string) {
 	root, err := os.OpenRoot(directory)
 	if err != nil {
+		writer.Header().Set("Cache-Control", "no-store")
 		http.NotFound(writer, request)
 		return
 	}
 	defer root.Close()
-	if strings.HasPrefix(request.URL.Path, "/assets/") {
-		writer.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	} else {
-		writer.Header().Set("Cache-Control", "no-cache")
+	wrapped := &staticCacheWriter{
+		ResponseWriter: writer,
+		immutable:      strings.HasPrefix(request.URL.Path, "/assets/"),
 	}
-	http.FileServerFS(staticFS{root.FS()}).ServeHTTP(writer, request)
+	http.FileServerFS(staticFS{root.FS()}).ServeHTTP(wrapped, request)
 }
 
 type staticFS struct{ fs.FS }

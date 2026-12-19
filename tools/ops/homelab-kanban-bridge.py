@@ -430,7 +430,7 @@ def sync_kanban_card(
                 max_retries=max_retries,
                 escalate_triage=True,
             )
-            retry_mod.persist_retry_card(kanban_db, card)
+            retry_mod.persist_retry_card(kanban_db, card, link_parent=False)
             result["retry_card_id"] = card["card_id"]
             result["retry_status"] = card["status"]
         except retry_mod.RetryCardError as exc:

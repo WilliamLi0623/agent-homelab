@@ -143,13 +143,47 @@ class HermesFailureRetryCardTest(unittest.TestCase):
         self.assertEqual(key, "bopo-1-retry-1")
         self.assertIn("[Retry #1] WilliamLi0623/BoPoMoFo:", title)
         self.assertIn("```untrusted-data\ndart test failed: expected null\n```", body)
+        self.assertIn("- prior_card_id: `card-root-1`", body)
         link = conn.execute("SELECT parent_id, child_id FROM task_links").fetchone()
-        self.assertEqual(link, ("card-root-1", card_id))
+        self.assertIsNone(link)
         ev = conn.execute("SELECT task_id, kind, payload FROM task_events").fetchone()
         self.assertEqual(ev[0], card_id)
         self.assertEqual(ev[1], "retry_card_created")
         self.assertIn("VALIDATION_FAILED", ev[2])
+        ev_data = json.loads(ev[2])
+        self.assertEqual(ev_data["parent_card_id"], "card-root-1")
+        self.assertFalse(ev_data["blocking_link"])
         conn.close()
+
+    def test_blocking_link_opt_in_inserts_task_link(self) -> None:
+        task_path = self._write_json(
+            "task_block.json",
+            {
+                "id": "task-fail-blk",
+                "repository": "WilliamLi0623/BoPoMoFo",
+                "base_ref": "main",
+                "objective": "Verify opt-in blocking link",
+                "state": "FAILED",
+                "idempotency_key": "bopo-blk-1",
+            },
+        )
+        rc = self.mod.main(
+            [
+                "--task-json",
+                task_path,
+                "--parent-card-id",
+                "card-root-blk",
+                "--blocking-link",
+                "--kanban-db",
+                str(self.db_path),
+            ]
+        )
+        self.assertEqual(rc, 0)
+        conn = sqlite3.connect(str(self.db_path))
+        card_id = conn.execute("SELECT id FROM tasks").fetchone()[0]
+        link = conn.execute("SELECT parent_id, child_id FROM task_links").fetchone()
+        conn.close()
+        self.assertEqual(link, ("card-root-blk", card_id))
 
     def test_succeeded_requires_feedback(self) -> None:
         task_path = self._write_json(
