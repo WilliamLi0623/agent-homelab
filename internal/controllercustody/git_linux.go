@@ -5,6 +5,7 @@ package controllercustody
 import (
 	"bytes"
 	"context"
+	"errors"
 	"github.com/WilliamLi0623/agent-homelab/internal/workerprotocol"
 	"golang.org/x/sys/unix"
 	"io"
@@ -43,13 +44,108 @@ func (w *limitedOutput) Write(p []byte) (int, error) {
 	}
 	return w.b.Write(p)
 }
+type gitExitError struct {
+	code   int
+	stdout string
+	stderr string
+}
+
+func (e *gitExitError) Error() string { return ErrCustody.Error() }
+func (e *gitExitError) Unwrap() error { return ErrCustody }
+
+func isOSErrorText(lower string) bool {
+	for _, needle := range []string{
+		"no space left",
+		"input/output error",
+		"out of memory",
+		"cannot allocate memory",
+		"too many open files",
+		"permission denied",
+		"read-only file system",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func isUnbundleContentRejection(err error) bool {
+	var exitErr *gitExitError
+	if !errors.As(err, &exitErr) || strings.TrimSpace(exitErr.stderr) == "" {
+		return false
+	}
+	lower := strings.ToLower(exitErr.stderr)
+	if isOSErrorText(lower) {
+		return false
+	}
+	for _, needle := range []string{
+		"failed to apply delta",
+		"unresolved deltas left after unpacking",
+		"pack has bad object",
+		"did not receive expected object",
+		"sha1 collision",
+		"bad object",
+		"corrupt",
+		"delta offset",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func isUpdateRefMissingObject(err error) bool {
+	var exitErr *gitExitError
+	if !errors.As(err, &exitErr) || strings.TrimSpace(exitErr.stderr) == "" {
+		return false
+	}
+	lower := strings.ToLower(exitErr.stderr)
+	if isOSErrorText(lower) {
+		return false
+	}
+	for _, needle := range []string{
+		"not a valid sha1",
+		"not a valid object name",
+		"with nonexistent object",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNotAncestorRejection(err error) bool {
+	var exitErr *gitExitError
+	return errors.As(err, &exitErr) && exitErr.code == 1 && exitErr.stdout == "" && exitErr.stderr == ""
+}
+
+func isFsckContentRejection(err error) bool {
+	var exitErr *gitExitError
+	if !errors.As(err, &exitErr) || exitErr.code <= 0 || exitErr.code >= 128 {
+		return false
+	}
+	combined := strings.TrimSpace(exitErr.stdout + exitErr.stderr)
+	if combined == "" {
+		return false
+	}
+	return !isOSErrorText(strings.ToLower(combined))
+}
+
 func (s *Store) git(ctx context.Context, dir *os.File, repo string, args ...string) (string, error) {
+	return s.gitWithInput(ctx, dir, repo, nil, args...)
+}
+
+func (s *Store) gitWithInput(ctx context.Context, dir *os.File, repo string, stdin io.Reader, args ...string) (string, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	prefix := []string{"-c", "protocol.allow=never", "-c", "core.hooksPath=/dev/null", "-c", "core.useReplaceRefs=false", "-c", "pack.threads=1", "-c", "pack.windowMemory=16m", "-c", "core.deltaBaseCacheLimit=16m", "-c", "core.packedGitLimit=64m", "-c", "pack.writeReverseIndex=false", "--git-dir=" + repo}
 	command := exec.CommandContext(ctx, s.gitBinary, append(prefix, args...)...)
 	command.Dir = "/proc/self/fd/" + strconv.FormatUint(uint64(dir.Fd()), 10)
 	command.ExtraFiles = []*os.File{dir}
+	command.Stdin = stdin
 	command.Env = []string{"PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C", "HOME=/proc/self/fd/3", "XDG_CONFIG_HOME=/proc/self/fd/3", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1", "GIT_ATTR_NOSYSTEM=1"}
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	command.Cancel = func() error {
@@ -68,6 +164,12 @@ func (s *Store) git(ctx context.Context, dir *os.File, repo string, args ...stri
 		_ = unix.Kill(-command.Process.Pid, unix.SIGKILL)
 	}
 	if err != nil || stdout.overflow || stderr.overflow {
+		if ctx.Err() == nil && !stdout.overflow && !stderr.overflow {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) && exitErr.Exited() && exitErr.ExitCode() > 0 {
+				return "", &gitExitError{code: exitErr.ExitCode(), stdout: stdout.b.String(), stderr: stderr.b.String()}
+			}
+		}
 		return "", ErrCustody
 	}
 	return stdout.b.String(), nil
@@ -256,9 +358,15 @@ func (s *Store) importBare(ctx context.Context, dir *os.File, name, bundle strin
 		return ErrCustody
 	}
 	if _, err := s.git(ctx, dir, name, "bundle", "unbundle", bundle); err != nil {
+		if isUnbundleContentRejection(err) {
+			return ErrResultInvalid
+		}
 		return ErrCustody
 	}
 	if _, err := s.git(ctx, dir, name, "update-ref", a.Ref, a.Result); err != nil {
+		if isUpdateRefMissingObject(err) {
+			return ErrResultInvalid
+		}
 		return ErrCustody
 	}
 	repo, err := openDirAt(dir, name, s.owner)
@@ -270,9 +378,9 @@ func (s *Store) importBare(ctx context.Context, dir *os.File, name, bundle strin
 	if err != nil {
 		return ErrCustody
 	}
-	return s.verifyBare(ctx, dir, name, bundle, a)
+	return s.verifyBare(ctx, dir, name, bundle, a, true)
 }
-func (s *Store) verifyBare(ctx context.Context, dir *os.File, name, bundle string, a workerprotocol.Artifact) error {
+func (s *Store) verifyBare(ctx context.Context, dir *os.File, name, bundle string, a workerprotocol.Artifact, classifyInvalid bool) error {
 	if s.bareShape(dir, name, a) != nil {
 		return ErrCustody
 	}
@@ -285,10 +393,35 @@ func (s *Store) verifyBare(ctx context.Context, dir *os.File, name, bundle strin
 	if err != nil {
 		return ErrCustody
 	}
-	for _, args := range [][]string{{"bundle", "verify", bundle}, {"cat-file", "-e", a.Base + "^{commit}"}, {"cat-file", "-e", a.Result + "^{commit}"}, {"merge-base", "--is-ancestor", a.Base, a.Result}, {"fsck", "--full", "--strict", "--no-reflogs", a.Base, a.Result}} {
+	if _, err := s.git(ctx, dir, name, "bundle", "verify", bundle); err != nil {
+		return ErrCustody
+	}
+	out, err := s.gitWithInput(ctx, dir, name, strings.NewReader(a.Base+"\n"+a.Result+"\n"), "cat-file", "--batch-check=%(objecttype)")
+	if err != nil {
+		return ErrCustody
+	}
+	if out != "commit\ncommit\n" {
+		if classifyInvalid {
+			return ErrResultInvalid
+		}
+		return ErrCustody
+	}
+	for _, args := range [][]string{{"cat-file", "-e", a.Base + "^{commit}"}, {"cat-file", "-e", a.Result + "^{commit}"}} {
 		if _, err := s.git(ctx, dir, name, args...); err != nil {
 			return ErrCustody
 		}
+	}
+	if _, err := s.git(ctx, dir, name, "fsck", "--full", "--strict", "--no-reflogs", a.Base, a.Result); err != nil {
+		if classifyInvalid && isFsckContentRejection(err) {
+			return ErrResultInvalid
+		}
+		return ErrCustody
+	}
+	if _, err := s.git(ctx, dir, name, "merge-base", "--is-ancestor", a.Base, a.Result); err != nil {
+		if classifyInvalid && isNotAncestorRejection(err) {
+			return ErrResultInvalid
+		}
+		return ErrCustody
 	}
 	refs, err := s.git(ctx, dir, name, "for-each-ref", "--format=%(objectname) %(refname)")
 	if err != nil || refs != a.Result+" "+a.Ref+"\n" {
