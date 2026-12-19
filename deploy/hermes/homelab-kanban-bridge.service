@@ -1,0 +1,22 @@
+[Unit]
+Description=Bridge Agent Homelab Controller terminal states to Hermes Kanban and Telegram
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=hermes
+Group=hermes
+Environment=HOMELAB_MCP_URL=https://192.0.2.10:8090/mcp
+Environment=HOMELAB_MCP_CA_FILE=/etc/codex-mcp-gateway/ca.crt
+Environment=HOMELAB_ENV_FILE=/etc/homelab-kanban-bridge.env
+Environment=HOMELAB_KANBAN_DB=/home/hermes/.hermes/kanban.db
+Environment=HOMELAB_BRIDGE_STATE_FILE=/home/hermes/.hermes/state/homelab-kanban-bridge-state.json
+Environment=HOMELAB_WEBCODEX_URL=https://webcodex.example.invalid
+Environment=HOMELAB_KANBAN_URL=https://hermes.example.invalid/kanban?profile=default
+Environment=HOMELAB_TELEGRAM_API_BASE=https://telegram.example.invalid
+ExecStart=/usr/bin/python3 /home/hermes/.hermes/tools/homelab-kanban-bridge.py
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/home/hermes/.hermes
