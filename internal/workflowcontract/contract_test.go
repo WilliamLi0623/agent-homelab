@@ -45,6 +45,13 @@ func TestParseStrictJSONRejectsUnknownFieldsAndPaths(t *testing.T) {
 	}
 }
 
+func TestParseRejectsEmptyPayload(t *testing.T) {
+	t.Parallel()
+	if _, err := Parse([]byte("")); !errors.Is(err, ErrInvalidContract) {
+		t.Fatalf("Parse(empty) err = %v, want ErrInvalidContract", err)
+	}
+}
+
 func TestResolvePrecedenceAllowlistAndToolchainsFailClosed(t *testing.T) {
 	t.Parallel()
 	allowlistRaw := `{
