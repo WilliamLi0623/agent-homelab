@@ -309,6 +309,24 @@ func (s *Store) recordInvalid(dir *os.File) error {
 	}
 	return nil
 }
+
+// verifyInvalidBundle confirms read-only that a retained bundle carrying
+// invalid.json still fails either structural inspection or Git semantic
+// verification. Any I/O error, timeout, or valid bundle yields ErrCustody.
+func (s *Store) verifyInvalidBundle(ctx context.Context, dir *os.File, a workerprotocol.Artifact) error {
+	if err := s.checkBundle(ctx, dir, "artifact.bundle", a); err != nil {
+		return err
+	}
+	f, err := openFileAt(dir, "artifact.bundle", s.owner, false)
+	if err != nil {
+		return ErrCustody
+	}
+	defer f.Close()
+	if err := VerifyBundleFile(ctx, s.gitBinary, f, a, s.limits); errors.Is(err, ErrResultInvalid) {
+		return ErrResultInvalid
+	}
+	return ErrCustody
+}
 func (s *Store) publishBare(dir *os.File, name string) error {
 	repo, err := openDirAt(dir, name, s.owner)
 	if err != nil {
@@ -387,7 +405,7 @@ func (s *Store) readKey(ctx context.Context, root, dir *os.File, spec workerprot
 	if err == nil {
 		// A recorded verdict is reported only while the same bytes still
 		// produce it; anything else is corruption, not a verdict.
-		if hasReceipt || !bytes.Equal(invalid, invalidMarker) || !errors.Is(s.checkBundle(ctx, dir, "artifact.bundle", receipt.Sealed.Artifact), ErrResultInvalid) {
+		if hasReceipt || !bytes.Equal(invalid, invalidMarker) || !errors.Is(s.verifyInvalidBundle(ctx, dir, receipt.Sealed.Artifact), ErrResultInvalid) {
 			return Receipt{}, ErrCustody
 		}
 		return Receipt{}, ErrResultInvalid
@@ -449,14 +467,14 @@ func (s *Store) readKey(ctx context.Context, root, dir *os.File, spec workerprot
 		return Receipt{}, ErrCustody
 	}
 	if !hasBare {
-		if !recover {
+		if !recover || hasReceipt {
 			return Receipt{}, ErrCustody
 		}
 		hasPending, e := existsAt(dir, "repo.pending")
 		if e != nil {
 			return Receipt{}, ErrCustody
 		}
-		if hasPending && s.verifyBare(ctx, dir, "repo.pending", "artifact.bundle", a) != nil {
+		if hasPending && s.verifyBare(ctx, dir, "repo.pending", "artifact.bundle", a, false) != nil {
 			// Only unpublished staging may be rebuilt, using the inspected local
 			// bundle above. Preserve and charge the interrupted tree first.
 			if ctx.Err() != nil || s.setAsideInterruptedImport(root, dir, keyFor(receipt.SpecSHA256, revision)) != nil {
@@ -464,14 +482,22 @@ func (s *Store) readKey(ctx context.Context, root, dir *os.File, spec workerprot
 			}
 			hasPending = false
 		}
-		if !hasPending && s.importBare(ctx, dir, "repo.pending", "artifact.bundle", a) != nil {
-			return Receipt{}, ErrCustody
+		if !hasPending {
+			if err := s.importBare(ctx, dir, "repo.pending", "artifact.bundle", a); err != nil {
+				if errors.Is(err, ErrResultInvalid) {
+					if hasDir, e := existsAt(dir, "repo.pending"); e != nil || (hasDir && (s.removeTree(dir, "repo.pending") != nil || s.sync(dir, "invalid:discard_dir_synced") != nil)) || s.recordInvalid(dir) != nil {
+						return Receipt{}, ErrCustody
+					}
+					return Receipt{}, ErrResultInvalid
+				}
+				return Receipt{}, ErrCustody
+			}
 		}
 		if s.publishBare(dir, "repo.pending") != nil {
 			return Receipt{}, ErrCustody
 		}
 	}
-	if s.verifyBare(ctx, dir, "repo.git", "artifact.bundle", a) != nil {
+	if s.verifyBare(ctx, dir, "repo.git", "artifact.bundle", a, false) != nil {
 		return Receipt{}, ErrCustody
 	}
 	// Re-establish durability after any acknowledgement/parent-directory sync cut.

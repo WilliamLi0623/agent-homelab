@@ -34,9 +34,9 @@ func (e *stateError) Is(target error) bool {
 var ErrIncomplete error = &stateError{text: "controller result custody incomplete: no verified bundle is retained yet", notExist: true}
 
 // ErrResultInvalid is terminal for one sealed result: the retained bytes match
-// the sealed size and SHA-256 but fail local bundle inspection. It is never
-// returned for a deadline, an I/O error or bytes that do not match the digest,
-// and it never marks custody complete.
+// the sealed size and SHA-256 but fail local structural or Git semantic
+// verification. It is never returned for a deadline, signal, I/O error or bytes
+// that do not match the digest, and it never marks custody complete.
 var ErrResultInvalid error = &stateError{text: "sealed result bundle matches its digest but fails verification"}
 
 // Limits bound reservations, pack expansion and operation time independently.
