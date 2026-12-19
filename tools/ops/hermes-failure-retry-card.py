@@ -73,7 +73,7 @@ def _contains_unknown_marker(task: dict[str, Any], attempts: list[dict[str, Any]
         state = str(attempt.get("state", ""))
         if state.upper() == "UNKNOWN" or "unknown" in state.lower():
             return f"attempt({attempt.get('id', '?')}).state={state!r}"
-        for field in ("error_code", "outcome", "failure_class", "error_summary"):
+        for field in ("error_code", "outcome", "failure_class", "failure_code", "failure_detail", "error_summary"):
             val = attempt.get(field)
             if isinstance(val, str) and "unknown" in val.lower():
                 return f"attempt({attempt.get('id', '?')}).{field}={val!r}"
@@ -151,6 +151,7 @@ def build_retry_card(
     prior_attempt_id = str(latest_attempt.get("id", "")).strip() or "none"
     failure_class = (
         str(latest_attempt.get("failure_class", "")).strip()
+        or str(latest_attempt.get("failure_code", "")).strip()
         or str(latest_attempt.get("error_code", "")).strip()
         or str(latest_attempt.get("state", "")).strip().upper()
         or str(task.get("failure_class", "")).strip()
