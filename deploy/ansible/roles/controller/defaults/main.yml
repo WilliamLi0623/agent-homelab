@@ -22,6 +22,7 @@ homelab_worker_node_selector: ""
 homelab_worker_ephemeral_storage_limit: ""
 homelab_worker_active_deadline_seconds: ""
 homelab_worker_pod_hardening: false
+homelab_worker_repository_host_path: ""
 homelab_worker_toolchain_host_path: ""
 homelab_worker_toolchain_paths: ""
 homelab_worker_runtime_class_name: ""

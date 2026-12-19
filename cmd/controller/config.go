@@ -47,7 +47,7 @@ var controllerEnvironmentVariables = []string{
 	"KUBERNETES_BASE_URL", "KUBERNETES_NAMESPACE", "KUBERNETES_TOKEN", "KUBERNETES_WORKER_IMAGE", "KUBERNETES_SERVICE_ACCOUNT",
 	"KUBERNETES_CPU_REQUEST", "KUBERNETES_MEMORY_REQUEST", "KUBERNETES_CPU_LIMIT", "KUBERNETES_MEMORY_LIMIT", "KUEUE_QUEUE_NAME",
 	"KUBERNETES_NODE_SELECTOR", "KUBERNETES_EPHEMERAL_STORAGE_LIMIT", "KUBERNETES_ACTIVE_DEADLINE_SECONDS", "KUBERNETES_POD_HARDENING",
-	"KUBERNETES_RUNTIME_CLASS_NAME", "KUBERNETES_TOOLCHAIN_HOST_PATH", "KUBERNETES_TOOLCHAIN_PATHS",
+	"KUBERNETES_RUNTIME_CLASS_NAME", "KUBERNETES_REPOSITORY_HOST_PATH", "KUBERNETES_TOOLCHAIN_HOST_PATH", "KUBERNETES_TOOLCHAIN_PATHS",
 	"CODEX_WORKFLOW_ALLOWLIST_FILE",
 	"SESSION_RUNTIME_TEMPLATE_VMID", "SESSION_WORKSPACE_SIZE_GIB", "SESSION_PROXMOX_TOKEN",
 	"SESSION_BOOTSTRAP_ENABLED", "SESSION_BOOTSTRAP_CODEX_VERSION", "SESSION_SSH_MATERIAL_ROOT", "SESSION_SSH_KEYGEN",
@@ -294,6 +294,7 @@ func loadEnvironmentConfig() (environmentConfig, error) {
 	if err != nil {
 		return environmentConfig{}, err
 	}
+	repositoryHostPath := strings.TrimSpace(os.Getenv("KUBERNETES_REPOSITORY_HOST_PATH"))
 	toolchainHostPath := strings.TrimSpace(os.Getenv("KUBERNETES_TOOLCHAIN_HOST_PATH"))
 	if toolchainHostPath != "" {
 		toolchainHostPath = path.Clean(toolchainHostPath)
@@ -343,6 +344,7 @@ func loadEnvironmentConfig() (environmentConfig, error) {
 			ActiveDeadlineSeconds: activeDeadlineSeconds,
 			HardenedPodSecurity:   hardenedPodSecurity,
 			RuntimeClassName:      strings.TrimSpace(os.Getenv("KUBERNETES_RUNTIME_CLASS_NAME")),
+			RepositoryHostPath:    repositoryHostPath,
 			ToolchainHostPath:     toolchainHostPath,
 			ToolchainPaths:        toolchainPaths,
 

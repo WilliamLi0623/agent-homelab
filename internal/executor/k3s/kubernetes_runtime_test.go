@@ -1162,6 +1162,78 @@ func TestKubernetesRuntimeMountsReadOnlyHostToolchains(t *testing.T) {
 	}
 }
 
+func TestKubernetesRepositoryHostPath(t *testing.T) {
+	t.Parallel()
+	var manifest map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			writeNotFound(w, r)
+			return
+		}
+		if err := json.NewDecoder(r.Body).Decode(&manifest); err != nil {
+			t.Fatalf("decode Job: %v", err)
+		}
+		w.WriteHeader(http.StatusCreated)
+		writeCreatedJob(w, manifest)
+	}))
+	defer server.Close()
+	r := NewKubernetesRuntime(KubernetesConfig{
+		BaseURL:            server.URL,
+		Namespace:          "default",
+		WorkerImage:        "worker:latest",
+		ServiceAccount:     "sa",
+		Token:              "secret",
+		RepositoryHostPath: "/opt/codex-repositories",
+		HTTPClient:         server.Client(),
+	})
+	if err := r.config.ValidateConfig(); err != nil {
+		t.Fatalf("ValidateConfig() error = %v", err)
+	}
+	if _, err := r.CreateJob(context.Background(), JobRequest{TaskID: "task-repo", AttemptID: "attempt-repo"}); err != nil {
+		t.Fatalf("CreateJob() error = %v", err)
+	}
+	spec := manifest["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	volumes := spec["volumes"].([]any)
+	foundVol := false
+	for _, item := range volumes {
+		v := item.(map[string]any)
+		if v["name"] == "codex-repositories" {
+			hp := v["hostPath"].(map[string]any)
+			if hp["path"] == "/opt/codex-repositories" && hp["type"] == "Directory" {
+				foundVol = true
+			}
+		}
+	}
+	if !foundVol {
+		t.Fatalf("missing codex-repositories hostPath volume: %v", volumes)
+	}
+	container := spec["containers"].([]any)[0].(map[string]any)
+	mounts := container["volumeMounts"].([]any)
+	foundMount := false
+	for _, item := range mounts {
+		m := item.(map[string]any)
+		if m["name"] == "codex-repositories" && m["mountPath"] == "/opt/codex-repositories" && m["readOnly"] == true {
+			foundMount = true
+		}
+	}
+	if !foundMount {
+		t.Fatalf("missing readOnly codex-repositories mount: %v", mounts)
+	}
+	for _, bad := range []string{"/etc/host", "/opt", "/opt/", "/opt/../etc", "/opt/codex\n"} {
+		cfg := KubernetesConfig{
+			BaseURL:            "https://k3s.invalid",
+			Namespace:          "ns",
+			WorkerImage:        "img",
+			ServiceAccount:     "sa",
+			Token:              "t",
+			RepositoryHostPath: bad,
+		}
+		if err := cfg.ValidateConfig(); err == nil {
+			t.Fatalf("ValidateConfig() unexpectedly accepted RepositoryHostPath=%q", bad)
+		}
+	}
+}
+
 func TestKubernetesRuntimeClassName(t *testing.T) {
 	t.Parallel()
 	var manifest map[string]any

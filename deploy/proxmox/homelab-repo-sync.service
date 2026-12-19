@@ -1,0 +1,8 @@
+[Unit]
+Description=Incrementally sync homelab Git bare mirrors to Controller LXC and K3s worker VM
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sync-homelab-repos.sh --repo WilliamLi0623/agent-homelab --extra-repo WilliamLi0623/BoPoMoFo --k3s-vmid 221 --pve-bind-ip 192.0.2.10 --mirrors-only

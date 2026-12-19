@@ -59,6 +59,7 @@ type KubernetesConfig struct {
 	ActiveDeadlineSeconds   int64
 	HardenedPodSecurity     bool
 	RuntimeClassName        string
+	RepositoryHostPath      string
 	ToolchainHostPath       string
 	ToolchainPaths          []string
 	HTTPClient              *http.Client
@@ -119,6 +120,9 @@ func (c KubernetesConfig) ValidateConfig() error {
 	if c.ActiveDeadlineSeconds < 0 {
 		return errors.New("Kubernetes activeDeadlineSeconds must not be negative")
 	}
+	if err := validateRepositoryHostPath(c.RepositoryHostPath); err != nil {
+		return err
+	}
 	if err := validateToolchainConfig(c.ToolchainHostPath, c.ToolchainPaths); err != nil {
 		return err
 	}
@@ -149,6 +153,17 @@ func (c KubernetesConfig) ValidateConfig() error {
 	}
 	if (c.CPULimit == "") != (c.MemoryLimit == "") {
 		return errors.New("Kubernetes CPU and memory limits must be configured together")
+	}
+	return nil
+}
+
+func validateRepositoryHostPath(hostPath string) error {
+	if hostPath == "" {
+		return nil
+	}
+	cleanHost := path.Clean(hostPath)
+	if cleanHost != hostPath || !strings.HasPrefix(cleanHost, "/opt/") || len(cleanHost) <= len("/opt/") || strings.ContainsAny(hostPath, "\x00\r\n") {
+		return fmt.Errorf("KUBERNETES_REPOSITORY_HOST_PATH must be a clean absolute path under /opt/: %q", hostPath)
 	}
 	return nil
 }
@@ -417,6 +432,9 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 		container["command"] = []string{"/usr/local/bin/codex-agentd", "--listen", "0.0.0.0:8080"}
 		container["volumeMounts"] = append(container["volumeMounts"].([]any), map[string]any{"name": "worker-repository-policy", "mountPath": r.config.WorkerPolicyPath, "subPath": "policy.json", "readOnly": true})
 	}
+	if r.config.RepositoryHostPath != "" {
+		container["volumeMounts"] = append(container["volumeMounts"].([]any), map[string]any{"name": "codex-repositories", "mountPath": "/opt/codex-repositories", "readOnly": true})
+	}
 	if r.config.ToolchainHostPath != "" {
 		container["volumeMounts"] = append(container["volumeMounts"].([]any), map[string]any{"name": "codex-toolchains", "mountPath": "/opt/codex-toolchains", "readOnly": true})
 	}
@@ -471,6 +489,9 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 	}
 	if request.Protocol != nil {
 		podSpec["volumes"] = append(podSpec["volumes"].([]any), map[string]any{"name": "worker-repository-policy", "secret": map[string]any{"secretName": r.config.WorkerPolicySecretName, "defaultMode": 0600, "items": []any{map[string]any{"key": r.config.WorkerPolicySecretKey, "path": "policy.json", "mode": 0600}}}})
+	}
+	if r.config.RepositoryHostPath != "" {
+		podSpec["volumes"] = append(podSpec["volumes"].([]any), map[string]any{"name": "codex-repositories", "hostPath": map[string]any{"path": r.config.RepositoryHostPath, "type": "Directory"}})
 	}
 	if r.config.ToolchainHostPath != "" {
 		podSpec["volumes"] = append(podSpec["volumes"].([]any), map[string]any{"name": "codex-toolchains", "hostPath": map[string]any{"path": r.config.ToolchainHostPath, "type": "Directory"}})
