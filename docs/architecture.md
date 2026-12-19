@@ -8,14 +8,26 @@ Hermes Kanban owns scheduling, card priority and control (`hermes-gateway` on
 `<hermes-guest>`). The Controller (`<controller-guest>`) owns execution alone
 and starts/cancels runs, observes progress, and collects verified Git bundle
 custody. Hermes reaches the Controller at task level over an authenticated
-private TLS MCP gateway (`https://<controller-guest>:8090/mcp`, 8-tool execution
-allowlist), while the read-only task UI (`codex-task-ui-bff` + React SPA behind
-Cloudflare Access) exposes status and diffs without mutation access. Live
-workers execute in `CODEX_CAPACITY_MODE=k3s-pod` as short-lived, isolated
-Kubernetes Pods with Kueue admission on a dedicated KVM K3s worker VM;
-operator host CLIs (`cmd/codex-publish`, `cmd/codex-custody`) handle controlled
-branch/Draft-PR publication and quota/invariant/Prometheus textfile exports
-scraped by Prometheus + Alertmanager + Grafana (`deploy/monitoring`). See
+private TLS MCP gateway (`https://<controller-guest>:8090/mcp`, 9-tool execution
+allowlist including read-only `list_tasks`), while `homelab-kanban-bridge`
+(`tools/ops/homelab-kanban-bridge.py`, `deploy/hermes/homelab-kanban-bridge.{service,timer}`,
+15s interval) back-syncs settled states to Hermes Kanban (`review` on
+`SUCCEEDED`, `blocked` + linked D40 retry card via
+`tools/ops/hermes-failure-retry-card.py` on `FAILED`/`CANCELLED`, refusing
+auto-retry on `UNKNOWN`) and delivers escaped HTML Telegram notifications. The
+read-only task UI (`codex-task-ui-bff` + React SPA behind Cloudflare Access)
+exposes status, single-fetch diffs, published PR links, keyboard navigation,
+`RetryHandoffCard` (suppressed on `UNKNOWN`), and hardened security headers
+without mutation access (PR #281). Live workers execute in
+`CODEX_CAPACITY_MODE=k3s-pod` as short-lived, isolated Kubernetes Pods with
+Kueue admission on a dedicated KVM K3s worker VM (with optional `gVisor`
+`RuntimeClass` manifest `deploy/k3s/runtimeclass-gvisor.yaml` alongside default
+`runc`); deterministic Git semantic failures settle as `ErrResultInvalid` to
+release live custody reservations (PR #284). Operator host CLIs
+(`cmd/codex-publish`, `cmd/codex-custody`) and `tools/ops/sync-homelab-repos.sh`
+handle controlled branch/Draft-PR publication, mirror/image sync, and
+quota/invariant/Prometheus textfile exports scraped by Prometheus +
+Alertmanager + Grafana (`deploy/monitoring`). See
 [Current state](CURRENT_STATE.md), the
 [D40 decision](design/controller-kanban-boundary-owner-decision-20261110.md), and
 [draft mapping](design/hermes-controller-card-task-mapping.md).
@@ -133,9 +145,9 @@ A route is resolved per attempt from the Controller's routing state and frozen o
 | `quota_fallback` / `fixed_spark` | orchestrator, `worker-strong` | Muse Spark 1.3 Contributor (CC Hub) | Responses | `xhigh` |
 | `quota_fallback` / `fixed_glm` | worker | GLM-5.3 Flash (CC Hub) | Chat Completions | `max` |
 
-Optional dual-tier worker routing (`CODEX_CONTROLLER_STRONG_WORKER_MODEL`) allows routine tasks (`profile: "worker"`) to stay on `glm-5.3-flash` while explicit `profile: "worker-strong"` attempts escalate to `muse-spark-1.3-contributor` (`xhigh`) or `gpt-6.3-astra` (`medium`). Language SDKs beyond Go/Node/Git are mounted read-only as `hostPath` (`type: Directory`) via `KUBERNETES_TOOLCHAIN_HOST_PATH` (`/opt/codex-toolchains`) and `KUBERNETES_TOOLCHAIN_PATHS`, with `/v1/status` exposing only safe directory names (`toolchains`), never host paths; `KUBERNETES_RUNTIME_CLASS_NAME` optionally selects a Kubernetes `RuntimeClass` for stronger Pod isolation.
+Optional dual-tier worker routing (`CODEX_CONTROLLER_STRONG_WORKER_MODEL`) allows routine tasks (`profile: "worker"`) to stay on `glm-5.3-flash` (`muse` default multi-turn cap raised to `32`) while explicit `profile: "worker-strong"` attempts escalate to `muse-ember-1.1` (`fixed_ember`, `xhigh`), `muse-spark-1.3-contributor` (`fixed_spark`, `xhigh`), or `gpt-6.3-astra` (`medium`). Language SDKs beyond Go/Node/Git are mounted read-only as `hostPath` (`type: Directory`) via `KUBERNETES_TOOLCHAIN_HOST_PATH` (`/opt/codex-toolchains`) and `KUBERNETES_TOOLCHAIN_PATHS` (with offline per-attempt `PUB_CACHE` symlinks and `FLUTTER_ROOT` resolution), with `/v1/status` exposing only safe directory names (`toolchains`), never host paths; `KUBERNETES_RUNTIME_CLASS_NAME` optionally selects a Kubernetes `RuntimeClass` (such as `gvisor`) for stronger Pod isolation.
 
-Repository workflow hints (`WORKFLOW.md`) are parsed strictly from Controller-pinned bare mirrors (`internal/workflowcontract`), limited to narrowed fields (`validation_command`, `profile`, `toolchains`), and gated by a Controller allowlist (`CODEX_WORKFLOW_ALLOWLIST_FILE`). Read-only status/detail APIs expose `taskResponse.{created_at, idempotency_key}`, whitelisted `attemptResponse.route` (never `base_url` or `secret`), and `codex-publish` write-back (`remote_state`, `pull_request_url`).
+Repository workflow hints (`WORKFLOW.md`) are parsed strictly from Controller-pinned bare mirrors (`internal/workflowcontract`), limited to narrowed fields (`validation_command`, `profile`, `toolchains`), hardened against Git option injection via `ValidateBaseRef` plus `--end-of-options` commit resolution (PR #283), and gated by a Controller allowlist (`CODEX_WORKFLOW_ALLOWLIST_FILE`). Read-only status/detail APIs expose `taskResponse.{created_at, idempotency_key}`, whitelisted `attemptResponse.route` (never `base_url` or `secret`), and `codex-publish` write-back (`remote_state`, `pull_request_url`).
 
 `Resolve` is a pure lookup. It performs no health-based selection, retry or failover (`internal/modelrouter/routes.go:119-120`). The mode changes only through the protected routing-state endpoint, which is also the sink of an automatic switch: `cmd/codex-routing-agent` polls Codex quota (every 30 s by default) and, on a `rate_limit_reached`, credit or usage-depletion signal or `OrdinaryUsageAllowed=false`, posts `quota_fallback`, and posts `normal` again when ordinary usage is allowed (at startup it re-posts the saved generation only after a fresh quota read confirms the same mode; a changed mode is persisted as a new generation before posting, `internal/codexrouting/coordinator.go:47-60,121-160`), with `CODEX_ROUTING_STATE_TOKEN` to the endpoint (`cmd/codex-routing-agent/main.go:29-74,96-97`, `internal/codexrouting/quota.go:26-48`). Running that agent with the routing token therefore enables automatic same-account provider switching. Policy (`AGENTS.md`, D5) keeps automatic switching disabled until its gates pass, so the agent must not be deployed in production; whether it runs anywhere was not verified by this pass. A new or retried attempt is a new Attempt with a freshly resolved route; a dirty workspace is never handed to a different provider. The `profile` field on attempt and task requests is only a legacy role marker that maps to `worker` (`internal/api/server.go:1063-1081`); it cannot choose a provider or model.
 

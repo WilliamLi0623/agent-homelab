@@ -17,6 +17,9 @@ flowchart LR
     controller -->|"Job + Kueue"| k3s["K3s 서버<br/>(KVM 워커 VM)"]
     k3s --> pod["단기 Worker Pod"]
     controller <-->|"worker 프로토콜"| pod
+    gateway -->|"list_tasks (15s)"| bridge["homelab-kanban-bridge"]
+    bridge -->|"동기화·D40 재시도"| kanban
+    bridge -->|"HTML 알림"| telegram["Telegram"]
     custody["codex-custody + node_exporter"] -->|"스크랩(방화벽 제한)"| monitor["Prometheus + Grafana"]
 ```
 
@@ -26,10 +29,10 @@ flowchart LR
 
 실운영 홈랩 환경에서 검증되어 동작 중인 항목:
 
-- **Controller 및 K3s Pod 실행(`k3s-pod` + Kueue)**: 전용 KVM K3s 워커 VM의 단기 Kubernetes Pod에서 작업을 실행하며(선택적 `KUBERNETES_RUNTIME_CLASS_NAME` 격리 지원), 실행 중 Controller 재시작 복구, 프로세스 그룹 단위 취소(`cancel_task` -> `CANCELLED`), 검증된 Git bundle 회수, 완료 후 Pod/Job 자동 정리 및 이중 등급 모델 라우팅(`worker` -> `glm-5.3-flash`, `worker-strong` -> `muse-ember-1.1` / `muse-spark-1.3-contributor` / `gpt-6.3-astra`)을 지원합니다.
+- **Controller 및 K3s Pod 실행(`k3s-pod` + Kueue)**: 전용 KVM K3s 워커 VM의 단기 Kubernetes Pod에서 작업을 실행합니다(선택적 `gVisor` `RuntimeClass` 매니페스트 `deploy/k3s/runtimeclass-gvisor.yaml` 제공, 기본값 `runc`). `muse` 기본 턴 한도를 `32`로 상향했으며, 실행 중 Controller 재시작 복구, 프로세스 그룹 단위 취소(`cancel_task` -> `CANCELLED`), `base_ref` Git 옵션 주입 방지 검증(`workflowcontract.ValidateBaseRef` + `--end-of-options`, PR #283), 결정적 Git 의미 검증 실패의 `ErrResultInvalid` 확정 및 실시간 커스터디 예약 해제(PR #284), 완료 후 Pod/Job 자동 정리 및 이중 등급 모델 라우팅(`worker` -> `glm-5.3-flash`, `worker-strong` -> `muse-ember-1.1` / `muse-spark-1.3-contributor` / `gpt-6.3-astra`)을 지원합니다.
 - **저장소 `WORKFLOW.md` 계약 및 읽기 전용 호스트 툴체인**: `CODEX_WORKFLOW_ALLOWLIST_FILE`을 기준으로 저장소의 `WORKFLOW.md` 계약을 강제 검증하고(MCP `dispatch_task`에서 `validation_command` 생략 가능), 워커 이미지 비대화 없이 호스트 읽기 전용 툴체인(`/opt/codex-toolchains`, `/v1/status` `toolchains` 노출)과 오프라인 `PUB_CACHE`/`FLUTTER_ROOT`를 연결합니다.
-- **Hermes TLS MCP 통합**: `hermes-gateway`가 비공개 인증 TLS(`https://<controller-guest>:8090/mcp`)를 통해 8개 실행 도구 허용 목록(`submit_task`, `start_attempt`, `dispatch_task`, `cancel_task`, `get_task`, `get_task_by_idempotency_key`, `list_task_attempts`, `get_task_events`)으로 연결됩니다.
-- **읽기 전용 작업 콘솔(`codex-task-ui-bff` + `ui/dist`)**: React 콘솔, `/ui/api/status`, 시도 diff 및 게시된 PR 링크를 제공하며 모든 쓰기 요청을 차단합니다(`403 read_only_mode`).
+- **Hermes TLS MCP, Kanban 폐루프 및 Telegram 알림**: `hermes-gateway`가 비공개 인증 TLS(`https://<controller-guest>:8090/mcp`)를 통해 9개 실행 도구 허용 목록(읽기 전용 `list_tasks` 추가)으로 연결됩니다. `tools/ops/homelab-kanban-bridge.py`(`deploy/hermes/homelab-kanban-bridge.{service,timer}`, 15초 주기)가 종료 상태를 Hermes Kanban에 역동기화(`SUCCEEDED` -> `review`, `FAILED`/`CANCELLED` -> `blocked` 및 `tools/ops/hermes-failure-retry-card.py` 기반 D40 재시도 카드 생성, `UNKNOWN`은 자동 재시도 금지)하고 이스케이프된 HTML Telegram 알림을 전송합니다.
+- **읽기 전용 작업 콘솔(`codex-task-ui-bff` + `ui/dist`)**: React 콘솔, `/ui/api/status`, 시도 diff, 게시된 PR 링크 및 읽기 전용 `RetryHandoffCard`(`UNKNOWN`에서는 숨김)를 제공하며 모든 쓰기 요청을 차단합니다(`403 read_only_mode`). PR #281에서 단일 `/diff` 요청, 종료 작업 SSE 차단, 키보드 내비게이션(`/` / `j` / `k` / `Esc`), 데스크톱 Sticky 2단 레이아웃, 파일 이동 칩·모두 펼치기/접기 및 `Permissions-Policy`/`COOP`/`Cache-Control` 헤더가 반영되었습니다.
 - **운영자 커스터디, 게시 및 모니터링**: `cmd/codex-publish`(`--confirm --draft` PR 워크플로 및 SQLite `git_publications` 기록), `cmd/codex-custody`(JSON 할당량 조회, `flock` 정리, `--prom-out` Prometheus 메트릭), `tools/ops/`(`homelab-healthcheck.sh`, `refresh-worker-image.sh`, `sync-homelab-repos.sh`), `deploy/monitoring/`(경보 규칙 5개 및 Grafana 대시보드, TCP `9100` 방화벽은 모니터링 게스트만 허용).
 
 이전 설계는 동결되어 참고용으로 남아 있습니다: Controller가 없는 워커 경로(`homelab-ops-mcp`, `homelab-run-agent`), 동적 Proxmox LXC 워커, 이전 Session 도구들. 프로젝트의 공식 현황, 설계 결정 및 남은 게이트는 [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)에 정리되어 있습니다.
@@ -86,13 +89,13 @@ npm --prefix ui run dev
 | `cmd/controller`, `internal/api`, `internal/orchestrator` | Controller: 작업 API, 실행 상태, 관측 루프 |
 | `internal/capacity`, `internal/executor` | 워커 용량 수명 주기 및 K3s + Kueue 기반 Kubernetes Job/Pod 실행 |
 | `cmd/agentd`, `internal/workerprotocol`, `internal/workercontrol` | 워커 에이전트와 Controller-워커 프로토콜 |
-| `cmd/mcp-gateway`, `internal/mcp` | 인증 TLS MCP 게이트웨이(작업 수준 8개 도구) |
+| `cmd/mcp-gateway`, `internal/mcp` | 인증 TLS MCP 게이트웨이(작업 수준 9개 도구, 읽기 전용 `list_tasks` 포함) |
 | `cmd/task-ui-bff`, `ui/` | 읽기 전용 Task UI 백엔드와 React 작업 콘솔 |
 | `cmd/codex-publish`, `cmd/codex-custody` | 커스터디 검증 Git/Draft PR 게시 및 할당량·메트릭·정리 CLI |
 | `cmd/responses-bridge` | 인증된 독립형 Responses API 브리지 |
 | `cmd/homelab-ops-mcp`, `cmd/homelab-run-agent` | Controller 없는 동결된 워커 경로(보존) |
-| `deploy/`, `deploy/monitoring/` | Ansible 역할, systemd 유닛, K3s/Kueue 매니페스트, Prometheus 경보 및 Grafana 대시보드 |
-| `tools/`, `tools/ops/`, `tests/` | 이미지 갱신, 미러 동기화, 헬스체크 스크립트, 오프라인 프로비저닝 도구 및 Python 계약 테스트 |
+| `deploy/`, `deploy/k3s/`, `deploy/hermes/`, `deploy/monitoring/` | Ansible 역할, systemd 유닛, K3s/Kueue 및 선택적 `gVisor` `RuntimeClass` 매니페스트, Hermes 브리지 타이머, Prometheus 경보 및 Grafana 대시보드 |
+| `tools/`, `tools/ops/`, `tests/` | 이미지 갱신, 미러 동기화, 헬스체크, `hermes-failure-retry-card.py`, `homelab-kanban-bridge.py`, 오프라인 프로비저닝 도구 및 Python 계약 테스트 |
 | `docs/` | 아키텍처, 설계 기록, 런북 및 [프로젝트 보드](docs/CURRENT_STATE.md) |
 
 `cmd/`, `deploy/`, `tools/`, `tests/`, `docs/` 아래의 구성 요소 README에 운영 참고 자료가 담겨 있습니다.

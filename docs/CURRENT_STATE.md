@@ -1,5 +1,16 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-12-19 (Custody Git-invalid P1 fix PR #284, `BoPoMoFo` FSRS-lite Draft PR #32, Telegram push & Hermes Kanban closed-loop bridge PR #285)
+
+- **Worker OCI refresh & containerd cleanup**:
+  Executed full `tools/ops/sync-homelab-repos.sh` refresh across `<controller-guest>` bare mirrors and `<k3s-worker-vm>` worker image (`agent-homelab@046e6de` + `BoPoMoFo@aff3c58`, 6/6 `source_checkout` self-tests passed) and pruned 7 superseded worker images.
+- **Real business task E2E (`WilliamLi0623/BoPoMoFo` Draft PR #32)**:
+  Dispatched Mythos 5.2's FSRS-lite stability growth fix (`packages/srs/lib/src/fsrs.dart` + `packages/srs/test/scheduler_test.dart`, `+237/-16`) through the private TLS MCP gateway (`task-0a8043d8cbfcb421550654dde7261a82`, `validation_exit_code: 0`) and published Draft PR #32 via `codex-publish --confirm --draft` (`PR_READY`, pending operator review and local `packages/persistence` test run).
+- **Mythos 5.2 round-3 backend audit & P1 fix (PR #284, `05177cb`)**:
+  Read-only audit reported 0 P0 and 1 P1 (`internal/store`, `internal/executor/k3s`, `internal/api` clean). Updated `internal/controllercustody` (`git_linux.go`, `store_linux.go`, `types.go`, `git_invalid_linux_test.go`) so deterministic Git semantic validation failures on fresh `importBare` (unrelated base, missing base, missing objects with `fsck` executed before `merge-base`, pack corruption) remove `repo.pending`, write `invalid.json`, return `ErrResultInvalid`, release the worst-case live reservation, and re-verify read-only via `VerifyBundleFile` (while keeping signals, timeouts, OS/I/O errors, interrupted `repo.pending`, and published `repo.git` fail-closed as `ErrCustody`). Deployed `codex-controller-v3` and `codex-publish` to `<controller-guest>` revival layout.
+- **Telegram terminal push & Hermes Kanban closed-loop bridge (PR #285, `f365576`)**:
+  Added stdlib `tools/ops/homelab-kanban-bridge.py`, `deploy/hermes/homelab-kanban-bridge.{service,timer}`, and `tests/ops/test_homelab_kanban_bridge.py` (`10/10` ops tests green), plus `failure_code`/`failure_detail` support in `tools/ops/hermes-failure-retry-card.py`. Enabled read-only `list_tasks` on `<controller-guest>` MCP gateway for principal `hermes`; configured `kanban.default_assignee: default`, `kanban.review_dispatch: false`, and `SOUL.md` dispatch protocol on `<hermes-guest>`; silently bootstrapped 58 historical terminal tasks and verified live end-to-end both `CANCELLED -> blocked (transient) + auto D40 retry card + Telegram push` and unassigned card `t_d97fa899 -> Hermes auto-dispatch -> K3s Pod SUCCEEDED (task-2b5ecd97820c93ec8dedca6f8aba8be4, validation_exit_code: 0) -> review back-sync + Telegram push` (`notify_failures=0`, `homelab-healthcheck.sh` exit `0`). Operational note: Hermes Kanban `task_links(parent_id, child_id)` enforces a blocking dependency while a parent card is `blocked`.
+
 ## Checkpoint: 2026-12-19 (Mythos 5.2 P1 security fix: `base_ref` validation & `ReadFromBareRepo` hardening, PR #281 UI re-verification, PR #282 & `BoPoMoFo` PR #31)
 
 - **P1 security fix (`workflowcontract`, `api`, `mcp`)**:
