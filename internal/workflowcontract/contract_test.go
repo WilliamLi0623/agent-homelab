@@ -153,6 +153,91 @@ func TestReadFromBareRepoPinnedRef(t *testing.T) {
 	if c, err := Parse(raw); err != nil || !slices.Equal(c.ValidationCommand, []string{"dart", "analyze"}) {
 		t.Fatalf("parsed pinned WORKFLOW.md = %+v, %v", c, err)
 	}
+	rawMain, foundMain, errMain := ReadFromBareRepo(ctx, gitBin, bare, "main")
+	if errMain != nil || !foundMain {
+		t.Fatalf("branch ref main WORKFLOW.md = (%v, %v)", foundMain, errMain)
+	}
+	if c, err := Parse(rawMain); err != nil || !slices.Equal(c.ValidationCommand, []string{"dart", "analyze"}) {
+		t.Fatalf("parsed main WORKFLOW.md = %+v, %v", c, err)
+	}
+}
+
+func TestValidateBaseRef(t *testing.T) {
+	t.Parallel()
+	for _, valid := range []string{
+		"main",
+		"refs/heads/main",
+		"release/v1.2.3",
+		"0123456789abcdef0123456789abcdef01234567",
+		"feat/my_branch-1",
+	} {
+		if err := ValidateBaseRef(valid); err != nil {
+			t.Errorf("ValidateBaseRef(%q) unexpected error = %v", valid, err)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		" main",
+		"main ",
+		"--output=/tmp/pwn",
+		"-n",
+		"refs/heads/-bad",
+		"refs/heads/.hidden",
+		"refs/heads/a..b",
+		"main:WORKFLOW.md",
+		"refs\\heads\\main",
+		"main~1",
+		"main^",
+		"main*",
+		"main?",
+		"main[0]",
+		"HEAD@{0}",
+		"refs//main",
+		"/main",
+		"main/",
+		"bad\x00ref",
+		"bad ref",
+	} {
+		if err := ValidateBaseRef(bad); !errors.Is(err, ErrInvalidContract) {
+			t.Errorf("ValidateBaseRef(%q) err = %v, want ErrInvalidContract", bad, err)
+		}
+	}
+}
+
+func TestReadFromBareRepoRejectsOptionInjection(t *testing.T) {
+	t.Parallel()
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git binary unavailable")
+	}
+	ctx := context.Background()
+	tmp := t.TempDir()
+	work := filepath.Join(tmp, "work")
+	bare := filepath.Join(tmp, "bare.git")
+	outDir := filepath.Join(tmp, "out")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, tmp, gitBin, "init", "--initial-branch=main", work)
+	runGit(t, work, gitBin, "config", "user.name", "Test")
+	runGit(t, work, gitBin, "config", "user.email", "test@example.invalid")
+	if err := os.WriteFile(filepath.Join(work, "NOTES.md"), []byte("ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, work, gitBin, "add", "NOTES.md")
+	runGit(t, work, gitBin, "commit", "-m", "initial")
+	runGit(t, tmp, gitBin, "clone", "--bare", work, bare)
+
+	target := filepath.Join(outDir, "pwn")
+	_, found, err := ReadFromBareRepo(ctx, gitBin, bare, "--output="+target)
+	if !errors.Is(err, ErrInvalidContract) || found {
+		t.Fatalf("ReadFromBareRepo(option injection) = (%v, %v), want false/ErrInvalidContract", found, err)
+	}
+	for _, p := range []string{target, target + ":WORKFLOW.md"} {
+		if _, statErr := os.Stat(p); !os.IsNotExist(statErr) {
+			t.Fatalf("unexpected file created at %q (stat err = %v)", p, statErr)
+		}
+	}
 }
 
 func runGit(t *testing.T, dir, gitBin string, args ...string) {

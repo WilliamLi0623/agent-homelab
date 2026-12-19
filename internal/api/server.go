@@ -1286,6 +1286,10 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "repository, base_ref, objective, and idempotency_key are required"})
 		return
 	}
+	if err := workflowcontract.ValidateBaseRef(input.BaseRef); err != nil {
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid base_ref"})
+		return
+	}
 
 	task := domain.NewTask(newTaskID(), input.Repository, input.BaseRef, input.Objective, input.IdempotencyKey)
 	if s.requestAuth != nil {
