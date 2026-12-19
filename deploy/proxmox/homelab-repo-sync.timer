@@ -1,0 +1,11 @@
+[Unit]
+Description=Run incremental homelab Git bare mirror sync every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=20s
+Unit=homelab-repo-sync.service
+
+[Install]
+WantedBy=timers.target
