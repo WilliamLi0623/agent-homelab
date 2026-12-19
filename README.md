@@ -23,6 +23,9 @@ flowchart LR
     controller -->|"Job + Kueue"| k3s["K3s server<br/>(KVM worker VM)"]
     k3s --> pod["Short-lived Worker Pod"]
     controller <-->|"worker protocol"| pod
+    gateway -->|"list_tasks (15s)"| bridge["homelab-kanban-bridge"]
+    bridge -->|"back-sync & D40 retry"| kanban
+    bridge -->|"HTML alerts"| telegram["Telegram"]
     custody["codex-custody + node_exporter"] -->|"scrape (firewalled)"| monitor["Prometheus + Grafana"]
 ```
 
@@ -63,10 +66,10 @@ superseded documents of earlier designs.
 
 What works today (verified live on the maintainer homelab):
 
-- **Controller & K3s Pod execution (`k3s-pod` + Kueue)**: runs coding tasks in short-lived Kubernetes Pods on a dedicated KVM K3s worker VM (with optional `KUBERNETES_RUNTIME_CLASS_NAME` isolation), handles mid-run Controller restarts cleanly, cancels process groups (`cancel_task` -> `CANCELLED`), collects verified Git bundle custody, tears down finished Pods/Jobs automatically, and supports dual-tier model routing (`worker` -> `glm-5.3-flash`, `worker-strong` -> `muse-ember-1.1` / `muse-spark-1.3-contributor` / `gpt-6.3-astra`).
+- **Controller & K3s Pod execution (`k3s-pod` + Kueue)**: runs coding tasks in short-lived Kubernetes Pods on a dedicated KVM K3s worker VM (with optional `gVisor` `RuntimeClass` manifest `deploy/k3s/runtimeclass-gvisor.yaml` alongside default `runc`), raised `muse` default multi-turn cap (`32`), handles mid-run Controller restarts cleanly, cancels process groups (`cancel_task` -> `CANCELLED`), enforces `base_ref` validation against Git option injection (`workflowcontract.ValidateBaseRef` + `--end-of-options`, PR #283), settles deterministic Git-invalid bundles as `ErrResultInvalid` to release live custody reservations (PR #284), tears down finished Pods/Jobs automatically, and supports dual-tier model routing (`worker` -> `glm-5.3-flash`, `worker-strong` -> `muse-ember-1.1` / `muse-spark-1.3-contributor` / `gpt-6.3-astra`).
 - **Repository `WORKFLOW.md` & read-only host toolchains**: enforces repo-owned `WORKFLOW.md` validation/profile/toolchain contracts against `CODEX_WORKFLOW_ALLOWLIST_FILE` (allowing MCP `dispatch_task` to omit `validation_command`), mounts read-only host toolchains (`/opt/codex-toolchains`, surfaced on `/v1/status` `toolchains`), and wires offline per-attempt `PUB_CACHE`/`FLUTTER_ROOT` without baking SDKs into the worker image.
-- **Hermes TLS MCP integration**: `hermes-gateway` connects over private authenticated TLS (`https://<controller-guest>:8090/mcp`) with the 8-tool execution allowlist (`submit_task`, `start_attempt`, `dispatch_task`, `cancel_task`, `get_task`, `get_task_by_idempotency_key`, `list_task_attempts`, `get_task_events`).
-- **Read-only task console (`codex-task-ui-bff` + `ui/dist`)**: serves the React console, `/ui/api/status`, and attempt diffs + published PR links while rejecting writes (`403 read_only_mode`).
+- **Hermes TLS MCP, Kanban closed loop & Telegram push**: `hermes-gateway` connects over private authenticated TLS (`https://<controller-guest>:8090/mcp`) with a 9-tool execution allowlist (`submit_task`, `start_attempt`, `dispatch_task`, `cancel_task`, `get_task`, `get_task_by_idempotency_key`, `list_tasks`, `list_task_attempts`, `get_task_events`). `tools/ops/homelab-kanban-bridge.py` (`deploy/hermes/homelab-kanban-bridge.{service,timer}`, 15s poll) syncs Controller terminal states back to Hermes Kanban (`review` on `SUCCEEDED`, `blocked` + linked D40 retry card via `tools/ops/hermes-failure-retry-card.py` on `FAILED`/`CANCELLED`, refusing auto-retry on `UNKNOWN`) and delivers escaped HTML Telegram notifications.
+- **Read-only task console (`codex-task-ui-bff` + `ui/dist`)**: serves the React console, `/ui/api/status`, attempt diffs, published PR links, and read-only `RetryHandoffCard` (suppressed on `UNKNOWN`) while rejecting writes (`403 read_only_mode`). Includes single `/diff` fetch, zero SSE on terminal tasks, keyboard navigation (`/` / `j` / `k` / `Esc`), sticky desktop split-pane, file-jump chips with Expand/Collapse All, and `Permissions-Policy`/`COOP`/`Cache-Control` response headers (PR #281).
 - **Operator custody, publication & monitoring**: `cmd/codex-publish` (`--confirm --draft` + SQLite `git_publications` write-back), `cmd/codex-custody` (JSON quota + `flock` pruning + `--prom-out` Prometheus metrics), `tools/ops/` (`homelab-healthcheck.sh`, `refresh-worker-image.sh`, `sync-homelab-repos.sh`), and `deploy/monitoring/` (5 alert rules + Grafana overview dashboard, port `9100` firewalled to the monitoring guest).
 
 Earlier designs are frozen and kept for reference: dynamic Proxmox LXC workers, a worker path without a Controller (`homelab-ops-mcp`, `homelab-run-agent`), and older Session tooling.
@@ -137,13 +140,13 @@ section of the self-hosted UI guide.
 | `cmd/controller`, `internal/api`, `internal/orchestrator` | Controller: task API, execution state, observation loop |
 | `internal/capacity`, `internal/executor` | Worker capacity lifecycle and Kubernetes Job/Pod execution on K3s + Kueue |
 | `cmd/agentd`, `internal/workerprotocol`, `internal/workercontrol` | Worker agent and the Controller–worker protocol |
-| `cmd/mcp-gateway`, `internal/mcp` | Authenticated TLS MCP gateway (8 task-level tools) |
+| `cmd/mcp-gateway`, `internal/mcp` | Authenticated TLS MCP gateway (9 task-level tools including read-only `list_tasks`) |
 | `cmd/task-ui-bff`, `ui/` | Read-only Task UI backend and React task console |
 | `cmd/codex-publish`, `cmd/codex-custody` | Operator custody-verified Git/Draft-PR publication and quota/metrics/prune CLIs |
 | `cmd/responses-bridge` | Authenticated standalone Responses API bridge |
 | `cmd/homelab-ops-mcp`, `cmd/homelab-run-agent` | Frozen worker path without a Controller (preserved) |
-| `deploy/`, `deploy/monitoring/` | Ansible roles, systemd units, K3s/Kueue manifests, Prometheus alerts & Grafana dashboard |
-| `tools/`, `tools/ops/`, `tests/` | Image refresh, repo mirror sync, healthcheck scripts, provisioning tools and Python contract tests |
+| `deploy/`, `deploy/k3s/`, `deploy/hermes/`, `deploy/monitoring/` | Ansible roles, systemd units, K3s/Kueue & optional `gVisor` `RuntimeClass` manifests, Hermes bridge timer, Prometheus alerts & Grafana dashboard |
+| `tools/`, `tools/ops/`, `tests/` | Image refresh, mirror sync, healthcheck, `hermes-failure-retry-card.py`, `homelab-kanban-bridge.py`, provisioning tools and Python contract tests |
 | `docs/` | Architecture, design records, runbooks and the [project board](docs/CURRENT_STATE.md) |
 
 Component READMEs under `cmd/`, `deploy/`, `tools/`, `tests/` and `docs/` hold

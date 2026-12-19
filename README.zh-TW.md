@@ -17,6 +17,9 @@ flowchart LR
     controller -->|"Job + Kueue"| k3s["K3s server<br/>（KVM 工作 VM）"]
     k3s --> pod["短期 Worker Pod"]
     controller <-->|"worker 協定"| pod
+    gateway -->|"list_tasks (15s)"| bridge["homelab-kanban-bridge"]
+    bridge -->|"回寫與 D40 重試"| kanban
+    bridge -->|"HTML 推播"| telegram["Telegram"]
     custody["codex-custody + node_exporter"] -->|"抓取（防火牆限制）"| monitor["Prometheus + Grafana"]
 ```
 
@@ -26,10 +29,10 @@ flowchart LR
 
 目前已實作並在維護者環境實際驗證可用的項目：
 
-- **Controller 與 K3s Pod 執行（`k3s-pod` + Kueue）**：在專用 KVM K3s 工作 VM 的短期 Kubernetes Pod 中執行任務（支援選配 `KUBERNETES_RUNTIME_CLASS_NAME` 強隔離）；支援 Controller 執行中重啟恢復、行程群組取消（`cancel_task` -> `CANCELLED`）、受管 Git bundle 託管、完成後自動清理 Pod/Job，並支援雙檔位模型路由（`worker` -> `glm-5.3-flash`，`worker-strong` -> `muse-ember-1.1` / `muse-spark-1.3-contributor` / `gpt-6.3-astra`）。
+- **Controller 與 K3s Pod 執行（`k3s-pod` + Kueue）**：在專用 KVM K3s 工作 VM 的短期 Kubernetes Pod 中執行任務（提供選配 `gVisor` `RuntimeClass` 清單 `deploy/k3s/runtimeclass-gvisor.yaml`，預設維持 `runc`）；預設 `muse` 多輪上限提升至 `32`；支援 Controller 執行中重啟恢復、行程群組取消（`cancel_task` -> `CANCELLED`）、`base_ref` 防 Git 選項注入驗證（`workflowcontract.ValidateBaseRef` + `--end-of-options`，PR #283）、Git 語意驗證失敗確定性結案為 `ErrResultInvalid` 並釋放預留配額（PR #284）、完成後自動清理 Pod/Job，並支援雙檔位模型路由（`worker` -> `glm-5.3-flash`，`worker-strong` -> `muse-ember-1.1` / `muse-spark-1.3-contributor` / `gpt-6.3-astra`）。
 - **儲存庫 `WORKFLOW.md` 契約與唯讀主機工具鏈**：依 `CODEX_WORKFLOW_ALLOWLIST_FILE` 驗證儲存庫內建 `WORKFLOW.md`（MCP `dispatch_task` 可省略 `validation_command`），唯讀掛載主機工具鏈（`/opt/codex-toolchains`，經 `/v1/status` `toolchains` 呈現）並自動連接離線 `PUB_CACHE`/`FLUTTER_ROOT`，無需將 SDK 包進 Worker 映像檔。
-- **Hermes TLS MCP 整合**：`hermes-gateway` 透過私有認證 TLS（`https://<controller-guest>:8090/mcp`）連接 8 個執行工具白名單（`submit_task`、`start_attempt`、`dispatch_task`、`cancel_task`、`get_task`、`get_task_by_idempotency_key`、`list_task_attempts`、`get_task_events`）。
-- **唯讀任務主控台（`codex-task-ui-bff` + `ui/dist`）**：提供 React 任務主控台、`/ui/api/status`、嘗試 diff 與已發佈 PR 連結檢視，並拒絕寫入請求（`403 read_only_mode`）。
+- **Hermes TLS MCP、Kanban 閉環與 Telegram 推播**：`hermes-gateway` 透過私有認證 TLS（`https://<controller-guest>:8090/mcp`）連接 9 個執行工具白名單（新增唯讀 `list_tasks`）。`tools/ops/homelab-kanban-bridge.py`（`deploy/hermes/homelab-kanban-bridge.{service,timer}`，15s 輪詢）將終態自動回寫 Hermes Kanban（`SUCCEEDED` -> `review`，`FAILED`/`CANCELLED` -> `blocked` 並透過 `tools/ops/hermes-failure-retry-card.py` 建立關聯 D40 重試卡，`UNKNOWN` 僅阻斷不重放），並推播經跳脫的 HTML Telegram 通知。
+- **唯讀任務主控台（`codex-task-ui-bff` + `ui/dist`）**：提供 React 任務主控台、`/ui/api/status`、嘗試 diff、已發佈 PR 連結檢視與唯讀 `RetryHandoffCard`（`UNKNOWN` 狀態不顯示），並拒絕寫入請求（`403 read_only_mode`）。已完成 PR #281 加固：終態不開 SSE、`/diff` 去重單次擷取、快捷鍵導覽（`/`、`j`、`k`、`Esc`）、桌面 Sticky 雙欄、檔案跳轉 Chip 與全部展開/摺疊，以及 `Permissions-Policy`/`COOP`/`Cache-Control` 回應標頭。
 - **維運託管、發佈與監控**：`cmd/codex-publish`（`--confirm --draft` PR 流程及 SQLite `git_publications` 寫回）、`cmd/codex-custody`（JSON 配額檢視、`flock` 清理與 `--prom-out` Prometheus 指標輸出）、`tools/ops/`（`homelab-healthcheck.sh`、`refresh-worker-image.sh`、`sync-homelab-repos.sh`），以及 `deploy/monitoring/`（5 條告警規則與 Grafana 總覽儀表板，TCP `9100` 防火牆僅開放給監控節點）。
 
 早期設計已凍結並保留作參考：沒有 Controller 的工作路徑（`homelab-ops-mcp`、`homelab-run-agent`）、動態 Proxmox LXC 工作節點及舊的 Session 工具。專案的規範狀態、設計決策與待決門檻請參閱 [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)。
@@ -86,13 +89,13 @@ npm --prefix ui run dev
 | `cmd/controller`、`internal/api`、`internal/orchestrator` | Controller：任務 API、執行狀態機與觀測迴圈 |
 | `internal/capacity`、`internal/executor` | Worker 容量生命週期與 K3s + Kueue 上的 Kubernetes Job/Pod 執行 |
 | `cmd/agentd`、`internal/workerprotocol`、`internal/workercontrol` | Worker 代理與 Controller-worker 協定 |
-| `cmd/mcp-gateway`、`internal/mcp` | 認證 TLS MCP 閘道（8 個任務層級工具） |
+| `cmd/mcp-gateway`、`internal/mcp` | 認證 TLS MCP 閘道（9 個任務層級工具，含唯讀 `list_tasks`） |
 | `cmd/task-ui-bff`、`ui/` | 唯讀任務 UI 後端與 React 任務主控台 |
 | `cmd/codex-publish`、`cmd/codex-custody` | 經託管驗證的 Git/Draft PR 發佈與配額/指標/清理 CLI |
 | `cmd/responses-bridge` | 經認證的獨立 Responses API 橋接器 |
 | `cmd/homelab-ops-mcp`、`cmd/homelab-run-agent` | 不經 Controller 的凍結工作路徑（保留供參） |
-| `deploy/`、`deploy/monitoring/` | Ansible 角色、systemd 單元、K3s/Kueue 清單、Prometheus 告警與 Grafana 儀表板 |
-| `tools/`、`tools/ops/`、`tests/` | 映像更新、鏡像同步、健檢腳本、離線佈建工具與 Python 契約測試 |
+| `deploy/`、`deploy/k3s/`、`deploy/hermes/`、`deploy/monitoring/` | Ansible 角色、systemd 單元、K3s/Kueue 與選配 `gVisor` `RuntimeClass` 清單、Hermes 橋接定時單元、Prometheus 告警與 Grafana 儀表板 |
+| `tools/`、`tools/ops/`、`tests/` | 映像更新、鏡像同步、健檢、`hermes-failure-retry-card.py`、`homelab-kanban-bridge.py`、離線佈建工具與 Python 契約測試 |
 | `docs/` | 架構、設計紀錄、維運手冊與[專案狀態板](docs/CURRENT_STATE.md) |
 
 `cmd/`、`deploy/`、`tools/`、`tests/` 與 `docs/` 底下的元件 README 載有操作參考資料。

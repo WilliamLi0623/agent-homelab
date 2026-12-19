@@ -1,5 +1,7 @@
 # Self-hosted task UI
 
+> **Live read-only console baseline (2026-12-19):** On the maintainer homelab, `codex-task-ui-bff` runs with `TASK_UI_READ_ONLY=true` (`403 read_only_mode` on mutating routes) behind Cloudflare Access, serving `ui/dist` with zero third-party UI runtime dependencies and strict CSP (`style-src 'self'`). Current features (PRs #274, #281) include multi-repo/state/search filtering, `#task=` hash deep-linking, 5-locale UI (`en`, `zh-CN`, `zh-TW`, `ja`, `ko`), keyboard navigation (`/` search, `j`/`k`/Arrow selection, `Esc`), sticky desktop split-pane, file-collapsible diff with file-jump chips and Expand/Collapse All, published PR links, read-only `RetryHandoffCard` (suppressed on `UNKNOWN`), single `/diff` fetch and zero SSE on terminal tasks, and `Permissions-Policy` / `Cross-Origin-Opener-Policy` / `Cache-Control` response headers.
+
 > **Status: frozen Controller UI integration.** Superseded by the
 > [D40 architecture](../architecture.md) and [current state](../CURRENT_STATE.md).
 > The retained UI/BFF instructions authorize no Controller submissions.

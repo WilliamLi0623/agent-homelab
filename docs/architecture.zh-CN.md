@@ -4,7 +4,7 @@
 
 ## D40 架构方向（实机基准）
 
-Hermes Kanban 负责任务调度、卡片优先级与控制（运行于 `<hermes-guest>` 上的 `hermes-gateway`）。Controller（`<controller-guest>`）独占执行权，负责启停与取消运行、观测执行进度并回收经校验的 Git bundle 托管结果。Hermes 通过带认证的私有 TLS MCP 网关（`https://<controller-guest>:8090/mcp`，8 工具执行白名单）在任务层面调用 Controller；只读任务 UI（`codex-task-ui-bff` + Cloudflare Access 保护的 React SPA）提供状态与 diff 浏览，但不开放任何写入操作。实机工作节点运行在 `CODEX_CAPACITY_MODE=k3s-pod` 模式下，作为专用 KVM K3s 工作 VM 上受 Kueue 准入调度的短期隔离 Kubernetes Pod；宿主机运维 CLI（`cmd/codex-publish`、`cmd/codex-custody`）负责受控分支 / Draft PR 发布以及配额、不变量与 Prometheus textfile 指标导出，并由 Prometheus + Alertmanager + Grafana（`deploy/monitoring`）采集与告警。参阅 [当前状态](CURRENT_STATE.md)、[D40 决策](design/controller-kanban-boundary-owner-decision-20261110.md) 与 [映射草案](design/hermes-controller-card-task-mapping.md)。
+Hermes Kanban 负责任务调度、卡片优先级与控制（运行于 `<hermes-guest>` 上的 `hermes-gateway`）。Controller（`<controller-guest>`）独占执行权，负责启停与取消运行、观测执行进度并回收经校验的 Git bundle 托管结果。Hermes 通过带认证的私有 TLS MCP 网关（`https://<controller-guest>:8090/mcp`，9 工具执行白名单，含只读 `list_tasks`）在任务层面调用 Controller；`homelab-kanban-bridge`（`tools/ops/homelab-kanban-bridge.py`、`deploy/hermes/homelab-kanban-bridge.{service,timer}`，15s 轮询）将终态回写 Hermes Kanban（`SUCCEEDED` -> `review`，`FAILED`/`CANCELLED` -> `blocked` 并经 `tools/ops/hermes-failure-retry-card.py` 创建关联 D40 重试卡，`UNKNOWN` 拒绝自动重试）并发送转义 HTML Telegram 通知。只读任务 UI（`codex-task-ui-bff` + Cloudflare Access 保护的 React SPA）提供状态、单次拉取 diff、已发布 PR 链接、快捷键导航、`RetryHandoffCard`（`UNKNOWN` 隐藏）及加固安全响应头，不开放写入操作（PR #281）。实机工作节点运行在 `CODEX_CAPACITY_MODE=k3s-pod` 模式下，作为专用 KVM K3s 工作 VM 上受 Kueue 准入调度的短期隔离 Kubernetes Pod（附带可选 `gVisor` `RuntimeClass` 清单 `deploy/k3s/runtimeclass-gvisor.yaml`，默认保持 `runc`）；Git 语义验证的确定性失败结案为 `ErrResultInvalid` 并释放托管预留配额（PR #284）。宿主机运维 CLI（`cmd/codex-publish`、`cmd/codex-custody`）与 `tools/ops/sync-homelab-repos.sh` 负责受控分支 / Draft PR 发布、镜像与裸仓同步以及配额/不变量/Prometheus textfile 指标导出，并由 Prometheus + Alertmanager + Grafana（`deploy/monitoring`）采集与告警。参阅 [当前状态](CURRENT_STATE.md)、[D40 决策](design/controller-kanban-boundary-owner-decision-20261110.md) 与 [映射草案](design/hermes-controller-card-task-mapping.md)。
 
 ## 已取代的历史文档
 
@@ -63,7 +63,7 @@ Controller 决定**做什么**逻辑任务，模型路由器决定**由哪个**�
 
 ## 模型路由与认证边界
 
-每个尝试的路由在创建时解析并冻结在尝试记录中；在现行 D40 Controller（schema v26+）中，所有 `/v1` 路由均已强制要求 Bearer 主体令牌认证、主体任务归属校验及网关 TLS/速率限制（详见 [当前状态](CURRENT_STATE.md)）。宿主机防火墙与网络隔离仍作为纵深防御保留（见[安全说明](security.md)）。
+每个尝试的路由在创建时解析并冻结在尝试记录中；默认 `worker` 档位运行 `glm-5.3-flash`（`muse` 默认多轮上限 `32`），`worker-strong` 可路由至 `muse-ember-1.1`（`fixed_ember`）、`muse-spark-1.3-contributor`（`fixed_spark`）或 `gpt-6.3-astra`（`medium`）。宿主机只读工具链支持离线 `PUB_CACHE` 软链与 `FLUTTER_ROOT` 自动解析。仓库 `WORKFLOW.md` 通过 `ValidateBaseRef` 与 `--end-of-options` 防御 Git 选项注入（PR #283）。在现行 D40 Controller（schema v26+）中，所有 `/v1` 路由均已强制要求 Bearer 主体令牌认证、主体任务归属校验及网关 TLS/速率限制（详见 [当前状态](CURRENT_STATE.md)）。宿主机防火墙与网络隔离仍作为纵深防御保留（见[安全说明](security.md)）。
 
 ## 核心不变量
 
