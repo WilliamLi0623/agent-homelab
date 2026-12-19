@@ -73,9 +73,13 @@ EOF
 
 echo "=== Hermes LXC ${HERMES_CTID} ==="
 pct exec "$HERMES_CTID" -- bash -lc '
+set -euo pipefail
 for unit in $(systemctl list-unit-files "hermes*.service" "cloudflared-hermes.service" --no-legend | awk "{print \$1}" | sort -u); do
   printf "%s=%s\n" "${unit%.service}" "$(systemctl is-active "$unit" || true)"
 done
+if systemctl list-unit-files homelab-kanban-bridge.timer --no-legend | grep -q .; then
+  printf "homelab-kanban-bridge.timer=%s\n" "$(systemctl is-active homelab-kanban-bridge.timer)"
+fi
 '
 
 K3S_CHECK_CMD=$(cat <<'K3SEOF'
