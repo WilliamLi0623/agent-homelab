@@ -18,6 +18,7 @@ import (
 	"github.com/WilliamLi0623/agent-homelab/internal/domain"
 	"github.com/WilliamLi0623/agent-homelab/internal/orchestrator"
 	"github.com/WilliamLi0623/agent-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/workflowcontract"
 )
 
 var (
@@ -254,6 +255,9 @@ func (s *Server) CallTool(ctx context.Context, name string, arguments json.RawMe
 		}
 		if empty(input.Repository, input.BaseRef, input.Objective, input.IdempotencyKey) {
 			return nil, fmt.Errorf("%w: repository, base_ref, objective, and idempotency_key are required", ErrInvalidArguments)
+		}
+		if err := workflowcontract.ValidateBaseRef(input.BaseRef); err != nil {
+			return nil, fmt.Errorf("%w: invalid base_ref", ErrInvalidArguments)
 		}
 		task := domain.NewTask(newTaskID(), input.Repository, input.BaseRef, input.Objective, input.IdempotencyKey)
 		persisted, created, err := s.store.CreateTask(ctx, task)

@@ -161,4 +161,33 @@ describe("read-only console, handoff card, and custody diff preview", () => {
     fireEvent.click(screen.getByRole("button", { name: "Expand all" }));
     expect(Array.from(container.querySelectorAll("details.diff-file")).every((el) => (el as HTMLDetailsElement).open)).toBe(true);
   });
+
+  it("hides RetryHandoffCard and displays reconcile warning when an attempt is UNKNOWN", async () => {
+    const queue = installBrowserFakes();
+    const task = {
+      id: "task-ro-unk",
+      repository: "owner/repo",
+      base_ref: "main",
+      objective: "Failed run with UNKNOWN attempt",
+      execution_class: "dedicated-lxc",
+      state: "FAILED",
+      idempotency_key: "key-unk-1",
+    };
+    const attempt = { id: "att-unk", number: 1, model_profile: "worker", state: "UNKNOWN" };
+
+    render(<App />);
+    await flush();
+    queue.reply("GET", "/ui/api/status", { controller: "ok", tasks: 1, intake_paused: false, read_only: true });
+    queue.reply("GET", "/ui/api/tasks", { tasks: [task] });
+    await flush();
+    queue.reply("GET", "/ui/api/tasks/task-ro-unk", { task });
+    queue.reply("GET", "/ui/api/tasks/task-ro-unk/attempts", { attempts: [attempt] });
+    queue.reply("GET", "/ui/api/tasks/task-ro-unk/messages", { messages: [] });
+    queue.reply("GET", "/ui/api/tasks/task-ro-unk/events", { events: [] });
+    await flush();
+
+    expect(document.body.textContent).toContain("reconcile on the Controller before retrying");
+    expect(document.body.textContent).not.toContain("Failure & retry handoff");
+    expect(document.body.textContent).not.toContain("key-unk-1-retry-1");
+  });
 });

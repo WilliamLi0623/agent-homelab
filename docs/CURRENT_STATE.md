@@ -1,5 +1,14 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-12-19 (Mythos 5.2 P1 security fix: `base_ref` validation & `ReadFromBareRepo` hardening, PR #281 UI re-verification, PR #282 & `BoPoMoFo` PR #31)
+
+- **P1 security fix (`workflowcontract`, `api`, `mcp`)**:
+  Hardened `workflowcontract.ReadFromBareRepo` against Git `show` option injection (`--output=...`) via `base_ref` by adding `workflowcontract.ValidateBaseRef`, enforcing it at `POST /v1/tasks` and MCP `submit_task`, resolving refs to verified hex commit OIDs with `git rev-parse --verify --end-of-options <ref>^{commit}`, and reading `WORKFLOW.md` with `git show --end-of-options <sha>:WORKFLOW.md`. Read-only audit of `<controller-guest>` confirmed zero suspicious `tasks.base_ref` rows and zero stray `*:WORKFLOW.md` files.
+- **UI re-verification & `UNKNOWN` negative-path coverage**:
+  Mythos 5.2 live browser re-verification of PR #281 (`c7c4f2d`) confirmed single `/diff` fetch, zero SSE on terminal tasks, `Cache-Control`/`Permissions-Policy`/`COOP` headers, sticky desktop split-pane, keyboard navigation, and `RetryHandoffCard` rendering; added UI regression test proving `UNKNOWN` attempts suppress `RetryHandoffCard`.
+- **Completed test PR landings**:
+  Merged signed cherry-pick PR #282 (`c05f869`, superseding unsigned zero-key worker PR #277 under `required_signatures`) and published/merged `WilliamLi0623/BoPoMoFo` PR #31 (`aff3c58`) from `task-2761d35115c60d4146ce2d63a907320b`.
+
 ## Checkpoint: 2026-12-18 (Mythos 5.2 absorptions completed: optional gVisor `RuntimeClass` & Hermes failure/review Kanban retry loop)
 
 - **Optional `gVisor` (`runsc`) `RuntimeClass` manifest & VM validation (`deploy/k3s/runtimeclass-gvisor.yaml`)**:

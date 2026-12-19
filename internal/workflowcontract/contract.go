@@ -205,17 +205,76 @@ func Resolve(repository string, explicitCmd []string, explicitProfile string, co
 	return out, nil
 }
 
+// ValidateBaseRef enforces a narrow, safe Git ref / commit-OID syntax before
+// any ref is stored or passed to Git CLI invocations.
+func ValidateBaseRef(ref string) error {
+	if ref == "" || len(ref) > 256 || strings.TrimSpace(ref) != ref {
+		return fmt.Errorf("%w: invalid base_ref", ErrInvalidContract)
+	}
+	if strings.HasPrefix(ref, "-") || strings.HasPrefix(ref, "/") || strings.HasSuffix(ref, "/") {
+		return fmt.Errorf("%w: invalid base_ref", ErrInvalidContract)
+	}
+	for _, bad := range []string{"//", "..", ":", "\\", "~", "^", "?", "*", "[", "@{"} {
+		if strings.Contains(ref, bad) {
+			return fmt.Errorf("%w: invalid base_ref", ErrInvalidContract)
+		}
+	}
+	for i := 0; i < len(ref); i++ {
+		if ref[i] <= 0x20 || ref[i] == 0x7f {
+			return fmt.Errorf("%w: invalid base_ref", ErrInvalidContract)
+		}
+	}
+	for _, seg := range strings.Split(ref, "/") {
+		if seg == "" || strings.HasPrefix(seg, "-") || strings.HasPrefix(seg, ".") {
+			return fmt.Errorf("%w: invalid base_ref", ErrInvalidContract)
+		}
+	}
+	return nil
+}
+
+func isHexOID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 // ReadFromBareRepo reads WORKFLOW.md strictly from a pinned bare Git mirror on
-// the Controller host using `git show <ref>:WORKFLOW.md`. Absent files return
-// (nil, false, nil); oversized files fail closed.
+// the Controller host. It validates ref, resolves it to a fixed commit OID
+// with `--end-of-options`, and reads `<oid>:WORKFLOW.md` with `--end-of-options`.
+// Absent files return (nil, false, nil); oversized files fail closed.
 func ReadFromBareRepo(ctx context.Context, gitBinary, repoDir, ref string) ([]byte, bool, error) {
 	if strings.TrimSpace(gitBinary) == "" || strings.TrimSpace(repoDir) == "" || strings.TrimSpace(ref) == "" {
 		return nil, false, errors.New("git binary, repoDir, and ref are required")
 	}
+	if err := ValidateBaseRef(ref); err != nil {
+		return nil, false, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, gitBinary, "-C", repoDir, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "show", ref+":WORKFLOW.md")
-	cmd.Env = []string{"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"}
+	gitEnv := []string{"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"}
+
+	revCmd := exec.CommandContext(ctx, gitBinary, "-C", repoDir, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+	revCmd.Env = gitEnv
+	var revOut, revErr bytes.Buffer
+	revCmd.Stdout = &limitedWriter{buf: &revOut, max: 128}
+	revCmd.Stderr = &limitedWriter{buf: &revErr, max: 2048}
+	if err := revCmd.Run(); err != nil {
+		return nil, false, fmt.Errorf("resolve pinned WORKFLOW.md ref: %w", err)
+	}
+	sha := strings.TrimSpace(revOut.String())
+	if !isHexOID(sha) {
+		return nil, false, fmt.Errorf("%w: resolved base_ref is not a valid commit OID", ErrInvalidContract)
+	}
+
+	cmd := exec.CommandContext(ctx, gitBinary, "-C", repoDir, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "show", "--end-of-options", sha+":WORKFLOW.md")
+	cmd.Env = gitEnv
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &limitedWriter{buf: &stdout, max: MaxContractBytes + 1}
 	cmd.Stderr = &limitedWriter{buf: &stderr, max: 2048}
