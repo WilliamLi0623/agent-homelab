@@ -3,12 +3,13 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 type Store struct {
@@ -31,10 +32,7 @@ func OpenWithCapacityConfig(path string, config CapacityConfig) (*Store, error) 
 	// transaction that reads before it writes takes the writer lock first and
 	// waits (busy_timeout) for an independent writer instead of failing with
 	// SQLITE_BUSY on lock upgrade. Read-only transactions stay deferred.
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout%3d5000&_pragma=foreign_keys%3d1&_txlock=immediate")
-	if err != nil {
-		return nil, fmt.Errorf("open sqlite database: %w", err)
-	}
+	db := sql.OpenDB(poolConnector{dsn: path + "?_pragma=busy_timeout%3d5000&_pragma=foreign_keys%3d1&_txlock=immediate"})
 	reserved, err := normalizeReservedVMIDs(config.ReservedVMIDs)
 	if err != nil {
 		_ = db.Close()
@@ -42,12 +40,98 @@ func OpenWithCapacityConfig(path string, config CapacityConfig) (*Store, error) 
 	}
 	store := &Store{db: db, reservedVMIDs: reserved}
 	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(0)
+	// Keep the one connection between calls: opening a connection parses the
+	// whole schema. poolConn.IsValid decides whether it may be reused.
+	db.SetMaxIdleConns(1)
 	if err := store.migrate(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return store, nil
+}
+
+// poolConnector opens SQLite connections that database/sql may keep idle.
+type poolConnector struct {
+	dsn string
+}
+
+func (c poolConnector) Connect(context.Context) (driver.Conn, error) {
+	conn, err := c.Driver().Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	inner, ok := conn.(sqliteConn)
+	if !ok {
+		_ = conn.Close()
+		return nil, errors.New("sqlite driver connection lacks a required interface")
+	}
+	return &poolConn{sqliteConn: inner}, nil
+}
+
+func (poolConnector) Driver() driver.Driver { return &sqlite.Driver{} }
+
+type sqliteConn interface {
+	driver.Conn
+	driver.ConnBeginTx
+	driver.ConnPrepareContext
+	driver.ExecerContext
+	driver.QueryerContext
+	driver.Pinger
+	driver.SessionResetter
+	driver.Validator
+}
+
+// poolConn refuses to return to the pool when it could carry state into an
+// unrelated call: an open transaction, or a pending interrupt. database/sql
+// serializes all calls on one connection, so discard needs no lock.
+type poolConn struct {
+	sqliteConn
+	discard bool
+}
+
+// observe marks the connection when ctx ended by the time a statement
+// returned. The driver turns that cancellation into sqlite3_interrupt on
+// another goroutine, which can fire after the statement returned and would
+// then abort the next caller's statement.
+func (c *poolConn) observe(ctx context.Context) {
+	if ctx.Err() != nil {
+		c.discard = true
+	}
+}
+
+func (c *poolConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	defer c.observe(ctx)
+	return c.sqliteConn.ExecContext(ctx, query, args)
+}
+
+func (c *poolConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	defer c.observe(ctx)
+	return c.sqliteConn.QueryContext(ctx, query, args)
+}
+
+func (c *poolConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	defer c.observe(ctx)
+	return c.sqliteConn.BeginTx(ctx, opts)
+}
+
+// PrepareContext gives up reuse: a prepared statement runs with contexts this
+// wrapper does not see. The store itself prepares no statements.
+func (c *poolConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	c.discard = true
+	return c.sqliteConn.PrepareContext(ctx, query)
+}
+
+// IsValid runs each time database/sql takes the connection back. The
+// connection is reusable only when SQLite itself reports that no transaction
+// is active, which covers a failed COMMIT or ROLLBACK and a transaction that
+// was never finished. Any other answer closes the connection, and closing it
+// rolls back whatever was left open.
+func (c *poolConn) IsValid() bool {
+	if c.discard || !c.sqliteConn.IsValid() {
+		return false
+	}
+	_, err := c.sqliteConn.ExecContext(context.Background(), "ROLLBACK", nil)
+	return err != nil && strings.Contains(err.Error(), "no transaction is active")
 }
 
 func (s *Store) Close() error {
