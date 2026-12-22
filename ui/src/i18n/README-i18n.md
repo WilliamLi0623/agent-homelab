@@ -12,7 +12,7 @@ directory holds a small typed layer.
 | `types.ts` | Catalogue, placeholder and `Message` types. |
 | `translate.ts` | `createTranslator` (placeholders, `Intl.PluralRules`) and `createFormatters` (`Intl` dates, numbers, relative times). |
 | `locales.ts` | Supported locales, native names, browser-language matching, guarded `localStorage`. |
-| `context.tsx` | `I18nProvider` and `useI18n()`; sets `<html lang>` and the localised `document.title`. |
+| `context.tsx` | `I18nProvider` and `useI18n()`; sets `<html lang>` and the localised `document.title`. `usePageTitle(message)` overrides the provider's `titleKey` while the calling component is mounted. |
 | `LanguageSwitcher.tsx` | The header `<select>`. |
 | `GLOSSARY.md` | One term per concept and locale, plus style rules. |
 
@@ -42,6 +42,8 @@ bare `zh` select `zh-CN`; `zh-Hant*`, `zh-TW`, `zh-HK` and `zh-MO` select
 
 Do not translate identifiers, codes, refs, SHAs or text that comes from the
 Controller. Show a translated label next to the raw code (see `StateBadge`).
+The one exception is a list row: `StateBadge variant="row"` shows the label
+without the code, and the task view that the row opens shows both.
 
 ## Add a locale
 

@@ -69,6 +69,14 @@ or event text that comes from the Controller.
 | request (HTTP/API request) | request | 请求 | 要求 | リクエスト | 요청 |
 | loading | loading | 加载中 | 載入中 | 読み込み中 | 불러오는 중 |
 | language | language | 语言 | 語言 | 言語 | 언어 |
+| custody (the Controller's own store of a finished change) | custody | 托管 | 託管 | カストディ | 커스터디 |
+| reconcile (settle an unknown outcome by reading the platform's record) | reconcile | 对账 | 對帳 | 照合 | 대조 확인 |
+| check (ask again about the same request; not a retry) | check | 核对 | 核對 | 確認 | 확인 |
+| verdict (the card with the state and the next step; UI term, not shown as a word) | current state and next step | 当前状态与下一步 | 目前狀態與下一步 | 現在の状態と次の手順 | 현재 상태와 다음 단계 |
+| draft (text not sent yet) | draft | 草稿 | 草稿 | 下書き | 초안 |
+| refresh (read the data again, in place) | refresh | 刷新 | 重新整理 | 更新 | 새로 고침 |
+| try again (repeat a failed read; starting work again is retry) | try again | 再试一次 | 再試一次 | もう一度読み込む | 다시 불러오기 |
+| reload (the page or the conversation) | reload | 重新加载 | 重新載入 | 再読み込み | 새로 고침 (페이지) / 다시 불러오기 (대화) |
 
 ### State labels
 
@@ -83,6 +91,11 @@ state list.
 | in progress (count of all active task states) | In progress | 进行中 | 進行中 | 進行中 | 진행 중 |
 | running (one state) | Running | 运行中 | 執行中 | 実行中 | 실행 중 |
 | blocked (task cannot proceed; not a ban) | Blocked | 已受阻 | 已受阻 | 進行不可 | 진행 불가 |
+| needs attention (a task the operator should look at) | Needs attention | 需要关注 | 需要注意 | 要対応 | 확인 필요 |
+| unknown (an outcome that nobody has read back) | Unknown | 未知 | 不明 | 不明 | 알 수 없음 |
+| not confirmed (a request without an answer; not the same as unknown or pending) | Not confirmed | 未确认 | 未確認 | 未確認 | 확인되지 않음 (칩: 미확인) |
+| live / not live (page data; opposites shown in one place) | Live / Not live | 实时连接 / 非实时 | 即時連線 / 非即時 | リアルタイム / 非リアルタイム | 실시간 / 실시간 아님 |
+| stale (data from an earlier read) | Data from {time} | 数据截至 {time} | 資料截至 {time} | {time} 時点のデータ | 데이터 기준 시각: {time} |
 | pending (waiting to be processed) | Pending | 待处理 | 待處理 | 処理待ち | 대기 중 |
 | queued | Queued | 排队中 | 已排入佇列 | キュー待ち | 대기열에 있음 |
 | dispatched | Dispatched | 已派发 | 已分派 | ディスパッチ済み | 배정됨 |
