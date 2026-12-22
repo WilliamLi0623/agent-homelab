@@ -1,6 +1,6 @@
 # Self-hosted task UI
 
-> **Live read-only console baseline (2026-12-19):** On the maintainer homelab, `codex-task-ui-bff` runs with `TASK_UI_READ_ONLY=true` (`403 read_only_mode` on mutating routes) behind Cloudflare Access, serving `ui/dist` with zero third-party UI runtime dependencies and strict CSP (`style-src 'self'`). Current features (PRs #274, #281) include multi-repo/state/search filtering, `#task=` hash deep-linking, 5-locale UI (`en`, `zh-CN`, `zh-TW`, `ja`, `ko`), keyboard navigation (`/` search, `j`/`k`/Arrow selection, `Esc`), sticky desktop split-pane, file-collapsible diff with file-jump chips and Expand/Collapse All, published PR links, read-only `RetryHandoffCard` (suppressed on `UNKNOWN`), single `/diff` fetch and zero SSE on terminal tasks, and `Permissions-Policy` / `Cross-Origin-Opener-Policy` / `Cache-Control` response headers.
+> **Live read-only console baseline (2026-12-19):** On the maintainer homelab, `codex-task-ui-bff` runs with `TASK_UI_READ_ONLY=true` (`403 read_only_mode` on mutating routes) behind Cloudflare Access, serving `ui/dist` with zero third-party UI runtime dependencies and strict CSP (`style-src 'self'`). Current features (PRs #274, #281) include multi-repo/state/search filtering, `#task=` hash deep-linking, 5-locale UI (`en`, `zh-CN`, `zh-TW`, `ja`, `ko`), keyboard navigation (`/` search, `j`/`k` selection, Arrow keys inside the task list, `Esc`), sticky desktop split-pane, file-collapsible diff with file-jump chips and Expand/Collapse All, published PR links, read-only `RetryHandoffCard` (suppressed on `UNKNOWN`), single `/diff` fetch and zero SSE on terminal tasks, and `Permissions-Policy` / `Cross-Origin-Opener-Policy` / `Cache-Control` response headers.
 
 > **Status: frozen Controller UI integration.** Superseded by the
 > [D40 architecture](../architecture.md) and [current state](../CURRENT_STATE.md).
@@ -36,9 +36,11 @@ forwards exactly these Controller routes (`cmd/task-ui-bff/main.go:134-165`):
 Dispatch, completion, recovery and every `/internal/v1` route are not
 forwarded. The BFF limits request bodies to 1 MiB, replaces an upstream
 non-2xx body with a generic message (the status code is kept), forwards
-`Last-Event-ID` and the query string, and refuses the wildcard listen addresses
-`0.0.0.0`, `::` and `*` (a specific non-wildcard address is accepted, so keep it
-on a private interface; `validatePrivateAddress`, `cmd/task-ui-bff/main.go:88-98`).
+`Last-Event-ID` and the query string, and refuses every spelling of a wildcard
+listen address: an empty host, `0.0.0.0`, `::`, `*` and any other form that
+parses to an unspecified address
+(a specific non-wildcard address is accepted, so keep it on a private
+interface; `validatePrivateAddress` in `cmd/task-ui-bff/main.go`).
 
 ## Build and local development
 
