@@ -59,6 +59,32 @@ first GET establishes a process-local HttpOnly/SameSite=Strict cookie. The
 cookie becomes invalid when the service exits; no API key or local auth token
 is entered into the page.
 
+## What the page does
+
+- **Location.** `#session=<id>` opens one session and `#view=new` the
+  new-session form, so a reload returns to the same place. An id that the
+  service does not know is reported; no other session is opened instead.
+- **Streams.** The page follows the open session and up to three others in which
+  a turn is running. The service allows one event stream per session: a second
+  tab shows "Not live" and tries again after 2, 4, 8 and 16 seconds, then every
+  30 seconds. Only this read is ever repeated by itself.
+- **Sending.** Answers 400, 401, 403, 404 and 413 mean that nothing was sent, and
+  the text returns to the box. Any other failure leaves the outcome unknown:
+  sending is locked until the conversation was reloaded and you confirm that you
+  checked it. After a failed turn start the service refuses every later turn of
+  that session; start a new session then.
+- **Approvals.** One request at a time stands above the message box. Buttons
+  ignore a press in the first 600 ms. Allowing a request that names no command,
+  or any file change, takes two presses. An answer that got no reply can only be
+  repeated, not changed. After a 409 do not assume that the answer was applied.
+- **Reload.** For recovery in the same tab, `sessionStorage` holds the id of the
+  running turn and, per pending request, its id, its kind and the offered
+  decisions. It holds no command, directory, reason, file path, conversation
+  text or draft. A restored request therefore comes back without its details.
+  Drafts are lost on a reload.
+- **Route status.** The page shows the quota reading and the kind of route. It
+  names no model for the next session, because the service picks it.
+
 ## Stop and rollback
 
 Press `Ctrl+C` in the terminal running `go run`. The HTTP server shuts down and
