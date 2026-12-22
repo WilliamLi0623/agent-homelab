@@ -306,6 +306,16 @@ func (r *KubernetesRuntime) cleanupWithin(ctx context.Context, interval time.Dur
 		return ErrWorkerControl
 	}
 	jobPath := r.path("apis/batch/v1/namespaces/" + url.PathEscape(r.config.Namespace) + "/jobs/" + url.PathEscape(id))
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	nextPoll := func() error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			return nil
+		}
+	}
 	var job kJob
 	err := r.exchange(ctx, http.MethodGet, jobPath, nil, &job, true)
 	jobUID := originalUID
@@ -317,9 +327,20 @@ func (r *KubernetesRuntime) cleanupWithin(ctx context.Context, interval time.Dur
 		if err != nil && !isNotFound(err) {
 			return err
 		}
-		// Validate all dependent Pods before the first foreground deletion.
-		if _, err := r.controlledCleanupPods(ctx, *pin, route); err != nil {
-			return err
+		// Validate all dependent Pods before the first foreground deletion. A
+		// pinned Pod that vanished between the two reads is observed again:
+		// nothing is deleted on that snapshot.
+		for {
+			_, err := r.controlledCleanupPods(ctx, *pin, route)
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, errPinnedPodUnlisted) {
+				return err
+			}
+			if err := nextPoll(); err != nil {
+				return err
+			}
 		}
 	}
 	if err == nil {
@@ -343,8 +364,6 @@ func (r *KubernetesRuntime) cleanupWithin(ctx context.Context, interval time.Dur
 		return err
 	}
 
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
 	selector := url.QueryEscape("job-name=" + id + ",task_id=" + taskID + ",attempt_id=" + attemptID)
 	// Each Pod UID is deleted once under this intent; a Pod that stays listed
 	// after an accepted DELETE is terminating and is only polled.
@@ -369,6 +388,14 @@ func (r *KubernetesRuntime) cleanupWithin(ctx context.Context, interval time.Dur
 			pods, podsErr = r.controlledCleanupPods(ctx, *pin, route)
 		} else {
 			podsErr = r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &pods, true)
+		}
+		if errors.Is(podsErr, errPinnedPodUnlisted) {
+			// Not proof of absence: only a later snapshot in which the pinned
+			// GET is NotFound too can complete the cleanup.
+			if err := nextPoll(); err != nil {
+				return err
+			}
+			continue
 		}
 		if podsErr != nil {
 			return podsErr
@@ -420,10 +447,8 @@ func (r *KubernetesRuntime) cleanupWithin(ctx context.Context, interval time.Dur
 		if isNotFound(jobErr) && len(pods.Items) == 0 {
 			return nil
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
+		if err := nextPoll(); err != nil {
+			return err
 		}
 	}
 }

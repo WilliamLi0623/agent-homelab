@@ -746,6 +746,14 @@ func (r *KubernetesRuntime) validateCleanupPod(pod kPod, in store.ExecutionInput
 	return ErrWorkerControl
 }
 
+// errPinnedPodUnlisted reports a pinned Pod that its GET returned, with the
+// exact pinned identity, but that the complete list read after it does not
+// contain. The two reads are separate snapshots, so a Pod that finishes
+// terminating between them looks like this. It proves neither presence nor
+// absence: a caller may only observe again, and otherwise refuses it like
+// every other ErrWorkerControl.
+var errPinnedPodUnlisted = fmt.Errorf("%w: pinned Pod is not in the Pod list", ErrWorkerControl)
+
 func (r *KubernetesRuntime) controlledCleanupPods(ctx context.Context, in store.ExecutionInput, route map[string]string) (kPodList, error) {
 	var pods kPodList
 	if !validCleanupPin(in) {
@@ -783,6 +791,9 @@ func (r *KubernetesRuntime) controlledCleanupPods(ctx context.Context, in store.
 		if err := r.validateCleanupPod(pod, in, route); err != nil {
 			return pods, err
 		}
+	}
+	if pinnedPresent && len(pods.Items) == 0 {
+		return pods, errPinnedPodUnlisted
 	}
 	if in.PodName != "" && ((pinnedPresent && len(pods.Items) != 1) || (!pinnedPresent && len(pods.Items) != 0)) {
 		return pods, ErrWorkerControl
