@@ -21,6 +21,16 @@ interface TaskDetailProps {
 const terminalTaskStates = new Set(["SUCCEEDED", "FAILED", "BLOCKED", "CANCELLED"]);
 const terminalAttemptStates = new Set(["COMPLETED", "PROVIDER_FAILED", "EXECUTION_FAILED", "VALIDATION_FAILED", "CANCELLED"]);
 const EVENT_REFRESH_DEBOUNCE_MS = 300;
+const REFRESH_RETRY_MS = 5_000;
+const finalTaskEvent = /^task\.(succeeded|failed|blocked|cancelled|legacy_closed)$/i;
+
+// The event that ended the task, unless a later retry made it active again.
+function finalEventID(events: TaskEvent[]): string | undefined {
+  for (let i = events.length - 1; i >= 0 && events[i].type !== "task.retry_requested"; i--) {
+    if (finalTaskEvent.test(events[i].type)) return events[i].id;
+  }
+  return undefined;
+}
 
 export function formatHistoricalAttemptProfile(profile: string): string {
   return profile;
@@ -143,6 +153,15 @@ export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: 
   const shownGeneration = useRef(0);
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const seenEventIDs = useRef<Set<string>>(new Set());
+  const lastEventID = useRef("");
+  const shownState = useRef<string | undefined>(undefined);
+  // Set only while the stream is open or reconnecting.
+  const subscription = useRef<{ close(): void } | undefined>(undefined);
+  const streamFailed = useRef(false);
+  // The final event for which an active-looking task was already read again,
+  // and whether that second read is still due.
+  const recheckedFinalEventID = useRef<string | undefined>(undefined);
+  const recheckDue = useRef(false);
   const loadedDiffAttemptID = useRef<string | undefined>(undefined);
 
   const latestAttempt = useMemo(() => attempts.reduce<TaskAttempt | undefined>((latest, attempt) => !latest || attempt.number > latest.number ? attempt : latest, undefined), [attempts]);
@@ -168,6 +187,7 @@ export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: 
 
   function showTask(requestedID: string, nextTask: Task, generation: number | undefined): boolean {
     if (nextTask.id !== requestedID || !stillCurrent(requestedID, generation)) return false;
+    shownState.current = nextTask.state;
     setTask(nextTask);
     onTaskChanged(nextTask);
     return true;
@@ -185,6 +205,9 @@ export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: 
     for (const item of nextEvents) {
       seenEventIDs.current.add(item.id);
     }
+    // A list read before the newest streamed event must not move the cursor back.
+    const newestEvent = nextEvents[nextEvents.length - 1];
+    if (newestEvent && (!lastEventID.current || nextEvents.some((item) => item.id === lastEventID.current))) lastEventID.current = newestEvent.id;
     setAttempts(nextAttempts);
     setMessages(nextMessages);
     setEvents(nextEvents);
@@ -220,14 +243,119 @@ export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: 
       setDiffError(undefined);
       setDiffLoading(false);
     }
+    recheckDue.current = false;
+    if (!terminalTaskStates.has(nextTask.state)) {
+      if (!streamFailed.current) openStream(requestedID);
+      // The four reads are not one snapshot. An active task whose history holds
+      // its final event was read too early, and a stream that starts after that
+      // event stays silent, so the task is read again, once per final event.
+      const finalID = finalEventID(nextEvents);
+      if (finalID && finalID !== recheckedFinalEventID.current) {
+        recheckedFinalEventID.current = finalID;
+        recheckDue.current = true;
+        scheduleRefresh(requestedID);
+      }
+    } else {
+      const wasOpen = closeStream(requestedID);
+      // The opposite case: if the history does not hold the event of the
+      // final state, load once more to pick up the rest.
+      if (wasOpen && !finalEventID(nextEvents)) scheduleRefresh(requestedID);
+    }
     return nextTask;
+  }
+
+  function isShown(requestedID: string): boolean {
+    return mounted.current && requestedID === currentTaskID.current;
+  }
+
+  function scheduleRefresh(requestedID: string, delay = EVENT_REFRESH_DEBOUNCE_MS) {
+    if (!isShown(requestedID)) return;
+    if (refreshTimer.current !== undefined) clearTimeout(refreshTimer.current);
+    refreshTimer.current = setTimeout(() => {
+      refreshTimer.current = undefined;
+      if (!isShown(requestedID)) return;
+      void refresh(requestedID).catch((cause: unknown) => {
+        // With the stream ended, or silent behind the final event, nothing else
+        // would update an active task, so the check is repeated until the task
+        // can be read again or no longer exists.
+        if (cause instanceof ControllerError && cause.errorClass === "not-found") return;
+        const streamEnded = !subscription.current && !streamFailed.current;
+        const stranded = (streamEnded || recheckDue.current) && !terminalTaskStates.has(shownState.current ?? "");
+        if (stranded && refreshTimer.current === undefined) scheduleRefresh(requestedID, REFRESH_RETRY_MS);
+      });
+    }, delay);
+  }
+
+  function closeStream(requestedID: string): boolean {
+    if (!isShown(requestedID)) return false;
+    const wasOpen = subscription.current !== undefined;
+    subscription.current?.close();
+    subscription.current = undefined;
+    setStreamStatus("ended");
+    setSessionExpired(false);
+    return wasOpen;
+  }
+
+  // Follows the shown task from the last seen event. Does nothing while a
+  // subscription is open, and never touches the notice, the draft or the diff.
+  function openStream(requestedID: string) {
+    if (!isShown(requestedID) || subscription.current) return;
+    let reconnectStreak = 0;
+    streamFailed.current = false;
+    subscription.current = subscribeToTaskEvents(requestedID, {
+      onEvent(event) {
+        if (!isShown(requestedID)) return;
+        if (event.id) lastEventID.current = event.id;
+        if (seenEventIDs.current.has(event.id)) return;
+        seenEventIDs.current.add(event.id);
+        setEvents((current) => current.some((item) => item.id === event.id) ? current : [...current, event]);
+        scheduleRefresh(requestedID);
+      },
+      onStatus(status) {
+        if (!isShown(requestedID)) return;
+        setStreamStatus(status);
+        if (status === "failed") {
+          subscription.current = undefined;
+          streamFailed.current = true;
+          return;
+        }
+        if (status === "live" || status === "ended") {
+          reconnectStreak = 0;
+          setSessionExpired(false);
+          if (status === "ended") {
+            // Confirm the end: a refresh that shows an active task resubscribes.
+            subscription.current = undefined;
+            scheduleRefresh(requestedID);
+          }
+          return;
+        }
+        if (status === "reconnecting") {
+          reconnectStreak += 1;
+          if (reconnectStreak >= 3) {
+            void getUIStatus()
+              .then(() => undefined)
+              .catch((cause: unknown) => {
+                if (isShown(requestedID) && subscription.current && cause instanceof ControllerError && cause.errorClass === "access-session") {
+                  setSessionExpired(true);
+                }
+              });
+          }
+        }
+      },
+      onError() {
+        if (isShown(requestedID)) setError(new ControllerError(0, "error.events.malformed"));
+      },
+    }, undefined, lastEventID.current);
   }
 
   useEffect(() => {
     let active = true;
-    let reconnectStreak = 0;
-    let subscription: { close(): void } | undefined;
     seenEventIDs.current = new Set();
+    lastEventID.current = "";
+    shownState.current = undefined;
+    streamFailed.current = false;
+    recheckedFinalEventID.current = undefined;
+    recheckDue.current = false;
     loadedDiffAttemptID.current = undefined;
     setLoading(true);
     setError(undefined);
@@ -236,51 +364,8 @@ export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: 
     setStreamStatus("connecting");
     setSessionExpired(false);
 
+    // A successful refresh also opens the event stream of an active task.
     void refresh(taskID)
-      .then((initialTask) => {
-        if (!active) return;
-        if (initialTask && terminalTaskStates.has(initialTask.state)) {
-          setStreamStatus("ended");
-          return;
-        }
-        subscription = subscribeToTaskEvents(taskID, {
-          onEvent(event) {
-            if (!active) return;
-            if (seenEventIDs.current.has(event.id)) return;
-            seenEventIDs.current.add(event.id);
-            setEvents((current) => current.some((item) => item.id === event.id) ? current : [...current, event]);
-            if (refreshTimer.current !== undefined) clearTimeout(refreshTimer.current);
-            refreshTimer.current = setTimeout(() => {
-              refreshTimer.current = undefined;
-              if (active) void refresh(taskID).catch(() => undefined);
-            }, EVENT_REFRESH_DEBOUNCE_MS);
-          },
-          onStatus(status) {
-            if (!active) return;
-            setStreamStatus(status);
-            if (status === "live" || status === "ended") {
-              reconnectStreak = 0;
-              setSessionExpired(false);
-              return;
-            }
-            if (status === "reconnecting") {
-              reconnectStreak += 1;
-              if (reconnectStreak >= 3) {
-                void getUIStatus()
-                  .then(() => undefined)
-                  .catch((cause: unknown) => {
-                    if (active && cause instanceof ControllerError && cause.errorClass === "access-session") {
-                      setSessionExpired(true);
-                    }
-                  });
-              }
-            }
-          },
-          onError() {
-            if (active) setError(new ControllerError(0, "error.events.malformed"));
-          },
-        });
-      })
       .catch((cause: unknown) => {
         if (active) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "error.task.loadDetail"));
       })
@@ -292,7 +377,8 @@ export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: 
         clearTimeout(refreshTimer.current);
         refreshTimer.current = undefined;
       }
-      subscription?.close();
+      subscription.current?.close();
+      subscription.current = undefined;
     };
   }, [taskID]);
 
@@ -327,6 +413,7 @@ export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: 
       const result = await retryTask(target.id);
       if (!showTask(target.id, result.task, claim(target.id))) return;
       setNotice({ key: "detail.retryCreated" });
+      if (!terminalTaskStates.has(result.task.state)) openStream(target.id);
     } catch (cause: unknown) {
       if (target.id === currentTaskID.current) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "error.task.operationFailed"));
       return;
@@ -369,6 +456,7 @@ export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: 
       if (!showTask(target.id, result.task, claim(target.id))) return;
       setAttempts((current) => [...current, result.attempt]);
       setNotice({ key: "detail.attemptCreated", params: { number: result.attempt.number } });
+      if (!terminalTaskStates.has(result.task.state)) openStream(target.id);
     } catch (cause: unknown) {
       if (target.id === currentTaskID.current) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "error.task.attemptStartFailed"));
     } finally {

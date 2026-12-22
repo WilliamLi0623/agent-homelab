@@ -69,18 +69,51 @@ describe("task event subscription", () => {
     expect(source.closed).toBe(true);
   });
 
-  it("closes and reports ended status after lowercase or uppercase terminal events", () => {
+  it("reports a terminal event but ends only when the connection then closes, without reconnecting", () => {
+    vi.useFakeTimers();
     for (const type of ["task.succeeded", "task.SUCCEEDED", "task.FAILED", "attempt.COMPLETED"]) {
       const source = new FakeSource("/ui/api/tasks/task-1/events/stream");
+      const factory = vi.fn(() => source);
       const terminal = vi.fn();
       const statuses: StreamStatus[] = [];
-      subscribeToTaskEvents("task-1", { onEvent: vi.fn(), onTerminal: terminal, onStatus: (s) => statuses.push(s) }, () => source);
+      subscribeToTaskEvents("task-1", { onEvent: vi.fn(), onTerminal: terminal, onStatus: (s) => statuses.push(s) }, factory);
 
       source.emit(type, JSON.stringify({ id: `event-${type}`, type, created_at: "now" }));
       expect(terminal).toHaveBeenCalledOnce();
+      expect(source.closed).toBe(false);
+      expect(statuses).toEqual(["connecting"]);
+
+      source.onerror?.();
+      vi.advanceTimersByTime(10_000);
       expect(source.closed).toBe(true);
+      expect(factory).toHaveBeenCalledTimes(1);
       expect(statuses).toEqual(["connecting", "ended"]);
     }
+  });
+
+  it("keeps listening past a terminal event of an earlier attempt and reconnects when the task went on", () => {
+    vi.useFakeTimers();
+    const first = new FakeSource("first");
+    const second = new FakeSource("second");
+    const factory = vi.fn((_url: string) => second).mockImplementationOnce(() => first);
+    const seen: string[] = [];
+    const statuses: StreamStatus[] = [];
+    subscribeToTaskEvents("task-1", { onEvent: (event) => seen.push(event.type), onStatus: (s) => statuses.push(s) }, factory);
+
+    for (const [id, type] of [["e1", "task.failed"], ["e2", "task.retry_requested"], ["e3", "attempt.RUNNING"]]) {
+      first.emit(type, JSON.stringify({ id, type, created_at: "now" }));
+    }
+    expect(seen).toEqual(["task.failed", "task.retry_requested", "attempt.RUNNING"]);
+    first.onerror?.();
+    vi.advanceTimersByTime(250);
+    expect(factory).toHaveBeenLastCalledWith("/ui/api/tasks/task-1/events/stream?after=e3");
+    expect(statuses).toEqual(["connecting", "reconnecting", "connecting"]);
+  });
+
+  it("starts from the given cursor", () => {
+    const factory = vi.fn((url: string) => new FakeSource(url));
+    subscribeToTaskEvents("task-1", { onEvent: vi.fn() }, factory, "event 7").close();
+    expect(factory).toHaveBeenCalledWith("/ui/api/tasks/task-1/events/stream?after=event%207");
   });
 
   it("stops reconnecting and reports failed status on controller.error", () => {

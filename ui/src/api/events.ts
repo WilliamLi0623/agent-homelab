@@ -70,8 +70,13 @@ export const knownEventNames: readonly string[] = Array.from(
   ]),
 );
 
-export function subscribeToTaskEvents(taskID: string, handlers: TaskEventHandlers, factory: EventSourceFactory = (url) => new EventSource(url) as unknown as EventSourceLike): TaskEventSubscription {
-  let cursor = "";
+// A terminal event does not end the subscription by itself: a retried task's
+// history holds the terminal events of its earlier attempts. The Controller
+// closes the stream when the task is terminal, so a connection that ends right
+// after a terminal event is the normal end; any other end is reconnected.
+export function subscribeToTaskEvents(taskID: string, handlers: TaskEventHandlers, factory: EventSourceFactory = (url) => new EventSource(url) as unknown as EventSourceLike, after = ""): TaskEventSubscription {
+  let cursor = after;
+  let lastWasTerminal = false;
   let closed = false;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let reconnectDelay = 250;
@@ -94,12 +99,9 @@ export function subscribeToTaskEvents(taskID: string, handlers: TaskEventHandler
     const nextID = event.id || raw.lastEventId || "";
     if (nextID && nextID === cursor) return;
     if (nextID) cursor = nextID;
+    lastWasTerminal = terminalEvents.has(event.type);
     handlers.onEvent(event);
-    if (terminalEvents.has(event.type)) {
-      handlers.onTerminal?.(event);
-      handlers.onStatus?.("ended");
-      close();
-    }
+    if (lastWasTerminal) handlers.onTerminal?.(event);
   }
 
   function handleControllerError() {
@@ -120,6 +122,11 @@ export function subscribeToTaskEvents(taskID: string, handlers: TaskEventHandler
     };
     source.onerror = () => {
       if (closed) return;
+      if (lastWasTerminal) {
+        close();
+        handlers.onStatus?.("ended");
+        return;
+      }
       source?.close();
       handlers.onStatus?.("reconnecting");
       reconnectTimer = setTimeout(() => {

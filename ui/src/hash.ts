@@ -9,6 +9,17 @@ export interface HashState {
 
 const VALID_STATES = new Set<string>(["all", "active", "attention", "done"]);
 
+const STATE_KEYS = ["task", "repo", "state", "q"];
+
+// True for an empty hash and for one that carries console state; false for a
+// plain in-page anchor such as #main-content.
+export function isStateHash(hash: string): boolean {
+  const cleaned = hash.startsWith("#") ? hash.slice(1) : hash;
+  if (!cleaned) return true;
+  const params = new URLSearchParams(cleaned);
+  return cleaned.includes("=") && STATE_KEYS.some((key) => params.has(key));
+}
+
 export function parseHash(hash: string): HashState {
   const cleaned = hash.startsWith("#") ? hash.slice(1) : hash;
   if (!cleaned || !cleaned.includes("=")) return {};

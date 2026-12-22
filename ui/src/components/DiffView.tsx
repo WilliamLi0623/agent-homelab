@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type MouseEvent } from "react";
+import { flushSync } from "react-dom";
 import { useI18n } from "../i18n/context";
 import { parseUnifiedDiff } from "./diff";
 
@@ -36,6 +37,16 @@ export default function DiffView({ diff }: { diff: string }) {
     });
   }
 
+  // The location hash holds the console state, so a jump scrolls and moves
+  // focus itself instead of following the anchor.
+  function jumpToFile(event: MouseEvent, index: number) {
+    event.preventDefault();
+    flushSync(() => setFileOpen(index, true));
+    const target = document.getElementById(`diff-file-${index}`);
+    target?.scrollIntoView?.();
+    target?.querySelector("summary")?.focus({ preventScroll: true });
+  }
+
   return (
     <div className="diff-view">
       <div className="diff-view-header">
@@ -57,7 +68,7 @@ export default function DiffView({ diff }: { diff: string }) {
               key={`jump-${file.path}-${index}`}
               className="diff-jump-link mono"
               href={`#diff-file-${index}`}
-              onClick={() => setFileOpen(index, true)}
+              onClick={(event) => jumpToFile(event, index)}
             >
               {file.path}
             </a>

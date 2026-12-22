@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatHash, parseHash } from "./hash";
+import { formatHash, isStateHash, parseHash } from "./hash";
 
 describe("URL hash state", () => {
   it("round-trips task, repo, state, and search query with special characters", () => {
@@ -21,5 +21,10 @@ describe("URL hash state", () => {
     expect(parseHash("#tasks")).toEqual({});
     expect(parseHash("#new-task")).toEqual({});
     expect(parseHash("")).toEqual({});
+  });
+
+  it("tells console state apart from plain in-page anchors", () => {
+    for (const hash of ["", "#", "#task=t-1", "#repo=owner%2Frepo&q=x", "#state=active"]) expect(isStateHash(hash)).toBe(true);
+    for (const hash of ["#main-content", "#diff-file-0", "#tasks", "#section=2"]) expect(isStateHash(hash)).toBe(false);
   });
 });

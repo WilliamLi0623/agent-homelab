@@ -1,9 +1,9 @@
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ControllerError, createTask, getUIStatus, listTasks } from "./api/controller";
 import type { Task } from "./types";
 import TaskDetail from "./components/TaskDetail";
 import StateBadge from "./components/StateBadge";
-import { formatHash, parseHash, type TaskFilterState } from "./hash";
+import { formatHash, isStateHash, parseHash, type TaskFilterState } from "./hash";
 import { I18nProvider, useI18n } from "./i18n/context";
 import LanguageSwitcher from "./i18n/LanguageSwitcher";
 import type { Message } from "./i18n/types";
@@ -44,6 +44,11 @@ function matchesStateGroup(state: string, group: TaskFilterState): boolean {
   return true;
 }
 
+function ErrorNotice({ error }: { error: ControllerError }) {
+  const { t } = useI18n();
+  return <div className="notice notice-error" role="alert"><strong>{t("console.error.heading")}</strong><span>{t.message({ key: error.messageKey })}</span>{error.status > 0 && <code className="notice-code">{`${error.status} ${error.errorClass}`}</code>}</div>;
+}
+
 function TaskConsole() {
   const { t, format } = useI18n();
   const initialHash = useRef(parseHash(typeof window !== "undefined" ? window.location.hash : "")).current;
@@ -53,6 +58,8 @@ function TaskConsole() {
   const [stateFilter, setStateFilter] = useState<TaskFilterState>(initialHash.state ?? "all");
   const [searchQuery, setSearchQuery] = useState(initialHash.q ?? "");
   const [loading, setLoading] = useState(true);
+  // Kept apart from the submission error: a successful poll clears only this one.
+  const [listError, setListError] = useState<ControllerError>();
   const [error, setError] = useState<ControllerError>();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [form, setForm] = useState(initialForm);
@@ -63,6 +70,7 @@ function TaskConsole() {
   const [toolchains, setToolchains] = useState<string[]>([]);
   const submission = useRef<SubmissionIntent | undefined>(undefined);
   const hasLoadedTasks = useRef(false);
+  const stateHash = useRef("");
   const searchInputRef = useRef<HTMLInputElement>(null);
   const taskRowRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
 
@@ -71,6 +79,7 @@ function TaskConsole() {
       .then((next) => {
         const ordered = next.slice().reverse();
         hasLoadedTasks.current = true;
+        setListError(undefined);
         setTasks(ordered);
         setSelectedID((current) => {
           if (current && ordered.some((item) => item.id === current)) return current;
@@ -92,7 +101,7 @@ function TaskConsole() {
       .catch(() => undefined);
     loadTaskList(true)
       .catch((cause: unknown) => {
-        if (active) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "error.task.loadList"));
+        if (active) setListError(cause instanceof ControllerError ? cause : new ControllerError(0, "error.task.loadList"));
       })
       .finally(() => active && setLoading(false));
 
@@ -108,6 +117,12 @@ function TaskConsole() {
     }
 
     function handleHashChange() {
+      if (!isStateHash(window.location.hash)) {
+        // A plain anchor is not console state. Put the state back in the URL so
+        // a reload keeps the selected task.
+        if (stateHash.current) window.history.replaceState(null, "", stateHash.current);
+        return;
+      }
       const parsed = parseHash(window.location.hash);
       setRepoFilter(parsed.repo ?? "");
       setStateFilter(parsed.state ?? "all");
@@ -133,6 +148,7 @@ function TaskConsole() {
       state: stateFilter,
       q: searchQuery || undefined,
     });
+    stateHash.current = nextHash;
     if (window.location.hash !== nextHash) {
       const target = nextHash || `${window.location.pathname}${window.location.search}`;
       window.history.replaceState(null, "", target);
@@ -169,6 +185,15 @@ function TaskConsole() {
   function scrollToSection(id: string) {
     setMobileNavOpen(false);
     document.getElementById(id)?.scrollIntoView?.({ behavior: "smooth" });
+  }
+
+  // The location hash holds the console state, so the skip link moves focus
+  // itself instead of following the anchor.
+  function skipToContent(event: MouseEvent) {
+    event.preventDefault();
+    const main = document.getElementById("main-content");
+    main?.scrollIntoView?.();
+    main?.focus({ preventScroll: true });
   }
 
   const repositories = useMemo(
@@ -212,7 +237,10 @@ function TaskConsole() {
         searchInputRef.current?.select();
         return;
       }
-      if ((event.key === "j" || event.key === "ArrowDown" || event.key === "k" || event.key === "ArrowUp") && visibleTasks.length > 0) {
+      // The arrow keys scroll everywhere except inside the task list.
+      const arrow = event.key === "ArrowDown" || event.key === "ArrowUp";
+      if (arrow && !(event.target instanceof Element && event.target.closest(".task-list"))) return;
+      if ((arrow || event.key === "j" || event.key === "k") && visibleTasks.length > 0) {
         event.preventDefault();
         const delta = event.key === "j" || event.key === "ArrowDown" ? 1 : -1;
         const currentIndex = visibleTasks.findIndex((task) => task.id === selectedID);
@@ -222,6 +250,7 @@ function TaskConsole() {
           setSelectedID(nextTask.id);
           const button = taskRowRefs.current.get(nextTask.id);
           button?.scrollIntoView?.({ block: "nearest" });
+          if (arrow || document.activeElement?.closest(".task-list")) button?.focus({ preventScroll: true });
         }
       }
     }
@@ -232,7 +261,7 @@ function TaskConsole() {
 
   return (
     <div className="app-shell">
-      <a className="skip-link" href="#main-content">{t("common.skipToContent")}</a>
+      <a className="skip-link" href="#main-content" onClick={skipToContent}>{t("common.skipToContent")}</a>
       <header className="topbar">
         <div className="brand"><span className="brand-mark" aria-hidden="true" /> <span>{t("console.brand")}</span></div>
         <button type="button" className="menu-button" aria-expanded={mobileNavOpen} aria-controls="main-nav" onClick={() => setMobileNavOpen((open) => !open)}>{t("console.menu")}</button>
@@ -258,7 +287,8 @@ function TaskConsole() {
 
         {readOnly === true && <div className="notice notice-info" role="status">{t("console.readOnly.banner")}</div>}
 
-        {error && <div className="notice notice-error" role="alert"><strong>{t("console.error.heading")}</strong><span>{t.message({ key: error.messageKey })}</span>{error.status > 0 && <code className="notice-code">{`${error.status} ${error.errorClass}`}</code>}</div>}
+        {listError && <ErrorNotice error={listError} />}
+        {error && <ErrorNotice error={error} />}
         {createdMessage && <div className="notice notice-success" role="status">{t.message(createdMessage)}</div>}
 
         <section className="metric-row" aria-label={t("console.summary.label")}>
