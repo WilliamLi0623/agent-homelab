@@ -1106,6 +1106,9 @@ func (s *Server) streamEvents(writer http.ResponseWriter, request *http.Request)
 	}
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
+	// Send the headers now: an idle stream writes nothing until the first
+	// heartbeat, and the client counts as connected only once it sees them.
+	flusher.Flush()
 	for {
 		events, err := s.store.ListTaskEventsAfter(request.Context(), request.PathValue("id"), after)
 		if errors.Is(err, store.ErrTaskEventCursorNotFound) {
@@ -1122,7 +1125,17 @@ func (s *Server) streamEvents(writer http.ResponseWriter, request *http.Request)
 			}
 			lastPing = time.Now()
 			after = event.ID
-			if isTerminalEvent(event.Type) {
+		}
+		// A retried task keeps the terminal events of its earlier attempts, so
+		// a terminal event ends the stream only when it is the newest one and
+		// the task itself is terminal now.
+		if len(events) > 0 && isTerminalEvent(events[len(events)-1].Type) {
+			task, err := s.store.GetTask(request.Context(), request.PathValue("id"))
+			if err != nil {
+				writeSSEError(writer, "load task state failed")
+				return
+			}
+			if isTerminalTaskState(task.State) {
 				return
 			}
 		}
@@ -1165,6 +1178,15 @@ func isTerminalEvent(eventType string) bool {
 	case "task.succeeded", "task.failed", "task.blocked", "task.cancelled",
 		"task.SUCCEEDED", "task.FAILED", "task.BLOCKED", "task.CANCELLED",
 		"attempt.COMPLETED", "attempt.PROVIDER_FAILED", "attempt.EXECUTION_FAILED", "attempt.VALIDATION_FAILED", "attempt.CANCELLED":
+		return true
+	default:
+		return false
+	}
+}
+
+func isTerminalTaskState(state domain.TaskState) bool {
+	switch state {
+	case domain.TaskSucceeded, domain.TaskFailed, domain.TaskBlocked, domain.TaskCancelled:
 		return true
 	default:
 		return false

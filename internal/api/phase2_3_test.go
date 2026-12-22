@@ -185,19 +185,31 @@ func TestPhase2SSEHeartbeatAndUppercaseTerminal(t *testing.T) {
 	ts1 := httptest.NewServer(srv1)
 	defer ts1.Close()
 
-	streamCtx1, cancel1 := context.WithTimeout(ctx, 2*time.Second)
+	// The timeout only bounds a broken stream; the test never waits for it.
+	streamCtx1, cancel1 := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel1()
 	req1, _ := http.NewRequestWithContext(streamCtx1, http.MethodGet, ts1.URL+"/v1/tasks/"+task1.ID+"/events/stream", nil)
 	resp1, err := ts1.Client().Do(req1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	time.AfterFunc(80*time.Millisecond, func() {
-		_, _ = db1.CancelTask(context.Background(), task1.ID)
-	})
+	defer resp1.Body.Close()
+	// Cancel only after the first heartbeat arrived, however long that takes.
 	var buf1 bytes.Buffer
-	_, _ = buf1.ReadFrom(resp1.Body)
-	resp1.Body.Close()
+	chunk := make([]byte, 512)
+	for !strings.Contains(buf1.String(), ": ping\n\n") {
+		n, err := resp1.Body.Read(chunk)
+		buf1.Write(chunk[:n])
+		if err != nil {
+			t.Fatalf("stream stopped before the first heartbeat (%v), got: %q", err, buf1.String())
+		}
+	}
+	if _, err := db1.CancelTask(ctx, task1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buf1.ReadFrom(resp1.Body); err != nil {
+		t.Fatalf("stream did not close cleanly after cancel: %v", err)
+	}
 	if !strings.Contains(buf1.String(), ": ping\n\n") {
 		t.Fatalf("expected SSE heartbeat ': ping', got: %q", buf1.String())
 	}
@@ -226,6 +238,9 @@ func TestPhase2SSEHeartbeatAndUppercaseTerminal(t *testing.T) {
 	if _, err := raw.Exec("INSERT INTO task_events(id, task_id, event_type, payload_json, created_at) VALUES ('ev-upper-1', ?, 'task.SUCCEEDED', '{}', ?)", task2.ID, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := raw.Exec("UPDATE tasks SET state = 'SUCCEEDED' WHERE id = ?", task2.ID); err != nil {
+		t.Fatal(err)
+	}
 	_ = raw.Close()
 
 	db2Reopened, err := store.Open(dbPath2)
@@ -236,7 +251,7 @@ func TestPhase2SSEHeartbeatAndUppercaseTerminal(t *testing.T) {
 	ts2 := httptest.NewServer(NewServer(db2Reopened))
 	defer ts2.Close()
 
-	streamCtx2, cancel2 := context.WithTimeout(ctx, 2*time.Second)
+	streamCtx2, cancel2 := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel2()
 	req2, _ := http.NewRequestWithContext(streamCtx2, http.MethodGet, ts2.URL+"/v1/tasks/"+task2.ID+"/events/stream", nil)
 	resp2, err := ts2.Client().Do(req2)
@@ -244,7 +259,9 @@ func TestPhase2SSEHeartbeatAndUppercaseTerminal(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf2 bytes.Buffer
-	_, _ = buf2.ReadFrom(resp2.Body)
+	if _, err := buf2.ReadFrom(resp2.Body); err != nil {
+		t.Fatalf("stream did not end on the uppercase terminal event: %v", err)
+	}
 	resp2.Body.Close()
 	if !strings.Contains(buf2.String(), "event: task.SUCCEEDED") {
 		t.Fatalf("expected uppercase terminal event task.SUCCEEDED, got: %q", buf2.String())
