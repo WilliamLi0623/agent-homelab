@@ -2,7 +2,8 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import TaskDetail, { resetPendingContinuations } from "./TaskDetail";
-import { FakeEventSource, installBrowserFakes, type FetchQueue } from "../test/harness";
+import { FakeEventSource, installBrowserFakes, jsonResponse, type FetchQueue, type HeldRequest } from "../test/harness";
+import { INITIAL_HEALTH, pageHealth, reduceHealth } from "../ui/health";
 
 let queue: FetchQueue;
 
@@ -16,6 +17,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   resetPendingContinuations();
+  sessionStorage.clear();
 });
 
 const base = { id: "task-s", repository: "owner/repo", base_ref: "main", objective: "Streamed task", execution_class: "worker" };
@@ -45,6 +47,22 @@ async function replyDetail(state: string, attempts: unknown[], events: unknown[]
   await flush();
 }
 
+// One stream event reads the task and its attempts, and nothing else.
+async function replyCore(state: string, attempts: unknown[]) {
+  queue.reply("GET", path, { task: { ...base, state } });
+  queue.reply("GET", `${path}/attempts`, { attempts });
+  await flush();
+}
+
+// A catch-up also reads the messages and the events after the last known one.
+async function replyCatchUp(state: string, attempts: unknown[], after: string, events: unknown[]) {
+  queue.reply("GET", `${path}/messages`, { messages: [] });
+  queue.reply("GET", `${path}/events?after=${after}`, { events });
+  await replyCore(state, attempts);
+}
+
+const requested = (from: number) => queue.requests.slice(from).map((request) => `${request.method} ${request.url.replace(path, "")}`);
+
 async function show(state: string, attempts: unknown[], events: unknown[]) {
   render(<TaskDetail taskID={base.id} onTaskChanged={() => undefined} />);
   await flush();
@@ -67,22 +85,21 @@ describe("live stream of a retried task", () => {
     await flush();
     queue.reply("POST", `${path}/retry`, { task: { ...base, state: "PLANNED" } }, 201);
     await flush();
-    const retried = [...failedHistory, event("e3", "task.retry_requested")];
-    await replyDetail("PLANNED", [attempt(1, "EXECUTION_FAILED")], retried);
+    await replyCatchUp("PLANNED", [attempt(1, "EXECUTION_FAILED")], "e2", [event("e3", "task.retry_requested")]);
     expect(sources().map((source) => source.url)).toEqual([`${path}/events/stream?after=e2`]);
     expect(screen.getByRole("status").textContent).toContain("etry");
 
     act(() => sources()[0].emit("attempt.RUNNING", event("e4", "attempt.RUNNING")));
-    expect(screen.getByText("attempt.RUNNING")).toBeTruthy();
+    expect(screen.getAllByText("attempt.RUNNING").length).toBeGreaterThan(0);
     await advance(300);
-    await replyDetail("RUNNING", [attempt(2, "RUNNING")], [...retried, event("e4", "attempt.RUNNING")]);
+    await replyCore("RUNNING", [attempt(2, "RUNNING")]);
     expect(sources()).toHaveLength(1);
     expect(screen.getByRole("status").textContent).toContain("etry");
 
     act(() => sources()[0].emit("task.FAILED", event("e5", "task.FAILED")));
     expect(sources()[0].closed).toBe(false);
     await advance(300);
-    await replyDetail("FAILED", [attempt(2, "EXECUTION_FAILED")], [...retried, event("e4", "attempt.RUNNING"), event("e5", "task.FAILED")]);
+    await replyCore("FAILED", [attempt(2, "EXECUTION_FAILED")]);
     expect(sources()[0].closed).toBe(true);
     expect(badge()).toContain("ended");
     await advance(60_000);
@@ -135,7 +152,7 @@ describe("live stream of a retried task", () => {
     for (const request of queue.requests.filter((item) => !item.settled)) request.reject(new TypeError("offline"));
     await flush();
     await advance(5_000);
-    await replyDetail("RUNNING", [attempt(2, "RUNNING")], [event("e1", "task.received"), event("e2", "attempt.CANCELLED")]);
+    await replyCatchUp("RUNNING", [attempt(2, "RUNNING")], "e2", []);
     expect(sources()).toHaveLength(2);
     expect(sources()[1].url).toBe(`${path}/events/stream?after=e2`);
     expect((screen.getByLabelText("Continue this attempt") as HTMLTextAreaElement).value).toBe("my draft");
@@ -145,10 +162,10 @@ describe("live stream of a retried task", () => {
     await show("RUNNING", [attempt(1, "RUNNING")], [event("e1", "task.received")]);
     act(() => sources()[0].emit("attempt.RUNNING", event("e2", "attempt.RUNNING")));
     await advance(300);
-    await replyDetail("FAILED", [attempt(1, "VALIDATING")], [event("e1", "task.received"), event("e2", "attempt.RUNNING")]);
+    await replyCore("FAILED", [attempt(1, "VALIDATING")]);
     expect(sources()[0].closed).toBe(true);
     await advance(300);
-    await replyDetail("FAILED", [attempt(1, "VALIDATION_FAILED")], [event("e1", "task.received"), event("e2", "attempt.RUNNING"), event("e3", "task.FAILED")]);
+    await replyCatchUp("FAILED", [attempt(1, "VALIDATION_FAILED")], "e2", [event("e3", "task.FAILED")]);
     expect(screen.getByText("task.FAILED")).toBeTruthy();
     await advance(60_000);
     expect(queue.pending("GET", path)).toHaveLength(0);
@@ -166,7 +183,7 @@ describe("live stream of a retried task", () => {
   ])("reads the task again when it is older than a history whose final event is %s", async (_name, history) => {
     await show("PUBLISHING", [attempt(1, "COMPLETED")], history);
     await advance(300);
-    await replyDetail("SUCCEEDED", [attempt(1, "COMPLETED")], history);
+    await replyCatchUp("SUCCEEDED", [attempt(1, "COMPLETED")], history[history.length - 1].id, []);
     expect(sources()).toHaveLength(1);
     expect(sources()[0].closed).toBe(true);
     expect(badge()).toContain("ended");
@@ -180,7 +197,7 @@ describe("live stream of a retried task", () => {
     for (const request of queue.requests.filter((item) => !item.settled)) request.reject(new TypeError("offline"));
     await flush();
     await advance(5_000);
-    await replyDetail("PUBLISHING", [attempt(1, "COMPLETED")], finished);
+    await replyCatchUp("PUBLISHING", [attempt(1, "COMPLETED")], "e2", []);
     await advance(60_000);
     expect(queue.pending("GET", path)).toHaveLength(0);
     expect(sources()).toHaveLength(1);
@@ -207,11 +224,12 @@ describe("live stream of a retried task", () => {
 
   it("closes the stream after a confirmed cancellation", async () => {
     await show("RUNNING", [attempt(1, "RUNNING")], [event("e1", "task.received")]);
-    fireEvent.click(screen.getByRole("button", { name: /cancel/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel attempt 1…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Yes, cancel attempt 1" }));
     await flush();
     queue.reply("POST", `${path}/cancellations`, { task: { ...base, state: "CANCELLED" }, cancellation: { id: "cancel-1", task_id: base.id, attempt_id: "attempt-1", outcome: "CANCELLED", state: "SETTLED", cleanup_state: "DONE" } });
     await flush();
-    await replyDetail("CANCELLED", [attempt(1, "CANCELLED")], [event("e1", "task.received"), event("e2", "task.cancelled")]);
+    await replyCatchUp("CANCELLED", [attempt(1, "CANCELLED")], "e1", [event("e2", "task.cancelled")]);
     expect(sources()).toHaveLength(1);
     expect(sources()[0].closed).toBe(true);
     expect(badge()).toContain("ended");
@@ -222,10 +240,14 @@ describe("live stream of a retried task", () => {
     act(() => sources()[0].emit("attempt.RUNNING", event("e2", "attempt.RUNNING")));
     act(() => sources()[0].emit("controller.error", event("", "controller.error")));
     await advance(300);
-    await replyDetail("RUNNING", [attempt(1, "RUNNING")], [event("e1", "task.received"), event("e2", "attempt.RUNNING")]);
+    await replyCore("RUNNING", [attempt(1, "RUNNING")]);
     await advance(60_000);
     expect(sources()).toHaveLength(1);
     expect(badge()).toContain("failed");
+    // Only the operator opens it again.
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    await flush();
+    expect(sources().map((source) => source.url)[1]).toBe(`${path}/events/stream?after=e2`);
   });
 
   it("reports an expired session while the stream keeps reconnecting", async () => {
@@ -246,5 +268,235 @@ describe("live stream of a retried task", () => {
     view.unmount();
     await replyDetail("RUNNING", [], []);
     expect(sources()).toHaveLength(0);
+  });
+});
+
+describe("what is read when", () => {
+  const history = [event("e1", "task.received")];
+  const header = () => document.querySelector(".task-detail__read")!.textContent;
+
+  it("reads the task and its attempts for one event, and nothing else", async () => {
+    await show("RUNNING", [attempt(1, "RUNNING")], history);
+    const before = queue.requests.length;
+    act(() => sources()[0].emit("attempt.RUNNING", event("e2", "attempt.RUNNING")));
+    await advance(300);
+    expect(requested(before)).toEqual(["GET ", "GET /attempts"]);
+    await replyCore("RUNNING", [attempt(1, "RUNNING")]);
+    await advance(60_000);
+    expect(requested(before)).toHaveLength(2);
+    expect(queue.requests.filter((request) => request.url === `${path}/events`)).toHaveLength(1);
+  });
+
+  it("also reads the messages for a message event", async () => {
+    await show("RUNNING", [attempt(1, "RUNNING")], history);
+    const before = queue.requests.length;
+    act(() => sources()[0].emit("task.message_received", event("e2", "task.message_received")));
+    await advance(300);
+    expect(requested(before)).toEqual(["GET ", "GET /attempts", "GET /messages"]);
+  });
+
+  it("refreshes within two seconds under a constant stream of events", async () => {
+    await show("RUNNING", [attempt(1, "RUNNING")], history);
+    const before = queue.requests.length;
+    for (let i = 0; i < 9; i++) {
+      act(() => sources()[0].emit("attempt.RUNNING", event(`n${i}`, "attempt.RUNNING")));
+      await advance(200);
+    }
+    expect(requested(before)).toHaveLength(0);
+    act(() => sources()[0].emit("attempt.RUNNING", event("n9", "attempt.RUNNING")));
+    await advance(200);
+    expect(requested(before)).toEqual(["GET ", "GET /attempts"]);
+  });
+
+  it("downloads the full history once when the Controller refuses the cursor, and keeps newer events", async () => {
+    const view = render(<TaskDetail taskID={base.id} refreshToken={1} onTaskChanged={() => undefined} />);
+    await flush();
+    await replyDetail("RUNNING", [attempt(1, "RUNNING")], history);
+    view.rerender(<TaskDetail taskID={base.id} refreshToken={2} onTaskChanged={() => undefined} />);
+    await flush();
+    queue.reply("GET", `${path}/events?after=e1`, { error: "bad cursor" }, 400);
+    await flush();
+    act(() => sources()[0].emit("attempt.RUNNING", event("e9", "attempt.RUNNING")));
+    queue.reply("GET", `${path}/events`, { events: [event("f1", "task.received"), event("f2", "attempt.STARTING")] });
+    await flush();
+    expect([...document.querySelectorAll(".timeline__event code")].map((node) => node.textContent)).toEqual(["attempt.RUNNING", "attempt.STARTING", "task.received"]);
+    expect(queue.pending("GET", `${path}/events`)).toHaveLength(0);
+    // The replaced list also replaces the refused cursor.
+    view.rerender(<TaskDetail taskID={base.id} refreshToken={3} onTaskChanged={() => undefined} />);
+    await flush();
+    expect(queue.pending("GET", `${path}/events?after=e9`)).toHaveLength(1);
+  });
+
+  it("paints the verdict when messages fail, and reads only that section again", async () => {
+    render(<TaskDetail taskID={base.id} onTaskChanged={() => undefined} />);
+    await flush();
+    queue.reply("GET", `${path}/messages`, { error: "down" }, 503);
+    queue.reply("GET", `${path}/events`, { events: failedHistory });
+    await replyCore("FAILED", [{ ...attempt(1, "EXECUTION_FAILED"), failure_code: "setup_failed" }]);
+    expect(screen.getByText("Why it stopped")).toBeTruthy();
+    expect(screen.getAllByText("This section could not be loaded.")).toHaveLength(1);
+    const before = queue.requests.length;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(requested(before)).toEqual(["GET /messages"]);
+    queue.reply("GET", `${path}/messages`, { messages: [{ id: "m1", role: "assistant", body: "hello", created_at: "2026-12-07T00:00:00Z" }] });
+    await flush();
+    expect(screen.queryByText("This section could not be loaded.")).toBeNull();
+    expect(screen.getByText("Agent")).toBeTruthy();
+  });
+
+  it("repeats a failed first event read and opens the stream only then", async () => {
+    render(<TaskDetail taskID={base.id} onTaskChanged={() => undefined} />);
+    await flush();
+    queue.reply("GET", `${path}/messages`, { messages: [] });
+    queue.reply("GET", `${path}/events`, { error: "down" }, 503);
+    await replyCore("RUNNING", [attempt(1, "RUNNING")]);
+    expect(sources()).toHaveLength(0);
+    await advance(5_000);
+    queue.reply("GET", `${path}/events`, { events: history });
+    await flush();
+    expect(sources().map((source) => source.url)).toEqual([`${path}/events/stream?after=e1`]);
+  });
+
+  it("catches up once per list state that differs from the shown one", async () => {
+    const panel = (listState?: string) => <TaskDetail taskID={base.id} listState={listState} onTaskChanged={() => undefined} />;
+    const view = render(panel("FAILED"));
+    await flush();
+    await replyDetail("FAILED", [attempt(1, "EXECUTION_FAILED")], failedHistory);
+    const before = queue.requests.length;
+    view.rerender(panel("PLANNED"));
+    await flush();
+    expect(requested(before)).toEqual(["GET ", "GET /attempts", "GET /messages", "GET /events?after=e2"]);
+    await replyCatchUp("FAILED", [attempt(1, "EXECUTION_FAILED")], "e2", []);
+    view.rerender(panel("PLANNED"));
+    await advance(60_000);
+    expect(requested(before)).toHaveLength(4);
+    view.rerender(panel("RUNNING"));
+    await flush();
+    expect(requested(before)).toHaveLength(8);
+    await replyCatchUp("RUNNING", [attempt(2, "RUNNING")], "e2", [event("e3", "task.retry_requested")]);
+    expect(sources()).toHaveLength(1);
+  });
+
+  it("catches up when the page is shown again after more than 15 seconds", async () => {
+    await show("FAILED", [attempt(1, "EXECUTION_FAILED")], failedHistory);
+    const before = queue.requests.length;
+    const visibility = vi.spyOn(document, "visibilityState", "get");
+    const turn = (state: DocumentVisibilityState) => act(() => { visibility.mockReturnValue(state); document.dispatchEvent(new Event("visibilitychange")); });
+    turn("hidden");
+    await advance(10_000);
+    turn("visible");
+    expect(requested(before)).toHaveLength(0);
+    turn("hidden");
+    await advance(16_000);
+    turn("visible");
+    expect(requested(before)).toHaveLength(4);
+    visibility.mockRestore();
+  });
+
+  it("says live only while the stream is live and the last read succeeded, and recovers by itself", async () => {
+    const onHealth = vi.fn();
+    render(<TaskDetail taskID={base.id} onHealth={onHealth} onTaskChanged={() => undefined} />);
+    await flush();
+    await replyDetail("RUNNING", [attempt(1, "RUNNING")], history);
+    expect(header()).toMatch(/^Not live/);
+    act(() => sources()[0].open());
+    expect(header()).toMatch(/^Live/);
+    act(() => sources()[0].emit("attempt.RUNNING", event("e2", "attempt.RUNNING")));
+    await advance(300);
+    for (const request of queue.requests.filter((item) => !item.settled)) request.reject(new TypeError("offline"));
+    await flush();
+    expect(header()).toMatch(/^Not live/);
+    // The chip of the open stream does not contradict the header.
+    expect(document.querySelector(".conn-state--live")).toBeNull();
+    expect(screen.getByRole("heading", { name: "Streamed task" })).toBeTruthy();
+    await advance(5_000);
+    await replyCatchUp("SUCCEEDED", [attempt(1, "RUNNING")], "e2", [event("e3", "task.SUCCEEDED")]);
+    expect(header()).toMatch(/^Final state/);
+    expect(onHealth.mock.calls.map(([item]) => `${item.source} ${item.type}`)).toEqual(["detail success", "detail failure", "detail success"]);
+  });
+
+  it("keeps the task on screen while it is loading, unreachable or missing, and never opens another", async () => {
+    const onShowList = vi.fn();
+    render(<TaskDetail taskID={base.id} seed={{ ...base, state: "RUNNING" }} onShowList={onShowList} onTaskChanged={() => undefined} />);
+    expect(screen.getByRole("heading", { name: "Streamed task" }).id).toBe("detail-title");
+    await flush();
+    for (const request of queue.requests.filter((item) => !item.settled)) request.reject(new TypeError("offline"));
+    await flush();
+    expect(screen.getByRole("alert").textContent).toContain("This task could not be loaded");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    act(() => document.getElementById("detail-title")!.focus());
+    await flush();
+    queue.reply("GET", path, { error: "no" }, 404);
+    await flush();
+    expect(screen.getByRole("heading", { name: "Task not found" }).id).toBe("detail-title");
+    expect(document.activeElement?.id).toBe("detail-title");
+    expect(document.body.textContent).toContain(base.id);
+    fireEvent.click(screen.getByRole("button", { name: "All tasks" }));
+    expect(onShowList).toHaveBeenCalledOnce();
+    const before = queue.requests.length;
+    await advance(60_000);
+    expect(requested(before)).toEqual([]);
+  });
+
+  it("reads an ended task again after one failed read, so that no outage outlives it", async () => {
+    let health = INITIAL_HEALTH;
+    render(<TaskDetail taskID={base.id} listState="FAILED" onHealth={(item) => { health = reduceHealth(health, item); }} onTaskChanged={() => undefined} />);
+    await flush();
+    await replyDetail("FAILED", [attempt(1, "EXECUTION_FAILED")], failedHistory);
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    await advance(20_000);
+    visibility.mockRestore();
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    for (const request of queue.requests.filter((item) => !item.settled)) request.reject(new TypeError("offline"));
+    await flush();
+    expect(pageHealth(health, Date.now()).kind).toBe("late");
+    await advance(5_000);
+    await replyCatchUp("FAILED", [attempt(1, "EXECUTION_FAILED")], "e2", []);
+    expect(pageHealth(health, Date.now() + 60_000).kind).toBe("ok");
+    await advance(60_000);
+    expect(queue.pending("GET", path)).toHaveLength(0);
+  });
+
+  it.each(["answers", "fails"])("checks the final event again when an older read %s after a newer one", async (end) => {
+    await show("PUBLISHING", [attempt(1, "COMPLETED")], [event("e1", "task.received")]);
+    act(() => sources()[0].emit("task.SUCCEEDED", event("e2", "task.SUCCEEDED")));
+    await advance(300);
+    act(() => sources()[0].emit("attempt.COMPLETED", event("e3", "attempt.COMPLETED")));
+    await advance(300);
+    const [olderTask, newerTask] = queue.pending("GET", path);
+    const [olderAttempts, newerAttempts] = queue.pending("GET", `${path}/attempts`);
+    const answer = (task: HeldRequest, attempts: HeldRequest) => {
+      task.resolve(jsonResponse({ task: { ...base, state: "PUBLISHING" } }));
+      attempts.resolve(jsonResponse({ attempts: [attempt(1, "COMPLETED")] }));
+    };
+    answer(newerTask, newerAttempts);
+    await flush();
+    if (end === "answers") answer(olderTask, olderAttempts);
+    else for (const request of [olderTask, olderAttempts]) request.reject(new TypeError("offline"));
+    await flush();
+    await advance(300);
+    await replyCatchUp("SUCCEEDED", [attempt(1, "COMPLETED")], "e3", []);
+    expect(header()).toMatch(/^Final state/);
+    expect(sources()[0].closed).toBe(true);
+  });
+
+  it("reads the diff once per attempt, and again after a failure when the task has moved on", async () => {
+    await show("PUBLISHING", [attempt(1, "COMPLETED")], history);
+    const diff = `${path}/attempts/attempt-1/diff`;
+    queue.reply("GET", diff, { error: "none" }, 404);
+    await flush();
+    expect(screen.getByText("Custody diff is unavailable for this attempt.")).toBeTruthy();
+    act(() => sources()[0].emit("task.PUBLISHING", event("e2", "task.PUBLISHING")));
+    await advance(300);
+    await replyCore("PUBLISHING", [attempt(1, "COMPLETED")]);
+    expect(queue.pending("GET", diff)).toHaveLength(0);
+    act(() => sources()[0].emit("task.SUCCEEDED", event("e3", "task.SUCCEEDED")));
+    await advance(300);
+    await replyCore("SUCCEEDED", [attempt(1, "COMPLETED")]);
+    queue.reply("GET", diff, { task_id: base.id, attempt_id: "attempt-1", custody_reference: "lc-1", branch: "", base_commit: "1".repeat(40), commit_sha: "2".repeat(40), stat: "", diff: "" });
+    await flush();
+    expect(document.body.textContent).toContain("lc-1");
+    expect(queue.requests.filter((request) => request.url === diff)).toHaveLength(2);
   });
 });

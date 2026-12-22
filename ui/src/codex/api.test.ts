@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { approveAction, createSession, getRoutingStatus, getSessionHistory, interruptTurn, listSessions, sendTurn, subscribeToSession } from "./api";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -110,5 +110,86 @@ describe("session API error classes (F4, F9)", () => {
     await expect(listSessions()).rejects.toMatchObject({ status: 413, messageKey: "error.tooLarge" });
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 503 })));
     await expect(listSessions()).rejects.toMatchObject({ status: 503, messageKey: "error.session.unavailable" });
+  });
+});
+
+describe("a stream the browser has given up", () => {
+  class Source {
+    static all: Source[] = [];
+    readyState = 0;
+    onopen: ((event: Event) => void) | null = null;
+    onerror: ((event: Event) => void) | null = null;
+    message?: (event: MessageEvent<string>) => void;
+    close = vi.fn();
+    constructor() { Source.all.push(this); }
+    addEventListener(_type: string, listener: (event: MessageEvent<string>) => void) { this.message = listener; }
+    giveUp() { this.readyState = 2; this.onerror?.(new Event("error")); }
+    open() { this.readyState = 1; this.onopen?.(new Event("open")); }
+  }
+  beforeEach(() => { vi.useFakeTimers(); Source.all = []; });
+  afterEach(() => vi.useRealTimers());
+
+  it("is opened again after 2, 4, 8, 16 and then every 30 seconds, and starts over after a success", () => {
+    const states: [string, number?][] = [];
+    const subscription = subscribeToSession("thread-1", () => undefined, () => new Source(), (state, retryAt) => states.push([state, retryAt === undefined ? undefined : retryAt - Date.now()]));
+    for (const seconds of [2, 4, 8, 16, 30, 30]) {
+      const count = Source.all.length;
+      Source.all.at(-1)!.giveUp();
+      expect(states.at(-1)).toEqual(["disconnected", seconds * 1_000]);
+      vi.advanceTimersByTime(seconds * 1_000 - 1);
+      expect(Source.all).toHaveLength(count);
+      vi.advanceTimersByTime(1);
+      expect(Source.all).toHaveLength(count + 1);
+    }
+    Source.all.at(-1)!.open();
+    expect(states.at(-1)?.[0]).toBe("connected");
+    Source.all.at(-1)!.giveUp();
+    expect(states.at(-1)).toEqual(["disconnected", 2_000]);
+    subscription.close();
+  });
+
+  it("opens no source after close, and one at once on reconnect", () => {
+    const subscription = subscribeToSession("thread-1", () => undefined, () => new Source());
+    Source.all[0].giveUp();
+    subscription.reconnect();
+    expect(Source.all).toHaveLength(2);
+    vi.advanceTimersByTime(60_000);
+    expect(Source.all).toHaveLength(2);
+    Source.all[1].giveUp();
+    subscription.close();
+    subscription.reconnect();
+    vi.advanceTimersByTime(60_000);
+    expect(Source.all).toHaveLength(2);
+  });
+});
+
+describe("approval notices", () => {
+  const receive = (value: Record<string, unknown>) => {
+    let listener: ((event: MessageEvent<string>) => void) | undefined;
+    const onNotice = vi.fn();
+    subscribeToSession("thread-1", onNotice, () => ({ addEventListener: (_type, added) => { listener = added; }, close: () => undefined, onerror: null, onopen: null }));
+    const approval = { id: "a", method: "item/permissions/requestApproval", threadId: "thread-1", turnId: "t", itemId: "i", ...value.approval as object };
+    listener!({ data: JSON.stringify({ type: "approval", thread_id: "thread-1", turn_id: "t", ...value, approval }) } as MessageEvent<string>);
+    return onNotice.mock.calls[0]?.[0] as unknown;
+  };
+
+  it.each([["null", null], ["absent", undefined], ["empty", []]])("reports an unsupported request whose decisions are %s", (_name, decisions) => {
+    expect(receive({ supported: false, approval: { decisions } })).toMatchObject({ type: "approval", supported: false, approval: { decisions: [] } });
+  });
+
+  it("drops a supported request that offers nothing the page can answer", () => {
+    expect(receive({ supported: true, approval: { decisions: null } })).toBeUndefined();
+    expect(receive({ supported: true, approval: { decisions: ["acceptForSession", "decline"] } })).toMatchObject({ approval: { decisions: ["decline"] } });
+  });
+});
+
+describe("a refused new session", () => {
+  it.each([
+    ["working directory must be an existing local directory", 400, "error.session.invalidCwd"],
+    ["prompt must be between 1 byte and 64 KiB", 400, "error.request"],
+    ["working directory must be an existing local directory", 502, "error.session.unavailable"],
+  ])("%s (%i) becomes %s", async (error, status, messageKey) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ error }), { status })));
+    await expect(createSession("C:/none", "hello")).rejects.toMatchObject({ status, messageKey });
   });
 });

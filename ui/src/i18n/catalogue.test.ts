@@ -95,9 +95,8 @@ describe("state labels that must not look alike", () => {
   // In a cancel dialog a bare "Cancel" is ambiguous, and in Japanese and Korean
   // dialogs it means "close": the safe button avoids the word, the other one
   // says what is cancelled.
-  it.each(SUPPORTED_LOCALES)("%s keeps the two cancel-dialog buttons apart", (locale) => {
+  it.each([["en", "cancel"], ["zh-CN", "取消"], ["zh-TW", "取消"], ["ja", "キャンセル"], ["ko", "취소"]] as const)("%s keeps the two cancel-dialog buttons apart", (locale, word) => {
     const t = createTranslator(locale);
-    const word = t("common.cancel").toLowerCase();
     for (const key of ["detail.cancel.keep", "detail.cancel.keepCold"] as const) expect(t(key).toLowerCase(), key).not.toContain(word);
     for (const label of [t("detail.cancel.confirm", { number: 2 }), t("detail.cancel.confirmCold")]) {
       expect(label.toLowerCase()).toContain(word);

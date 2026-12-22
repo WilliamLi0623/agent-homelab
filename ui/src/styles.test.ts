@@ -18,10 +18,6 @@ beforeAll(async () => {
   }
 });
 
-// Stylesheets from before the redesign that still hold literals and --session
-// tokens. The closing step empties this list.
-const PENDING = new Set(["codex/styles.css"]);
-
 type Scheme = "light" | "dark";
 const schemes: Scheme[] = ["light", "dark"];
 
@@ -129,12 +125,12 @@ const show = ({ sheet, property, value }: Declaration) => `${sheet}: ${property}
 describe("stylesheet conventions", () => {
   let all: Declaration[] = [];
   beforeAll(() => {
-    all = Object.keys(sheets).filter((sheet) => !PENDING.has(sheet)).flatMap(declarations);
+    all = Object.keys(sheets).flatMap(declarations);
   });
   const offenders = (test: (item: Declaration) => boolean) => all.filter(test).map(show);
 
   it("reads the stylesheets it is meant to check", () => {
-    expect(Object.keys(sheets)).toEqual(expect.arrayContaining(["styles.css", "codex/styles.css"]));
+    expect(Object.keys(sheets)).toEqual(expect.arrayContaining(["styles.css", "console.css", "components/detail.css", "components/diff.css", "codex/styles.css"]));
     expect(all.length).toBeGreaterThan(100);
   });
 
@@ -144,7 +140,7 @@ describe("stylesheet conventions", () => {
 
   it("uses only tokens that exist", () => {
     const base = sheets["styles.css"];
-    const missing = Object.entries(sheets).filter(([sheet]) => !PENDING.has(sheet)).flatMap(([sheet, css]) => [...css.matchAll(/var\((--[\w-]+)/g)].map((match) => match[1]).filter((name) => !base.includes(`${name}:`) && !css.includes(`${name}:`)).map((name) => `${sheet}: ${name}`));
+    const missing = Object.entries(sheets).flatMap(([sheet, css]) => [...css.matchAll(/var\((--[\w-]+)/g)].map((match) => match[1]).filter((name) => !base.includes(`${name}:`) && !css.includes(`${name}:`)).map((name) => `${sheet}: ${name}`));
     expect(missing).toEqual([]);
   });
 
@@ -154,13 +150,19 @@ describe("stylesheet conventions", () => {
     expect(/\n\.chip:where\(\[data-tone\]\) \{([^}]*)\}/.exec(css)?.[1]).toContain("var(--tone-fg)");
   });
 
-  // The closing step drops the last part of the sheet. Until then, layout and
-  // height rules for the old markup must not reach a class name that the new
-  // components use too: no selector may start with the bare class.
-  it("binds old rules for reused class names to the old markup", () => {
-    const selectors = [...sheets["styles.css"].matchAll(/([^{};]+)\{/g)].flatMap((match) => match[1].split(",")).map((selector) => selector.trim());
-    expect(selectors).toContain("button.task-row");
-    expect(selectors.filter((selector) => /^\.(?:task-list|task-row|task-row-main|message|diff-body)(?![\w-]|:not\()/.test(selector))).toEqual([]);
+  // Otherwise the look of the class would depend on the order of the imports.
+  it("marks a pressed chip by its shape as well, not by colour alone", () => {
+    expect(sheets["styles.css"]).toMatch(/\n\.chip\[aria-pressed="true"\] \{[^}]*box-shadow: inset 0 0 0 2px var\(--accent-dark\);/);
+  });
+
+  it("styles a class of the console in one of its stylesheets only", () => {
+    const owners = new Map<string, string[]>();
+    for (const sheet of ["console.css", "components/detail.css", "components/diff.css"]) {
+      const selectors = [...sheets[sheet].matchAll(/([^{};]+)\{/g)].flatMap((match) => match[1].split(",")).map((selector) => selector.trim());
+      for (const name of new Set(selectors.map((selector) => /^\.([\w-]+)$/.exec(selector)?.[1]))) if (name) owners.set(name, [...(owners.get(name) ?? []), sheet]);
+    }
+    expect([...owners].filter(([, found]) => found.length > 1)).toEqual([]);
+    expect(owners.size).toBeGreaterThan(50);
   });
 
   it("never dims text with opacity", () => {

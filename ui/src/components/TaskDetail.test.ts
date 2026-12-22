@@ -31,6 +31,14 @@ describe("cancellation status", () => {
   });
 });
 
+describe("cancellation notice", () => {
+  const cancellation = { attempt_id: "attempt-old", cleanup_state: "DONE" as const };
+  it("names the attempt by number once it is loaded, and by its raw id until then", () => {
+    expect(formatCancellationNotice(cancellation, false, [{ id: "attempt-old", number: 2 }])).toEqual({ key: "cancel.attempt.cleaned", params: { id: 2 } });
+    expect(formatCancellationNotice(cancellation, false, [{ id: "attempt-new", number: 3 }])).toEqual({ key: "cancel.attempt.cleaned", params: { id: "attempt-old" } });
+  });
+});
+
 describe("continuation retry identity", () => {
   it("reuses the same key after a lost reply and changes it for an explicit new draft or attempt", async () => {
     const fetchMock = vi.fn().mockRejectedValueOnce(new Error("reply lost")).mockResolvedValue(new Response(JSON.stringify({ id: "turn-one", task_id: "task-one", attempt_id: "attempt-one", state: "UNKNOWN" }), { status: 202 }));

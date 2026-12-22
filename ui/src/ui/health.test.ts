@@ -78,8 +78,8 @@ describe("asUIError", () => {
 
   it("treats anything else as an unknown outcome with the caller's text", () => {
     for (const cause of [new TypeError("Failed to fetch"), "text", undefined, { status: 400, messageKey: "error.request" }]) {
-      const error = asUIError(cause, "error.task.loadList");
-      expect(error).toEqual({ status: 0, messageKey: "error.task.loadList", errorClass: "unavailable" });
+      const error = asUIError(cause, "error.task.loadDetail");
+      expect(error).toEqual({ status: 0, messageKey: "error.task.loadDetail", errorClass: "unavailable" });
       expect(isUncertain(error)).toBe(true);
       expect(errorCode(error)).toBeUndefined();
     }

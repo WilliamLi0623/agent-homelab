@@ -17,6 +17,13 @@ async function flush() {
   });
 }
 
+// The form is its own view: "New task" in the top bar opens it.
+function openForm() {
+  fireEvent.click(screen.getByRole("button", { name: "New task" }));
+}
+
+const taskRows = () => screen.getAllByRole("link").filter((el) => el.classList.contains("task-row"));
+
 function fill(repository: string, objective: string) {
   fireEvent.change(screen.getByLabelText("Repository"), { target: { value: repository } });
   fireEvent.change(screen.getByLabelText("Objective"), { target: { value: objective } });
@@ -35,12 +42,13 @@ describe("new task submission identity (F5)", () => {
     queue.reply("GET", "/ui/api/tasks", { tasks: [] });
     await flush();
 
+    openForm();
     fill("owner/repo", "first objective");
     submit();
     await flush();
     queue.take("POST", "/ui/api/tasks").reject(new TypeError("Failed to fetch"));
     await flush();
-    expect(screen.getByRole("alert").textContent).toContain("outcome is unknown");
+    expect(document.activeElement?.textContent).toContain("outcome is unknown");
 
     submit();
     await flush();
@@ -52,6 +60,7 @@ describe("new task submission identity (F5)", () => {
     await flush();
 
     // A confirmed success ends the intent: the same content again is a new task.
+    openForm();
     fill("owner/repo", "first objective");
     submit();
     await flush();
@@ -72,7 +81,7 @@ describe("task console Phase 1 list, hash, polling, and filters", () => {
   const oldest = { id: "task-old", repository: "owner/alpha", base_ref: "main", objective: "Old task", execution_class: "worker", state: "SUCCEEDED" };
   const newest = { id: "task-new", repository: "owner/beta", base_ref: "main", objective: "New task", execution_class: "worker", state: "FAILED" };
 
-  it("shows newest tasks first, honors #task= deep links, and does not clobber hash on nav click", async () => {
+  it("shows newest tasks first, honors #task= deep links, and keeps the task in the hash when a control is used", async () => {
     window.history.replaceState(null, "", "#task=task-old");
     const queue = installBrowserFakes();
     render(<App />);
@@ -81,7 +90,7 @@ describe("task console Phase 1 list, hash, polling, and filters", () => {
     queue.reply("GET", "/ui/api/tasks", { tasks: [oldest, newest] });
     await flush();
 
-    const rows = screen.getAllByRole("button").filter((el) => el.classList.contains("task-row"));
+    const rows = taskRows();
     expect(rows.map((row) => row.textContent)).toEqual([
       expect.stringContaining("New task"),
       expect.stringContaining("Old task"),
@@ -89,8 +98,11 @@ describe("task console Phase 1 list, hash, polling, and filters", () => {
     expect(rows[1].getAttribute("aria-current")).toBe("true");
     expect(screen.getByText("Intake paused")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Tasks" }));
-    expect(window.location.hash).toContain("task=task-old");
+    // The old "Tasks" button is gone; what is left to press beside the list
+    // keeps the open task in the URL.
+    fireEvent.click(screen.getByRole("button", { name: /^Finished/ }));
+    await flush();
+    expect(window.location.hash).toBe("#task=task-old&state=done");
   });
 
   it("keeps write controls hidden when getUIStatus fails (fail-closed)", async () => {
@@ -101,8 +113,11 @@ describe("task console Phase 1 list, hash, polling, and filters", () => {
     queue.reply("GET", "/ui/api/tasks", { tasks: [oldest] });
     await flush();
 
+    expect(taskRows()).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "New task" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Submit task" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^(?:Cancel|Retry|Start|Send)/ })).toBeNull();
+    expect(screen.getByText("Read-only (not confirmed)")).toBeTruthy();
   });
 
   it("filters by repository, state group, and search query synced to URL hash", async () => {
@@ -115,9 +130,14 @@ describe("task console Phase 1 list, hash, polling, and filters", () => {
 
     fireEvent.change(screen.getByLabelText("Filter by repository"), { target: { value: "owner/beta" } });
     await flush();
-    expect(screen.queryByText("Old task")).toBeNull();
-    expect(screen.getByText("New task")).toBeTruthy();
+    expect(taskRows().map((row) => row.getAttribute("data-row"))).toEqual(["task-new"]);
     expect(window.location.hash).toContain("repo=owner%2Fbeta");
+    expect(screen.getByText("1 of 2 tasks")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Filter by repository"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Finished/ }));
+    await flush();
+    expect(taskRows().map((row) => row.getAttribute("data-row"))).toEqual(["task-old"]);
+    expect(window.location.hash).toContain("state=done");
 
     fireEvent.change(screen.getByLabelText("Search"), { target: { value: "nonexistent" } });
     await flush();
@@ -133,7 +153,7 @@ describe("task console Phase 1 list, hash, polling, and filters", () => {
     queue.reply("GET", "/ui/api/tasks", { tasks: [oldest, newest] });
     await flush();
 
-    fireEvent.click(screen.getByRole("button", { name: /Old task/ }));
+    fireEvent.click(screen.getByRole("link", { name: /Old task/ }));
     await flush();
 
     Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
@@ -150,7 +170,7 @@ describe("task console Phase 1 list, hash, polling, and filters", () => {
     await flush();
 
     expect(screen.getByText("Third task")).toBeTruthy();
-    const oldRow = screen.getByRole("button", { name: /Old task/ });
+    const oldRow = screen.getByRole("link", { name: /Old task/ });
     expect(oldRow.getAttribute("aria-current")).toBe("true");
   });
 
@@ -164,7 +184,7 @@ describe("task console Phase 1 list, hash, polling, and filters", () => {
 
     fireEvent.keyDown(window, { key: "j" });
     await flush();
-    const rows = screen.getAllByRole("button").filter((el) => el.classList.contains("task-row"));
+    const rows = taskRows();
     expect(rows[1].getAttribute("aria-current")).toBe("true");
 
     fireEvent.keyDown(window, { key: "k" });
@@ -173,6 +193,11 @@ describe("task console Phase 1 list, hash, polling, and filters", () => {
 
     fireEvent.keyDown(window, { key: "/" });
     expect(document.activeElement).toBe(screen.getByLabelText("Search"));
+
+    // No single-character shortcut acts while a field has focus.
+    fireEvent.keyDown(document.activeElement!, { key: "j" });
+    await flush();
+    expect(rows[0].getAttribute("aria-current")).toBe("true");
   });
 });
 
@@ -180,7 +205,7 @@ describe("console state is kept by anchors, scrolling keys and polls", () => {
   const first = { id: "task-1", repository: "owner/alpha", base_ref: "main", objective: "First task", execution_class: "worker", state: "SUCCEEDED" };
   const second = { id: "task-2", repository: "owner/alpha", base_ref: "main", objective: "Second task", execution_class: "worker", state: "FAILED" };
   const status = { controller: "ok", tasks: 2, intake_paused: false, read_only: true };
-  const row = (name: RegExp) => screen.getByRole("button", { name });
+  const row = (name: RegExp) => screen.getByRole("link", { name });
   const search = () => screen.getByLabelText("Search") as HTMLInputElement;
 
   async function open() {
@@ -223,7 +248,7 @@ describe("console state is kept by anchors, scrolling keys and polls", () => {
 
   it("leaves arrow keys alone outside the task list and moves selection and focus inside it", async () => {
     await open();
-    for (const target of [document.body, document.querySelector(".task-detail-panel")!, screen.getByRole("button", { name: "Tasks" })]) {
+    for (const target of [document.body, document.querySelector(".detail-pane")!, screen.getByRole("button", { name: /^All states/ })]) {
       for (const key of ["ArrowDown", "ArrowUp"]) expect(fireEvent.keyDown(target, { key })).toBe(true);
     }
     expect(row(/Second task/).getAttribute("aria-current")).toBe("true");
@@ -275,6 +300,7 @@ describe("console state is kept by anchors, scrolling keys and polls", () => {
     queue.reply("GET", "/ui/api/status", { ...status, read_only: false });
     queue.reply("GET", "/ui/api/tasks", { tasks: [] });
     await flush();
+    openForm();
     fill("owner/repo", "objective");
     submit();
     await flush();
@@ -284,6 +310,44 @@ describe("console state is kept by anchors, scrolling keys and polls", () => {
     await flush();
     queue.reply("GET", "/ui/api/tasks", { tasks: [] });
     await flush();
-    expect(screen.getByRole("alert").textContent).toContain("outcome is unknown");
+    expect(screen.getByText(/outcome is unknown/).closest(".notice")?.getAttribute("data-tone")).toBe("unknown");
+    expect((screen.getByLabelText("Objective") as HTMLTextAreaElement).value).toBe("objective");
+  });
+});
+
+describe("one way to sign in again", () => {
+  const expired = { error: "access_session_required" };
+  const rows = [
+    { id: "t-1", repository: "owner/repo", base_ref: "main", objective: "First", execution_class: "worker", state: "FAILED" },
+  ];
+  const reloads = () => screen.queryAllByRole("button", { name: "Reload page" });
+
+  it("shows one Reload button when the open task could not be read but the list could", async () => {
+    window.history.replaceState(null, "", "#task=t-1");
+    const queue = installBrowserFakes();
+    render(<App />);
+    await flush();
+    queue.reply("GET", "/ui/api/tasks", { tasks: rows });
+    await flush();
+    queue.reply("GET", "/ui/api/tasks/t-1", expired, 401);
+    await flush();
+    expect(screen.getByText("This task could not be loaded")).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Your sign-in expired" })).toBeTruthy();
+    expect(reloads()).toHaveLength(1);
+  });
+
+  it("shows one Reload button when neither the list nor the open task could be read", async () => {
+    window.history.replaceState(null, "", "#task=t-1");
+    const queue = installBrowserFakes();
+    render(<App />);
+    await flush();
+    queue.reply("GET", "/ui/api/tasks/t-1", expired, 401);
+    await flush();
+    expect(reloads()).toHaveLength(1);
+    queue.reply("GET", "/ui/api/tasks", expired, 401);
+    await flush();
+    expect(screen.getByText("This task could not be loaded")).toBeTruthy();
+    expect(screen.getByText("Tasks could not be loaded")).toBeTruthy();
+    expect(reloads()).toHaveLength(1);
   });
 });

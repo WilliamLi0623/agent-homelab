@@ -28,6 +28,8 @@ export interface TaskDetailProps {
   onHealth?(event: HealthEvent): void;
   // A POST answered intake-paused or read-only: read /status again.
   onModeChanged?(): void;
+  // The page already shows a Reload button for a lost sign-in: do not add one.
+  reloadOffered?: boolean;
   // "All tasks" of the not-found state.
   onShowList?(): void;
 }

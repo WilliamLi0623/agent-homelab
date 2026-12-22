@@ -20,11 +20,6 @@ const sources = import.meta.glob(["../**/*.ts", "../**/*.tsx"], { query: "?raw",
 const EXCLUDED = /(?:\.test\.tsx?|\.d\.ts|\/test\/harness\.ts|^\.\/(?:en|zh-CN|zh-TW|ja|ko|locales)\.ts)$/;
 
 const ALLOWED = new Set([
-  // Identifiers: provider · model · reasoning effort of a published route.
-  "OpenAI · gpt-6-luna · high",
-  "Spark · muse-spark-1.3-contributor · xhigh",
-  // An example path in a path field, not prose.
-  "C:\\\\src\\\\project",
   // Product name shown as the author of assistant messages.
   "Codex",
 ]);

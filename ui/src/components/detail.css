@@ -1,0 +1,73 @@
+/* The task view. Tokens and primitives come from styles.css. */
+.task-detail { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s3); min-inline-size: 0; color: var(--ink); }
+
+.task-detail__header { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: var(--s1); }
+.task-detail__title { display: grid; inline-size: 100%; min-inline-size: 0; font-size: var(--text-task); }
+.task-detail__title > * { font-size: inherit; }
+.task-detail__title > .btn { font-size: var(--text-ui); }
+.task-detail__meta { display: flex; flex-wrap: wrap; gap: 0 var(--s2); color: var(--muted); font-size: var(--text-ui); overflow-wrap: anywhere; }
+.task-detail__meta > * + *::before { content: "·"; margin-inline-end: var(--s2); }
+.task-detail__read { color: var(--muted); font-size: var(--text-ui); }
+.task-detail__missing { display: grid; justify-items: start; gap: var(--s3); }
+.task-detail__summary { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.task-detail__sections { display: grid; grid-template-columns: minmax(0, 1fr); }
+.task-detail__sections p { max-inline-size: 78ch; }
+
+/* The card carries its state in the edge; the text stays on the surface. */
+.verdict { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s3); border: 1px var(--tone-border) var(--tone-fg); border-radius: var(--radius); padding: var(--s3); background: var(--surface); font-size: var(--text-ui); }
+.verdict__head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 var(--s3); }
+.verdict__title { font-size: var(--text-body); }
+.verdict[data-kind="unknown"] > .verdict__title { font-size: var(--text-section); color: var(--tone-fg); }
+.verdict__attempt { color: var(--muted); }
+.verdict__line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); }
+.verdict__note { color: var(--muted); font-size: var(--text-meta); }
+
+.reasons { display: grid; gap: var(--s1); }
+.reasons__item { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--s2); }
+.reasons__item > .code { color: var(--state-bad-fg); user-select: all; }
+
+.copyable { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); min-inline-size: 0; max-inline-size: 100%; }
+.copyable > .code { min-inline-size: 0; }
+
+.task-actions, .continue-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s3); }
+.task-actions__row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.task-actions__row:empty { display: none; }
+.continue-form { margin-block-start: var(--s2); }
+
+.attempts, .conversation__list, .timeline__list { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; padding: 0; list-style: none; }
+.attempts__item { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s1); padding-block: var(--s3); font-size: var(--text-ui); }
+.attempts__item + .attempts__item, .timeline__event + .timeline__event { border-block-start: 1px solid var(--line); }
+.attempts__item:first-child { padding-block-start: 0; }
+.attempts__head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); }
+.attempts__item > .profile-badge { max-inline-size: 100%; }
+.attempts__route { color: var(--muted); }
+
+.conversation, .timeline, .custody { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: var(--s3); }
+.conversation > *, .timeline > *, .custody > * { max-inline-size: 100%; }
+.conversation > :is(ol, form, div), .timeline > ol, .custody > div { inline-size: 100%; }
+.conversation__list { gap: var(--s2); }
+.conversation__message { border-inline-start: 3px solid var(--line); padding: var(--s2) var(--s3); background: var(--well); font-size: var(--text-ui); }
+.conversation__message[data-role="user"] { border-inline-start-color: var(--accent); background: var(--selected); }
+.conversation__meta { display: flex; flex-wrap: wrap; gap: 0 var(--s2); font-size: var(--text-meta); }
+.conversation__message .user-text { margin-block-start: var(--s1); white-space: pre-wrap; }
+
+.timeline__event { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 var(--s3); padding-block: var(--s2); font-size: var(--text-ui); }
+.timeline__event > time { color: var(--muted); font-size: var(--text-meta); }
+
+.facts { display: grid; gap: var(--s2); margin: 0; font-size: var(--text-ui); }
+.facts__row { display: grid; gap: 0 var(--s3); min-inline-size: 0; }
+.facts__row > dt { color: var(--muted); font-size: var(--text-meta); }
+.facts__row > dd { min-inline-size: 0; margin: 0; overflow-wrap: anywhere; }
+
+.custody__facts { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s3); color: var(--muted); overflow-wrap: anywhere; }
+.custody__facts > * { min-inline-size: 0; }
+.custody__stat { margin: 0; white-space: pre; }
+
+@media (min-width: 30.0625em) {
+  .facts__row { grid-template-columns: minmax(7rem, 10rem) minmax(0, 1fr); align-items: baseline; }
+  .task-detail { gap: var(--s4); }
+  .verdict { padding: var(--s4); }
+}
+@media (forced-colors: active) {
+  .verdict { border-color: CanvasText; }
+}

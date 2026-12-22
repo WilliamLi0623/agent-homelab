@@ -23,12 +23,24 @@ export interface EventSourceLike {
   close(): void;
   onerror: ((event: Event) => void) | null;
   onopen: ((event: Event) => void) | null;
+  // 2 (closed): the browser has given up and will not reconnect.
+  readyState?: number;
 }
 
-export type SessionConnection = "connecting" | "connected" | "reconnecting";
+export type SessionConnection = "connecting" | "connected" | "reconnecting" | "disconnected";
+
+export interface SessionSubscription {
+  // Tries again now instead of at the announced time.
+  reconnect(): void;
+  close(): void;
+}
+
+// The only refusal of a new session that names one field.
+const INVALID_CWD = "working directory must be an existing local directory";
 
 export function safeMessage(status: number, reason?: string): MessageKey {
   if (status === 503 && reason === "intake_paused") return "error.intakePaused";
+  if (status === 400 && reason === INVALID_CWD) return "error.session.invalidCwd";
   if (status === 413) return "error.tooLarge";
   if (status === 401 || status === 403) return "error.session.auth";
   if (status === 404) return "error.session.notFound";
@@ -77,11 +89,14 @@ export async function getRoutingStatus(): Promise<RoutingStatus> {
 
 export async function listSessions(): Promise<SessionSummary[]> {
   const result = await requestJSON<{ sessions: SessionSummary[] }>("/api/sessions");
+  if (!Array.isArray(result?.sessions)) throw new SessionUIError(502);
   return result.sessions;
 }
 
-export function getSessionHistory(threadID: string): Promise<SessionHistory> {
-  return requestJSON<SessionHistory>(`/api/sessions/${encodeURIComponent(threadID)}/history`);
+export async function getSessionHistory(threadID: string): Promise<SessionHistory> {
+  const result = await requestJSON<SessionHistory>(`/api/sessions/${encodeURIComponent(threadID)}/history`);
+  if (!Array.isArray(result?.messages)) throw new SessionUIError(502);
+  return result;
 }
 
 export function createSession(cwd: string, prompt: string): Promise<CreatedSession> {
@@ -122,10 +137,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function safeApproval(value: unknown): ApprovalRequest | undefined {
-  if (!isRecord(value) || typeof value.id !== "string" || typeof value.method !== "string" || typeof value.threadId !== "string" || typeof value.turnId !== "string" || typeof value.itemId !== "string" || !Array.isArray(value.decisions)) return undefined;
-  const decisions = value.decisions.filter((item): item is string => typeof item === "string" && ["accept", "decline", "cancel"].includes(item));
-  if (!decisions.length) return undefined;
+// The server has already rejected an unsupported request. It offers no
+// decision then, and is still reported.
+function safeApproval(value: unknown, supported: boolean): ApprovalRequest | undefined {
+  if (!isRecord(value) || typeof value.id !== "string" || typeof value.method !== "string" || typeof value.threadId !== "string" || typeof value.turnId !== "string" || typeof value.itemId !== "string") return undefined;
+  const offered: unknown[] = Array.isArray(value.decisions) ? value.decisions : [];
+  const decisions = offered.filter((item): item is string => typeof item === "string" && ["accept", "decline", "cancel"].includes(item));
+  if (supported && !decisions.length) return undefined;
   return {
     id: value.id,
     method: value.method,
@@ -156,7 +174,7 @@ function parseNotice(data: string, threadID: string): SessionNotice | undefined 
     return { type: value.type, thread_id: threadID, turn_id: value.turn_id, status: typeof value.status === "string" ? value.status.slice(0, 128) : "" };
   }
   if (value.type === "approval" && value.thread_id === threadID) {
-    const approval = safeApproval(value.approval);
+    const approval = safeApproval(value.approval, value.supported === true);
     if (!approval || approval.threadId !== threadID) return undefined;
     return { type: "approval", thread_id: threadID, turn_id: typeof value.turn_id === "string" ? value.turn_id : approval.turnId, approval, supported: value.supported === true, ...(typeof value.error === "string" ? { error: value.error.slice(0, 512) } : {}) };
   }
@@ -166,20 +184,67 @@ function parseNotice(data: string, threadID: string): SessionNotice | undefined 
   return undefined;
 }
 
+const RETRY_DELAYS_MS = [2_000, 4_000, 8_000, 16_000, 30_000];
+const CLOSED = 2;
+
+// Follows one thread. A dropped connection is the browser's to restore; when
+// the browser has given up (another tab holds the only stream, or the service
+// is gone) this opens a new source after a growing delay. Only this GET is
+// ever repeated.
 export function subscribeToSession(
   threadID: string,
   onNotice: (notice: SessionNotice) => void,
   factory: (url: string) => EventSourceLike = (url) => new EventSource(url),
-  onConnection?: (state: SessionConnection) => void,
-): { close(): void } {
+  onConnection?: (state: SessionConnection, retryAt?: number) => void,
+): SessionSubscription {
+  let source: EventSourceLike | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let failures = 0;
+  let closed = false;
+
+  function open() {
+    const current = factory(`/api/sessions/${encodeURIComponent(threadID)}/events`);
+    source = current;
+    const stale = () => closed || source !== current;
+    current.onopen = () => {
+      if (stale()) return;
+      failures = 0;
+      onConnection?.("connected");
+    };
+    current.onerror = () => {
+      if (stale()) return;
+      if (current.readyState !== CLOSED) {
+        onConnection?.("reconnecting");
+        return;
+      }
+      current.close();
+      source = undefined;
+      const delay = RETRY_DELAYS_MS[Math.min(failures, RETRY_DELAYS_MS.length - 1)];
+      failures += 1;
+      timer = setTimeout(open, delay);
+      onConnection?.("disconnected", Date.now() + delay);
+    };
+    current.addEventListener("message", (event) => {
+      if (stale() || event.data.length > maxEventBytes) return;
+      const notice = parseNotice(event.data, threadID);
+      if (notice) onNotice(notice);
+    });
+  }
+
   onConnection?.("connecting");
-  const source = factory(`/api/sessions/${encodeURIComponent(threadID)}/events`);
-  source.onopen = () => onConnection?.("connected");
-  source.onerror = () => onConnection?.("reconnecting");
-  source.addEventListener("message", (event) => {
-    if (event.data.length > maxEventBytes) return;
-    const notice = parseNotice(event.data, threadID);
-    if (notice) onNotice(notice);
-  });
-  return { close: () => source.close() };
+  open();
+  return {
+    reconnect() {
+      if (closed) return;
+      clearTimeout(timer);
+      source?.close();
+      onConnection?.("connecting");
+      open();
+    },
+    close() {
+      closed = true;
+      clearTimeout(timer);
+      source?.close();
+    },
+  };
 }

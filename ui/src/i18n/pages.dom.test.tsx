@@ -75,15 +75,18 @@ describe.each(SUPPORTED_LOCALES)("task console in %s", (locale: Locale) => {
     const queue = installBrowserFakes();
     await renderConsole(queue);
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(t("console.intro.title"));
-    expect(screen.getByRole("heading", { name: t("console.list.title") })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: `${t("console.filter.state.attention")} 1` })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: t("detail.reason.title") })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: t("detail.facts") })).toBeTruthy();
     expect(document.documentElement.lang).toBe(locale);
-    expect(document.title).toBe(t("console.documentTitle"));
+    expect(document.title).toBe(t("console.documentTitle.task", { state: t("state.task.FAILED"), objective: "Objective one" }));
     expect(screen.getByRole("combobox", { name: t("common.language") })).toBeTruthy();
     expect(screen.getAllByText(t("state.task.FAILED")).length).toBeGreaterThan(0);
     expect(screen.getAllByText("FAILED").length).toBeGreaterThan(0);
-    expect(screen.getByText(t("state.attempt.EXECUTION_FAILED"))).toBeTruthy();
-    expect(screen.getByText("setup_failed")).toBeTruthy();
-    expect(screen.getByText("source.budget/tool_unsupported:git")).toBeTruthy();
+    expect(screen.getAllByText(t("state.attempt.EXECUTION_FAILED")).length).toBeGreaterThan(0);
+    // Once in the verdict and once in the list of attempts.
+    expect(screen.getAllByText("setup_failed")).toHaveLength(2);
+    expect(screen.getAllByText("source.budget/tool_unsupported:git")).toHaveLength(2);
     expect(document.body.textContent).toContain(t("detail.failure", { label: t("failure.code.setup_failed") }));
     expect(document.body.textContent).toContain(t("detail.failureDetail", { stage: t("failure.stage.sourceBudget"), cause: t("failure.cause.toolUnsupported", { tool: "git" }) }));
     expect(document.body.textContent).toContain(t("detail.messageCount", { count: 1 }));
@@ -119,14 +122,14 @@ describe("runtime language switch", () => {
     await flush();
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("タスク");
     expect(document.documentElement.lang).toBe("ja");
-    expect(document.title).toBe("Codex タスクコンソール");
+    expect(document.title).toBe("失敗 · Objective one");
     expect(localStorage.getItem(LOCALE_STORAGE_KEY)).toBe("ja");
     // The task already on screen is not reloaded for a language change.
     expect(queue.requests.filter((request) => request.url === "/ui/api/tasks")).toHaveLength(1);
     expect(screen.getByRole("combobox", { name: "言語" })).toBeTruthy();
     fireEvent.change(screen.getByRole("combobox", { name: "言語" }), { target: { value: "zh-TW" } });
     await flush();
-    expect(screen.getByRole("heading", { name: "最近的任務" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: createTranslator("zh-TW")("detail.reason.title") })).toBeTruthy();
     expect(document.documentElement.lang).toBe("zh-TW");
   });
 
