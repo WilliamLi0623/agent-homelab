@@ -14,6 +14,16 @@ import (
 	"github.com/WilliamLi0623/agent-homelab/internal/jsonstrict"
 )
 
+// maxLineBytes bounds one App Server JSONL line, newline included. The App
+// Server puts a whole item (command output, diff, message, resumed history) on
+// one line, so bufio's 64 KiB default is too small. The value matches the limit
+// internal/codexsession applies to the same protocol. A line is copied several
+// times while it is checked and decoded, so 8 MiB costs tens of MiB at its peak
+// for ordinary items: small against a worker's memory limit (4 GiB for the
+// smallest example size), which the App Server and the task's tools share.
+// A longer line fails the read, which callers treat as an unknown outcome.
+const maxLineBytes = 8 << 20
+
 type Event struct {
 	Method string          `json:"method"`
 	Params json.RawMessage `json:"params"`
@@ -28,7 +38,9 @@ type Client struct {
 }
 
 func NewClient(input io.Reader, output io.Writer) *Client {
-	return &Client{reader: bufio.NewScanner(input), writer: output, nextID: 1}
+	reader := bufio.NewScanner(input)
+	reader.Buffer(nil, maxLineBytes)
+	return &Client{reader: reader, writer: output, nextID: 1}
 }
 
 func (c *Client) Initialize(ctx context.Context) error {
