@@ -118,8 +118,9 @@ create_bundle() {
   local label="$2"
   local bare="${WORK}/${label}.git"
   local bundle="${WORK}/${label}.bundle"
-  git clone --bare --single-branch --branch "$REF_NAME" "https://github.com/${slug}.git" "$bare"
-  git -C "$bare" bundle create "$bundle" HEAD "refs/heads/${REF_NAME}"
+  # Callers use $(...), which does not inherit errexit.
+  git clone --bare --single-branch --branch "$REF_NAME" "https://github.com/${slug}.git" "$bare" || return 1
+  git -C "$bare" bundle create "$bundle" HEAD "refs/heads/${REF_NAME}" || return 1
   printf '%s' "$bundle"
 }
 

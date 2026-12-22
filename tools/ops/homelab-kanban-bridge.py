@@ -32,6 +32,16 @@ except ImportError:  # pragma: no cover - Windows unit test hosts
     fcntl = None  # type: ignore[assignment]
 
 TERMINAL_TASK_STATES = {"SUCCEEDED", "FAILED", "CANCELLED", "UNKNOWN"}
+# The Controller moves a settled task back to one of these only for a new attempt.
+ACTIVE_TASK_STATES = {
+    "PLANNED",
+    "WAITING_FOR_CAPACITY",
+    "QUEUED",
+    "DISPATCHED",
+    "RUNNING",
+    "VALIDATING",
+    "PUBLISHING",
+}
 DEFAULT_MCP_URL = "https://192.0.2.10:8090/mcp"
 DEFAULT_CA_FILE = ""
 DEFAULT_ENV_FILE = ""
@@ -45,6 +55,10 @@ TELEGRAM_MAX_LEN = 3500
 
 class BridgeError(RuntimeError):
     """Raised when configuration, MCP access, or persistence invariants fail."""
+
+
+class StateSaveError(BridgeError):
+    """Raised when the state file cannot be written; later sends could not be recorded."""
 
 
 def load_env_file(path: Path) -> dict[str, str]:
@@ -114,6 +128,20 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
         raise
+
+
+def _checkpoint_state(path: Path, state: dict[str, Any]) -> None:
+    try:
+        save_state(path, state)
+    except Exception as exc:
+        raise StateSaveError(f"cannot save bridge state: {exc}") from exc
+
+
+def _describe_error(exc: Exception) -> str:
+    # Other exception texts may quote a request URL, which can contain the bot token.
+    if isinstance(exc, (BridgeError, sqlite3.Error, OSError)):
+        return f"{type(exc).__name__}: {_short(str(exc), 300)}"
+    return type(exc).__name__
 
 
 @contextlib.contextmanager
@@ -268,13 +296,16 @@ def find_linked_kanban_card(conn: sqlite3.Connection, task: dict[str, Any]) -> s
             return str(row[0])
     if task_id:
         like_pat = f"%{task_id}%"
+        # A retry card names the failed task as its prior task; it is not that task's own card.
+        prior_ref = f"prior_task_id: `{task_id}`"
         row = conn.execute(
             """
             SELECT id FROM tasks
             WHERE status != 'archived' AND body LIKE ?
+              AND NOT (COALESCE(created_by, '') = 'hermes-retry-loop' AND instr(body, ?) > 0)
             ORDER BY created_at DESC LIMIT 1
             """,
-            (like_pat,),
+            (like_pat, prior_ref),
         ).fetchone()
         if row is not None:
             return str(row[0])
@@ -283,9 +314,10 @@ def find_linked_kanban_card(conn: sqlite3.Connection, task: dict[str, Any]) -> s
             SELECT t.id FROM task_comments c
             JOIN tasks t ON t.id = c.task_id
             WHERE t.status != 'archived' AND c.body LIKE ?
+              AND NOT (COALESCE(t.created_by, '') = 'hermes-retry-loop' AND instr(COALESCE(t.body, ''), ?) > 0)
             ORDER BY t.created_at DESC LIMIT 1
             """,
-            (like_pat,),
+            (like_pat, prior_ref),
         ).fetchone()
         if row is not None:
             return str(row[0])
@@ -340,12 +372,14 @@ def sync_kanban_card(
         "comment_added": False,
         "retry_card_id": None,
         "retry_status": None,
+        "retry_error": None,
     }
     if not kanban_db.exists():
         return result
 
     task_id = str(task.get("id", "")).strip()
     latest_attempt = attempts[-1] if attempts else {}
+    attempt_ref = f"- attempt_id: `{str(latest_attempt.get('id', '')).strip() or 'none'}`"
     marker = f"[homelab-bridge task={task_id} state={effective_state}]"
     now = int(time.time())
 
@@ -372,8 +406,8 @@ def sync_kanban_card(
         result["card_id"] = card_id
 
         existing = conn.execute(
-            "SELECT 1 FROM task_comments WHERE task_id = ? AND body LIKE ? LIMIT 1",
-            (card_id, f"%{marker}%"),
+            "SELECT 1 FROM task_comments WHERE task_id = ? AND body LIKE ? AND instr(body, ?) > 0 LIMIT 1",
+            (card_id, f"%{marker}%", attempt_ref),
         ).fetchone()
         if existing is None:
             comment = _build_kanban_comment(task, effective_state, latest_attempt, webcodex_url, marker)
@@ -448,7 +482,8 @@ def sync_kanban_card(
                 finally:
                     dup_conn.close()
             else:
-                raise
+                # The card itself is synced; a refusal only means no retry card.
+                result["retry_error"] = f"retry card refused: {_short(msg, 300)}"
     return result
 
 
@@ -570,6 +605,7 @@ def run_once(
         "kanban_synced": [],
         "retry_cards_created": [],
         "notify_failures": [],
+        "errors": [],
     }
     state, existed = load_state(state_file)
     do_bootstrap = bootstrap or (auto_bootstrap and not existed)
@@ -592,6 +628,13 @@ def run_once(
     for task in tasks:
         tid = str(task.get("id", "")).strip()
         raw_state = str(task.get("state", "")).strip().upper()
+        if tid and raw_state in ACTIVE_TASK_STATES:
+            # A new attempt is running: its outcome must be reported even if it
+            # ends in the state already recorded for the previous attempt.
+            seen_before = [state[key].pop(tid, None) for key in ("notified_states", "kanban_synced")]
+            if any(seen_before) and not dry_run:
+                _checkpoint_state(state_file, state)
+            continue
         if not tid or raw_state not in TERMINAL_TASK_STATES:
             continue
         report["terminal_tasks"] += 1
@@ -601,54 +644,70 @@ def run_once(
         if not need_sync and not need_notify:
             continue
 
-        attempts = mcp_client.list_task_attempts(tid)
-        effective_state = _detect_unknown_state(task, attempts)
+        try:
+            attempts = mcp_client.list_task_attempts(tid)
+            effective_state = _detect_unknown_state(task, attempts)
 
-        need_sync = state["kanban_synced"].get(tid) != effective_state
-        need_notify = (not no_telegram) and (state["notified_states"].get(tid) != effective_state)
-        if not need_sync and not need_notify:
-            continue
+            need_sync = state["kanban_synced"].get(tid) != effective_state
+            need_notify = (not no_telegram) and (state["notified_states"].get(tid) != effective_state)
+            if not need_sync and not need_notify:
+                continue
 
-        sync_info: dict[str, Any] = {"card_id": None, "updated": False, "retry_card_id": state["retry_cards"].get(tid)}
-        if need_sync:
-            sync_info = sync_kanban_card(
-                kanban_db=kanban_db,
-                task=task,
-                attempts=attempts,
-                effective_state=effective_state,
-                webcodex_url=webcodex_url,
-                max_retries=max_retries,
-                retry_tool=retry_tool,
-                dry_run=dry_run,
-            )
-            if not dry_run:
-                state["kanban_synced"][tid] = effective_state
+            sync_info: dict[str, Any] = {"card_id": None, "updated": False, "retry_card_id": state["retry_cards"].get(tid)}
+            if need_sync:
+                sync_info = sync_kanban_card(
+                    kanban_db=kanban_db,
+                    task=task,
+                    attempts=attempts,
+                    effective_state=effective_state,
+                    webcodex_url=webcodex_url,
+                    max_retries=max_retries,
+                    retry_tool=retry_tool,
+                    dry_run=dry_run,
+                )
+                if not dry_run:
+                    state["kanban_synced"][tid] = effective_state
+                    if sync_info.get("retry_card_id"):
+                        state["retry_cards"][tid] = str(sync_info["retry_card_id"])
+                    _checkpoint_state(state_file, state)
+                if sync_info.get("retry_error"):
+                    report["errors"].append({"task_id": tid, "error": str(sync_info["retry_error"])})
+                if sync_info.get("updated"):
+                    report["kanban_synced"].append(tid)
                 if sync_info.get("retry_card_id"):
-                    state["retry_cards"][tid] = str(sync_info["retry_card_id"])
-            if sync_info.get("updated"):
-                report["kanban_synced"].append(tid)
-            if sync_info.get("retry_card_id"):
-                report["retry_cards_created"].append(str(sync_info["retry_card_id"]))
+                    report["retry_cards_created"].append(str(sync_info["retry_card_id"]))
 
-        if need_notify:
-            msg = format_telegram_message(
-                task=task,
-                attempts=attempts,
-                effective_state=effective_state,
-                webcodex_url=webcodex_url,
-                kanban_url=kanban_url,
-                sync_info=sync_info,
-            )
-            if dry_run:
-                report["notified"].append(tid)
-            elif send_fn is not None and send_fn(msg):
-                state["notified_states"][tid] = effective_state
-                report["notified"].append(tid)
-            else:
-                report["notify_failures"].append(tid)
+            if need_notify:
+                msg = format_telegram_message(
+                    task=task,
+                    attempts=attempts,
+                    effective_state=effective_state,
+                    webcodex_url=webcodex_url,
+                    kanban_url=kanban_url,
+                    sync_info=sync_info,
+                )
+                if dry_run:
+                    report["notified"].append(tid)
+                    continue
+                delivered = False
+                try:
+                    delivered = send_fn is not None and send_fn(msg)
+                except Exception as exc:
+                    report["errors"].append({"task_id": tid, "error": _describe_error(exc)})
+                if delivered:
+                    state["notified_states"][tid] = effective_state
+                    report["notified"].append(tid)
+                    _checkpoint_state(state_file, state)
+                else:
+                    report["notify_failures"].append(tid)
+        except StateSaveError:
+            raise
+        except Exception as exc:
+            # Not recorded as synced or notified, so the next tick tries this task again.
+            report["errors"].append({"task_id": tid, "error": _describe_error(exc)})
 
     if not dry_run:
-        save_state(state_file, state)
+        _checkpoint_state(state_file, state)
     return report
 
 
@@ -715,9 +774,11 @@ def main(argv: list[str] | None = None) -> int:
             f"bootstrapped={report['bootstrapped']} seen={report['seen_tasks']} "
             f"terminal={report['terminal_tasks']} notified={len(report['notified'])} "
             f"synced={len(report['kanban_synced'])} retries={len(report['retry_cards_created'])} "
-            f"notify_failures={len(report['notify_failures'])}"
+            f"notify_failures={len(report['notify_failures'])} errors={len(report['errors'])}"
         )
-    return 1 if report["notify_failures"] else 0
+    for item in report["errors"]:
+        print(f"homelab-kanban-bridge: task {item['task_id']}: {item['error']}", file=sys.stderr)
+    return 1 if report["notify_failures"] or report["errors"] else 0
 
 
 if __name__ == "__main__":
