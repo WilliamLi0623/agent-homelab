@@ -136,6 +136,11 @@ func loadAccessSettings(getenv func(string) string) (*accessSettings, string, er
 			}
 			settings.AllowedEmails = append(settings.AllowedEmails, entry)
 		}
+		// An empty list means "no restriction" to the verifier, so a value of
+		// separators only must not pass for a configured allowlist.
+		if len(settings.AllowedEmails) == 0 {
+			return nil, "", fmt.Errorf("TASK_UI_ACCESS_ALLOWED_EMAILS is set but names no e-mail address")
+		}
 	}
 	switch serviceTokens {
 	case "", "0":

@@ -13,6 +13,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -224,12 +225,26 @@ func loadUIConfig(getenv func(string) string, flagListen, flagController, flagOp
 
 func validatePrivateAddress(address string) error {
 	host, _, err := net.SplitHostPort(address)
-	if err != nil || strings.TrimSpace(host) == "" {
+	host = strings.TrimSpace(host)
+	if err != nil || host == "" {
 		return fmt.Errorf("UI BFF listen address must include a private host and port")
 	}
-	switch strings.Trim(host, "[]") {
-	case "0.0.0.0", "::", "*":
+	if host == "*" {
 		return fmt.Errorf("UI BFF must use a private listener")
+	}
+	// Same rule as the MCP gateway: compare parsed addresses, not spellings.
+	// [::0], [::ffff:0.0.0.0] and a zoned [::%eth0] all bind every interface.
+	if parsed, err := netip.ParseAddr(host); err == nil {
+		if parsed.WithZone("").Unmap().IsUnspecified() {
+			return fmt.Errorf("UI BFF must use a private listener")
+		}
+		return nil
+	}
+	// A host that is not a canonical address but starts like a number (0, 0x0,
+	// 00.0.0.0) is a legacy numeric form the system resolver may read as an
+	// address, including the wildcard. Refuse it as ambiguous.
+	if host[0] >= '0' && host[0] <= '9' && strings.Trim(strings.ToLower(host), "0123456789abcdefx.") == "" {
+		return fmt.Errorf("UI BFF must use a private listener given as a canonical address or a host name")
 	}
 	return nil
 }
