@@ -154,8 +154,13 @@ func (c *ResultConsumer) ObserveAndCompleteStored(ctx context.Context, taskID, a
 // whose outcome is UNKNOWN stays refused until read back; nothing completed
 // is repeated), settles the admission from the durable DONE record when only
 // that last write was lost, and then records the terminal outcome from the
-// ledger's proof. It reports handled=false, leaving the ordinary path
-// untouched, whenever that evidence is absent.
+// ledger's proof. A release interrupted between its admission and its first
+// step has progress NONE/PENDING. Each step records its intent before it
+// submits anything, so no step was submitted; the release counts as begun only
+// while its own RELEASE operation holds the execution handle, which excludes
+// every other operation. A release still running elsewhere is not doubled: the
+// first step is acquired by one conditional write. It reports handled=false,
+// leaving the ordinary path untouched, whenever that evidence is absent.
 func (c *ResultConsumer) settleReleasedWithoutExecution(ctx context.Context, input CompletionInput) (bool, error) {
 	progress, err := c.store.GetReleaseProgress(ctx, input.TaskID, input.AttemptID)
 	if errors.Is(err, store.ErrReleaseProgressNotFound) {
@@ -165,7 +170,19 @@ func (c *ResultConsumer) settleReleasedWithoutExecution(ctx context.Context, inp
 		return true, fmt.Errorf("load release progress: %w", err)
 	}
 	if progress.Step == store.ReleaseStepNone {
-		return false, nil
+		if progress.State != store.ReleaseStatePending {
+			return false, nil
+		}
+		handle, err := c.store.GetExecutionHandle(ctx, input.AttemptID)
+		if errors.Is(err, store.ErrExecutionHandleNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return true, fmt.Errorf("load execution handle: %w", err)
+		}
+		if handle.TaskID != input.TaskID || !handle.Unresolved() || handle.OperationKind != store.ExecutionOperationRelease || handle.OperationID == "" {
+			return false, nil
+		}
 	}
 	in, err := c.store.GetExecutionInput(ctx, input.TaskID, input.AttemptID)
 	if err != nil || in.CancelRequested || in.Revision != 0 || in.JobID != "" || in.Binding.JobUID != "" || in.PodName != "" || in.SealID != "" || in.Sealed != nil {
