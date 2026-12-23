@@ -440,15 +440,18 @@ func TestX4NativePreflightAndPollBound(t *testing.T) {
 	running := remoteQuote(string(x4JSON(t, p)))
 	// Repetition is counted by the peer, not timed against the wall clock: it
 	// answers "starting" to its first two status calls and "running" to its third.
-	// The three real fake-SSH processes run on synctest's fake clock, which only
-	// advances while every goroutine in the bubble is durably blocked. The two
-	// pauses are; waiting for a process and reading its pipes are not. So the
-	// elapsed time is exactly two intervals on any machine, and any other wait in
-	// the loop shows up in it.
+	// GetRun runs in a synctest bubble. The three fake-SSH processes take real
+	// time, during which the bubble's clock stands still: it advances only while
+	// every goroutine in the bubble is durably blocked, which the two pauses are
+	// and waiting for a process or reading its pipes is not. So sleeps and timers
+	// on the Go clock during these three polls add up to exactly two intervals on
+	// any machine. Not shown: a real wait (process, I/O, lock), a wait first taken
+	// after the third poll, or that the waiting is done by nativePause.
 	// synctest's documentation advises against external processes in a bubble.
 	// This relies on process wait and pipe I/O not being durably blocking; do not
-	// "fix" that. The cost: no fake deadline can stop a hung peer in here, only
-	// go test's -timeout can, so this peer uses shell builtins only.
+	// "fix" that. The cost: no deadline in here is real, so a hung peer is ended
+	// only by go test's -timeout, which ends the whole test binary and loses the
+	// package's other results. This peer therefore uses shell builtins only.
 	repeats := filepath.Join(t.TempDir(), "calls")
 	x4Write(t, s.config.SSHBinary, "#!/bin/sh\nfor command do :; done\nprintf '%s\\n' \"$command\" >> "+remoteQuote(repeats)+
 		"\nseen=0\nwhile read -r line; do seen=$((seen+1)); done < "+remoteQuote(repeats)+
@@ -465,8 +468,8 @@ func TestX4NativePreflightAndPollBound(t *testing.T) {
 	}
 	// The bound below once also required a second status call inside its 100 ms
 	// deadline, which held only on a fast machine. This bounds the constant only;
-	// the bubble above and TestX4NativePauseWaitsOneInterval check the waits that
-	// are actually taken.
+	// the bubble above and TestX4NativePauseWaitsOneInterval check the Go-clock
+	// waits that are actually taken.
 	if nativePollInterval > 75*time.Millisecond {
 		t.Fatal("poll interval too long for a short caller deadline", nativePollInterval)
 	}
