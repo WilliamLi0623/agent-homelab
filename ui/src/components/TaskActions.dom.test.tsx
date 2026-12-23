@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TaskDetailProps } from "../contracts";
 import { installBrowserFakes, stubMatchMedia, type FetchQueue } from "../test/harness";
 import { AnnouncerProvider } from "../ui/Announcer";
-import TaskDetail, { pendingContinuationFor, resetPendingContinuations } from "./TaskDetail";
+import TaskDetail, { pendingContinuationFor, resetPendingContinuations, savePendingContinuation } from "./TaskDetail";
 
 let queue: FetchQueue;
 beforeEach(() => {
@@ -207,6 +207,24 @@ describe("retry and start without a reply", () => {
     expect(sessionStorage).toHaveLength(0);
   });
 
+  it("is confirmed as usual when the task was not found meanwhile", async () => {
+    const view = await show("FAILED", failed, { refreshToken: 0 });
+    await click("Retry");
+    view.rerender(panel({ refreshToken: 1 }));
+    await flush();
+    queue.reply("GET", path, {}, 404);
+    await flush();
+    expect(screen.getByRole("heading", { name: "Task not found" })).toBeTruthy();
+    queue.reply("POST", `${path}/retry`, { task: { ...base, state: "RUNNING" }, attempt: attempt(2, "RUNNING") }, 201);
+    await flush();
+    expect(sessionStorage).toHaveLength(0);
+    await answer("RUNNING", [...failed, attempt(2, "RUNNING")]);
+    expect(screen.getByRole("heading", { name: "Acted task" })).toBeTruthy();
+    expect(notices()).toEqual([expect.stringMatching(/^info: /)]);
+    expect(document.body.textContent).not.toContain("may or may not have been created");
+    expect(posts()).toHaveLength(1);
+  });
+
   it("keeps the hold while the read back fails", async () => {
     await show("RECEIVED", []);
     await click("Start attempt");
@@ -323,10 +341,10 @@ describe("continue", () => {
 
   it.each([
     ["DELIVERED", 200, "success: Delivered to attempt 1.", "", false],
-    ["PENDING", 202, "pending: Accepted, not delivered yet.", "go on", false],
-    ["REJECTED", 200, "danger: Refused: the attempt did not receive this instruction", "go on", false],
-    ["UNKNOWN", 202, "unknown: No confirmation", "go on", true],
-    ["PARKED", 202, "pending: Continuation status: PARKED.", "go on", true],
+    ["PENDING", 202, "pending: Accepted for attempt 1, not delivered yet.", "go on", false],
+    ["REJECTED", 200, "danger: Refused: attempt 1 did not receive this instruction", "go on", false],
+    ["UNKNOWN", 202, "unknown: No confirmation: attempt 1 ", "go on", true],
+    ["PARKED", 202, "pending: Attempt 1Continuation status: PARKED.", "go on", true],
   ])("shows %s in its own words", async (state, status, notice, draft, held) => {
     await show("RUNNING", running);
     type("go on");
@@ -438,6 +456,32 @@ describe("the verdict card", () => {
   });
 });
 
+describe("a loaded task that is no longer found", () => {
+  const outside = <button type="button">Outside</button>;
+  const page = (refreshToken: number) => <AnnouncerProvider>{panel({ refreshToken })}{outside}</AnnouncerProvider>;
+
+  it.each([["inside the task", true], ["elsewhere", false]])("is announced once, with the focus %s", async (_name, inside) => {
+    const view = render(page(0));
+    await flush();
+    await answer("RUNNING", [attempt(1, "RUNNING")]);
+    const focused = inside ? screen.getByLabelText("Continue this attempt") : button("Outside");
+    act(() => focused.focus());
+    const announced: (string | null)[] = [];
+    const observer = new MutationObserver((records) => records.forEach((record) => record.addedNodes.forEach((node) => announced.push(node.textContent))));
+    observer.observe(document.querySelector("[data-announcer=polite]")!, { childList: true });
+    for (const refreshToken of [1, 2]) {
+      view.rerender(page(refreshToken));
+      await flush();
+      queue.reply("GET", path, {}, 404);
+      await flush();
+      await advance(6_000);
+    }
+    observer.disconnect();
+    expect(announced).toEqual(["Task not found"]);
+    expect(document.activeElement).toBe(inside ? screen.getByRole("heading", { name: "Task not found" }) : button("Outside"));
+  });
+});
+
 describe("sections", () => {
   const openSections = () => [...document.querySelectorAll<HTMLDetailsElement>("details.section")].filter((node) => node.open).map((node) => node.id);
 
@@ -471,5 +515,520 @@ describe("sections", () => {
     await click("Show 2 earlier");
     expect(bodies()[0]).toBe("body 0");
     expect(document.activeElement?.textContent).toContain("robot");
+  });
+});
+
+// An instruction whose reply was lost, and an attempt that replaced its own.
+describe("an unconfirmed instruction of a replaced attempt", () => {
+  const field = () => screen.getByLabelText("Continue this attempt") as HTMLTextAreaElement;
+  const type = (value: string) => fireEvent.change(field(), { target: { value } });
+  const turn = (state: string) => ({ id: "t1", task_id: base.id, attempt_id: "attempt-1", idempotency_key: "k", state });
+  const turns = () => posts().filter((request) => request.url === `${path}/turns`);
+  const running = [attempt(1, "RUNNING")];
+  const replaced = [attempt(1, "CANCELLED"), attempt(2, "RUNNING")];
+  const title = (number: number) => `Unconfirmed instruction for attempt ${number}`;
+  const body = (number: number, latest: number) => `No confirmation: attempt ${number} may or may not have received this instruction. Attempt ${latest} is now the latest.`;
+  const check = (number = 1) => `Check the instruction for attempt ${number}`;
+  const block = (number = 1) => screen.queryByText(title(number))?.closest(".notice") ?? null;
+  const spoken = () => document.querySelector("[data-announcer=polite]")!.textContent;
+  const conversation = () => document.getElementById("task-conversation") as HTMLDetailsElement;
+  const speaking = (props: Partial<TaskDetailProps> = {}) => <AnnouncerProvider>{panel(props)}</AnnouncerProvider>;
+
+  async function sendAndLose(text = "go on") {
+    type(text);
+    await click("Send continuation");
+    await lose("/turns");
+  }
+  async function cancelAndRetry() {
+    await click("Cancel attempt 1…");
+    await click("Yes, cancel attempt 1");
+    queue.reply("POST", `${path}/cancellations`, cancelReply("CANCELLED", "SETTLED", "DONE"));
+    await flush();
+    await answer("CANCELLED", [attempt(1, "CANCELLED")]);
+    await click("Retry");
+    queue.reply("POST", `${path}/retry`, { task: { ...base, state: "RUNNING" }, attempt: attempt(2, "RUNNING") }, 201);
+    await flush();
+    await answer("RUNNING", replaced);
+  }
+  // The state after a lost send, with attempt 2 seen by a read.
+  async function park(props: Partial<TaskDetailProps> = {}) {
+    const view = await show("RUNNING", running, props);
+    await sendAndLose();
+    await answer("RUNNING", replaced);
+    return view;
+  }
+  async function checkAnswered(state: string, status = 202) {
+    await click(check());
+    queue.reply("POST", `${path}/turns`, state ? turn(state) : { error: "no" }, status);
+    await flush();
+    await answer("RUNNING", replaced);
+  }
+
+  it("is set aside after a cancel and a retry, and the form writes to the new attempt", async () => {
+    await show("RUNNING", running);
+    await sendAndLose();
+    await answer("RUNNING", running);
+    expect(notices()).toEqual([expect.stringContaining("unknown: No confirmation: attempt 1 may or may not have received the instruction.")]);
+    await cancelAndRetry();
+    expect(block()!.getAttribute("data-tone")).toBe("unknown");
+    expect(block()!.textContent).toContain(body(1, 2));
+    expect(block()!.textContent).toContain("go on");
+    expect(field().value).toBe("");
+    expect(field().readOnly).toBe(false);
+    type("now this");
+    await click("Send continuation");
+    const [first, second] = turns().map((request) => JSON.parse(request.body!));
+    expect(second).toMatchObject({ attempt_id: "attempt-2", body: "now this" });
+    expect(second.idempotency_key).not.toBe(first.idempotency_key);
+    queue.reply("POST", `${path}/turns`, { ...turn("DELIVERED"), attempt_id: "attempt-2" });
+    await flush();
+    expect(block()).toBeTruthy();
+    expect(pendingContinuationFor(base.id)?.parked).toHaveLength(1);
+    expect(notices()).toContain("success: Delivered to attempt 2.");
+  });
+
+  it("is checked with the identical request and nothing else", async () => {
+    await park();
+    await click(check());
+    expect(turns()).toHaveLength(2);
+    expect(turns()[1].body).toBe(turns()[0].body);
+    expect(JSON.parse(turns()[1].body!)).toMatchObject({ attempt_id: "attempt-1", body: "go on" });
+    expect(posts()).toHaveLength(2);
+    // Under way: a second click sends nothing, and the form is not the one sending.
+    expect(button(check()).getAttribute("aria-busy")).toBe("true");
+    await click(check());
+    expect(turns()).toHaveLength(2);
+    button("Send continuation");
+  });
+
+  it.each([
+    ["UNKNOWN", "unknown: The Controller's record for attempt 1 says the delivery outcome is unknown.", true],
+    ["PENDING", "pending: Accepted for attempt 1, not delivered yet.", false],
+    ["LATER", "pending: Attempt 1Continuation status: LATER.", false],
+  ])("stays set aside when the check answers %s", async (state, text, focused) => {
+    await park();
+    await checkAnswered(state);
+    expect(block()!.textContent).toContain(body(1, 2));
+    expect(notices()).toHaveLength(2);
+    expect(notices()[1]).toBe(text);
+    expect(document.activeElement?.classList.contains("notice")).toBe(focused);
+    expect(field().value).toBe("");
+    expect(field().readOnly).toBe(false);
+    expect(document.querySelector('.notice[data-tone="success"], .notice[data-tone="danger"]')).toBeNull();
+    await click(check());
+    expect(turns()[2].body).toBe(turns()[0].body);
+  });
+
+  it("stays set aside when the check is lost", async () => {
+    await park();
+    await checkAnswered("", 503);
+    expect(notices()).toEqual([expect.stringContaining(title(1)), expect.stringMatching(/^unknown: No confirmation: attempt 1 .*503 unavailable$/)]);
+    expect(document.activeElement?.classList.contains("notice")).toBe(true);
+    expect(field().value).toBe("");
+    button(check());
+  });
+
+  it("leaves with a delivery, and does not touch a draft with the identical text", async () => {
+    await park();
+    type("go on");
+    button(check()).focus();
+    await checkAnswered("DELIVERED", 200);
+    expect(block()).toBeNull();
+    expect(notices()).toEqual(["success: Delivered to attempt 1."]);
+    expect(field().value).toBe("go on");
+    expect(field().readOnly).toBe(false);
+    expect(pendingContinuationFor(base.id)).toEqual({ draft: "go on" });
+    // Its button is gone, the focus is not.
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it.each([
+    ["REJECTED", 200, "danger: Refused: attempt 1 did not receive this instruction, although the conversation may still list it."],
+    ["", 409, "danger: Refused: attempt 1 did not receive this instruction, although the conversation may still list it.409 conflict"],
+    ["", 404, "danger: Attempt 1The requested task was not found.404 not-found"],
+    ["", 413, "danger: Attempt 1"],
+  ])("leaves with a refusal (%s %s), and the text is not put into the form", async (state, status, text) => {
+    await park();
+    await checkAnswered(state, status);
+    expect(block()).toBeNull();
+    expect(notices()).toEqual([expect.stringContaining(text)]);
+    expect(document.activeElement?.classList.contains("notice")).toBe(true);
+    expect(field().value).toBe("");
+    expect(pendingContinuationFor(base.id)).toBeUndefined();
+  });
+
+  it.each([
+    ["access_session_required", 401, false],
+    ["intake_paused", 503, true],
+    ["rate_limited", 429, false],
+  ])("stays when the refusal %s says nothing about the request", async (error, status, modeRead) => {
+    const onModeChanged = vi.fn();
+    await park({ onModeChanged });
+    await click(check());
+    queue.reply("POST", `${path}/turns`, { error }, status);
+    await flush();
+    expect(block()).toBeTruthy();
+    expect(notices()).toHaveLength(2);
+    expect(onModeChanged).toHaveBeenCalledTimes(modeRead ? 1 : 0);
+    expect(field().value).toBe("");
+    // The stored record can still be read.
+    await click(check());
+    expect(turns()).toHaveLength(3);
+    expect(turns()[2].body).toBe(turns()[0].body);
+  });
+
+  it("still holds the form when a check of its request is rate limited", async () => {
+    await show("RUNNING", running);
+    await sendAndLose();
+    await answer("RUNNING", running);
+    await click("Check the same instruction");
+    queue.reply("POST", `${path}/turns`, { error: "rate_limited" }, 429);
+    await flush();
+    expect(field().readOnly).toBe(true);
+    expect(field().value).toBe("go on");
+    expect(notices()).toEqual([expect.stringContaining("429 request")]);
+    await click("Check the same instruction");
+    expect(turns()[2].body).toBe(turns()[0].body);
+  });
+
+  it.each([
+    ["intake_paused", 503],
+    ["rate_limited", 429],
+  ])("stays when it was set aside during its first send, which was then refused with %s", async (error, status) => {
+    const view = await show("RUNNING", running, { refreshToken: 0 });
+    type("go on");
+    await click("Send continuation");
+    view.rerender(panel({ refreshToken: 1 }));
+    await flush();
+    await answer("RUNNING", replaced);
+    queue.reply("POST", `${path}/turns`, { error }, status);
+    await flush();
+    expect(block()).toBeTruthy();
+    expect(pendingContinuationFor(base.id)?.parked).toHaveLength(1);
+  });
+
+  it.each([["DELIVERED"], ["REJECTED"]])("leaves another request alone when one of two is settled as %s", async (state) => {
+    await park();
+    await sendAndLose("second");
+    const three = [attempt(1, "CANCELLED"), attempt(2, "CANCELLED"), attempt(3, "RUNNING")];
+    await answer("RUNNING", three);
+    const second = pendingContinuationFor(base.id)!.parked![1];
+    await click(check(1));
+    queue.reply("POST", `${path}/turns`, turn(state));
+    await flush();
+    await answer("RUNNING", three);
+    expect(block(1)).toBeNull();
+    expect(block(2)!.textContent).toContain("second");
+    expect(pendingContinuationFor(base.id)?.parked).toEqual([second]);
+    await click(check(2));
+    expect(turns()[3].body).toBe(turns()[1].body);
+  });
+
+  it.each([["PENDING"], ["REJECTED"]])("is not made of a request that was answered %s", async (state) => {
+    await show("RUNNING", running);
+    type("go on");
+    await click("Send continuation");
+    queue.reply("POST", `${path}/turns`, turn(state));
+    await flush();
+    await answer("RUNNING", running);
+    await cancelAndRetry();
+    expect(block()).toBeNull();
+    expect(pendingContinuationFor(base.id)?.parked).toBeUndefined();
+    expect(field().value).toBe("go on");
+    expect(field().readOnly).toBe(false);
+  });
+
+  it("keeps the result of a check when the form sends something later", async () => {
+    await park();
+    await checkAnswered("REJECTED", 200);
+    type("next");
+    await click("Send continuation");
+    queue.reply("POST", `${path}/turns`, { ...turn("DELIVERED"), attempt_id: "attempt-2" });
+    await flush();
+    expect(notices()).toEqual([expect.stringContaining("danger: Refused: attempt 1"), "success: Delivered to attempt 2."]);
+  });
+
+  it("is not set aside while its attempt is the latest one, also after that attempt has ended", async () => {
+    await show("RUNNING", running);
+    await sendAndLose();
+    for (const [state, attempts] of [["RUNNING", running], ["CANCELLED", [attempt(1, "CANCELLED")]], ["RUNNING", [attempt(2, "RUNNING")]]] as const) {
+      await answer(state, [...attempts]);
+      expect(block()).toBeNull();
+      expect(field().readOnly).toBe(true);
+      expect(field().value).toBe("go on");
+      noButton("Send continuation");
+      button("Check the same instruction");
+      expect(pendingContinuationFor(base.id)?.parked).toBeUndefined();
+      await click("Check the same instruction");
+      expect(turns().every((request) => request.body === turns()[0].body)).toBe(true);
+      await lose("/turns");
+    }
+  });
+
+  it("explains a locked form after a task switch, without focus or a live role", async () => {
+    const view = await show("RUNNING", running);
+    await sendAndLose();
+    await answer("RUNNING", running);
+    view.rerender(panel({ taskID: "task-y" }));
+    await flush();
+    view.rerender(panel({ refreshToken: 1 }));
+    await flush();
+    await answer("RUNNING", running);
+    expect(field().readOnly).toBe(true);
+    expect(notices()).toEqual(["unknown: No confirmation: attempt 1 may or may not have received the instruction. Checking sends the same request again."]);
+    const notice = document.querySelector(".notice")!;
+    expect(notice.closest("[role=status], [role=alert], [aria-live]")).toBeNull();
+    expect(document.activeElement).toBe(document.body);
+    view.rerender(panel({ refreshToken: 2 }));
+    await flush();
+    await answer("RUNNING", running);
+    expect(document.querySelector(".notice")).toBe(notice);
+  });
+
+  it("does not call the first send unconfirmed while it is under way", async () => {
+    await show("RUNNING", running);
+    type("go on");
+    await click("Send continuation");
+    expect(notices()).toEqual([]);
+  });
+
+  it("is still set aside after a task switch, and is not announced again", async () => {
+    const view = render(speaking());
+    await flush();
+    await answer("RUNNING", running);
+    await sendAndLose();
+    await answer("RUNNING", replaced);
+    view.unmount();
+    render(speaking());
+    await flush();
+    await answer("RUNNING", replaced);
+    expect(block()!.textContent).toContain(body(1, 2));
+    expect(block()!.closest("[role=status], [role=alert], [aria-live]")).toBeNull();
+    expect(spoken()).toBe("");
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("is announced once when it is set aside, and the focus stays in the form", async () => {
+    const view = render(speaking({ refreshToken: 0 }));
+    await flush();
+    await answer("RUNNING", running);
+    await sendAndLose();
+    await answer("RUNNING", running);
+    field().focus();
+    const focused = field();
+    const announced = vi.fn();
+    const observer = new MutationObserver((records) => records.forEach((record) => record.addedNodes.forEach((node) => announced(node.textContent))));
+    observer.observe(document.querySelector("[data-announcer=polite]")!, { childList: true });
+    for (const refreshToken of [1, 2]) {
+      view.rerender(speaking({ refreshToken }));
+      await flush();
+      await answer("RUNNING", replaced);
+      await advance(6_000);
+    }
+    expect(announced.mock.calls.filter(([text]) => text === title(1))).toHaveLength(1);
+    observer.disconnect();
+    expect(document.activeElement).toBe(focused);
+    expect(field()).toBe(focused);
+  });
+
+  it("does not drop the focus when the form goes away with it", async () => {
+    await show("RUNNING", running);
+    await sendAndLose();
+    button("Check the same instruction").focus();
+    await answer("RUNNING", [attempt(1, "CANCELLED"), attempt(2, "UNKNOWN")]);
+    expect(screen.queryByLabelText("Continue this attempt")).toBeNull();
+    // The block does not need the form.
+    expect(block()).toBeTruthy();
+    expect(conversation().contains(document.activeElement)).toBe(true);
+  });
+
+  it("is unlocked and removed without a user action by a reply for a panel that has gone", async () => {
+    const first = await show("RUNNING", running);
+    type("go on");
+    await click("Send continuation");
+    first.unmount();
+    await show("RUNNING", running);
+    expect(field().readOnly).toBe(true);
+    queue.reply("POST", `${path}/turns`, turn("DELIVERED"));
+    await flush();
+    expect(field().readOnly).toBe(false);
+    expect(field().value).toBe("");
+    expect(notices()).toEqual([]);
+    expect(pendingContinuationFor(base.id)).toBeUndefined();
+  });
+
+  it.each([["PENDING"], ["REJECTED"]])("no longer locks the form after a late %s for a panel that has gone", async (state) => {
+    const first = await show("RUNNING", running);
+    type("go on");
+    await click("Send continuation");
+    first.unmount();
+    await show("RUNNING", running);
+    expect(field().readOnly).toBe(true);
+    queue.reply("POST", `${path}/turns`, turn(state));
+    await flush();
+    expect(field().readOnly).toBe(false);
+    expect(field().value).toBe("go on");
+    button("Send continuation");
+  });
+
+  it("says that a late delivery removed the block, and keeps the focus and the open section", async () => {
+    stubMatchMedia(false);
+    const first = await show("RUNNING", running);
+    type("go on");
+    await click("Send continuation");
+    first.unmount();
+    await show("FAILED", [attempt(1, "CANCELLED"), attempt(2, "EXECUTION_FAILED")]);
+    button(check()).focus();
+    queue.reply("POST", `${path}/turns`, turn("DELIVERED"));
+    await flush();
+    expect(block()).toBeNull();
+    expect(notices()).toEqual(["success: Delivered to attempt 1."]);
+    expect(document.querySelector(".notice")!.closest("[role=status]")).toBeTruthy();
+    expect(conversation().open).toBe(true);
+    // An empty element is not displayed and could not take the focus.
+    expect(document.activeElement).toBe(document.querySelector(".conversation__requests"));
+    expect(document.activeElement!.childElementCount).toBe(1);
+  });
+
+  it("withdraws the result of a lost check when a late delivery settles the request", async () => {
+    const first = await show("RUNNING", running);
+    type("go on");
+    await click("Send continuation");
+    const [sent] = queue.pending("POST", `${path}/turns`);
+    first.unmount();
+    await show("RUNNING", replaced);
+    await click(check());
+    queue.pending("POST", `${path}/turns`)[1].reject(new TypeError("offline"));
+    await flush();
+    expect(notices()[1]).toContain("unknown: No confirmation: attempt 1");
+    sent.resolve(new Response(JSON.stringify(turn("DELIVERED")), { status: 200 }));
+    await flush();
+    expect(notices()).toEqual(["success: Delivered to attempt 1."]);
+  });
+
+  it("does not bring back the result of a lost check that was settled while the task was not found", async () => {
+    const first = await show("RUNNING", running);
+    type("go on");
+    await click("Send continuation");
+    const [sent] = queue.pending("POST", `${path}/turns`);
+    first.unmount();
+    const view = await show("RUNNING", replaced, { refreshToken: 0 });
+    await click(check());
+    queue.pending("POST", `${path}/turns`)[1].reject(new TypeError("offline"));
+    await flush();
+    queue.reply("GET", path, {}, 404);
+    await flush();
+    sent.resolve(new Response(JSON.stringify(turn("DELIVERED")), { status: 200 }));
+    await flush();
+    await answer("RUNNING", replaced);
+    view.rerender(panel({ refreshToken: 1 }));
+    await flush();
+    await answer("RUNNING", replaced);
+    expect(field().value).toBe("");
+    expect(notices()).toEqual([]);
+  });
+
+  it("is removed from the list by a late delivery, but stays with any other late reply", async () => {
+    for (const [state, left] of [["REJECTED", 1], ["PENDING", 1], ["DELIVERED", 0]] as const) {
+      resetPendingContinuations();
+      const first = await show("RUNNING", running);
+      type("go on");
+      await click("Send continuation");
+      first.unmount();
+      const second = await show("RUNNING", replaced);
+      expect(block()).toBeTruthy();
+      type("go on");
+      queue.reply("POST", `${path}/turns`, turn(state));
+      await flush();
+      expect(notices()).toEqual([left ? expect.stringContaining(title(1)) : "success: Delivered to attempt 1."]);
+      expect(pendingContinuationFor(base.id)?.parked ?? []).toHaveLength(left);
+      expect(field().value).toBe("go on");
+      second.unmount();
+    }
+  });
+
+  it("shows no unconfirmed result for a request that a late delivery has settled meanwhile", async () => {
+    for (const attempts of [running, replaced]) {
+      const first = await show("RUNNING", running);
+      type("go on");
+      await click("Send continuation");
+      first.unmount();
+      const second = await show("RUNNING", attempts);
+      await click(attempts === running ? "Check the same instruction" : check());
+      queue.reply("POST", `${path}/turns`, turn("DELIVERED"));
+      await flush();
+      await lose("/turns");
+      expect(notices()).toEqual(attempts === running ? [] : ["success: Delivered to attempt 1."]);
+      expect(field().readOnly).toBe(false);
+      expect(field().value).toBe("");
+      second.unmount();
+    }
+  });
+
+  it("settles a request that was set aside while its own reply was under way", async () => {
+    const view = await show("RUNNING", running, { refreshToken: 0 });
+    type("go on");
+    await click("Send continuation");
+    view.rerender(panel({ refreshToken: 1 }));
+    await flush();
+    await answer("RUNNING", replaced);
+    expect(block()).toBeTruthy();
+    queue.reply("POST", `${path}/turns`, turn("PENDING"), 202);
+    await flush();
+    expect(notices()).toEqual([expect.stringContaining(title(1)), "pending: Accepted for attempt 1, not delivered yet."]);
+    expect(field().value).toBe("");
+  });
+
+  it("has no control in read-only mode, and a reason while intake is paused", async () => {
+    const view = await park();
+    view.rerender(panel({ readOnly: true }));
+    expect(block()!.textContent).toContain("go on");
+    expect(block()!.querySelector("button")).toBeNull();
+    noButton(/instruction/);
+    expect(screen.queryByRole("textbox")).toBeNull();
+    view.rerender(panel({ intakePaused: true }));
+    expect(button(check()).getAttribute("aria-disabled")).toBe("true");
+    expect(document.getElementById(button(check()).getAttribute("aria-describedby")!)!.textContent).toBe("Task intake is paused, so the Controller refuses this for now.");
+    await click(check());
+    expect(turns()).toHaveLength(1);
+  });
+
+  it("opens the conversation of a narrow page, also in read-only mode", async () => {
+    stubMatchMedia(false);
+    const failed = [attempt(1, "CANCELLED"), attempt(2, "EXECUTION_FAILED")];
+    savePendingContinuation(base.id, { draft: "go on", intent: { taskID: base.id, attemptID: "attempt-1", body: "go on", key: "k-1" } });
+    const view = await show("FAILED", failed);
+    expect(block()).toBeTruthy();
+    expect(conversation().open).toBe(true);
+    view.rerender(panel({ readOnly: true }));
+    expect(conversation().open).toBe(true);
+    view.rerender(panel());
+    await click(check());
+    queue.reply("POST", `${path}/turns`, turn("DELIVERED"));
+    await flush();
+    expect(block()).toBeNull();
+    // The result is not hidden with it.
+    expect(conversation().open).toBe(true);
+  });
+
+  it("shows two of them oldest first, without a duplicate id, and leaves Ctrl+Enter to the form", async () => {
+    await park();
+    await sendAndLose("second");
+    await answer("RUNNING", [attempt(1, "CANCELLED"), attempt(2, "CANCELLED"), attempt(3, "RUNNING")]);
+    expect(notices()).toEqual([expect.stringContaining(title(1)), expect.stringContaining(title(2))]);
+    expect(block(1)!.textContent).toContain(body(1, 3));
+    expect(block(2)!.textContent).toContain(body(2, 3));
+    const ids = [...document.querySelectorAll("[id]")].map((node) => node.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    fireEvent.keyDown(button(check(2)), { key: "Enter", ctrlKey: true });
+    expect(turns()).toHaveLength(2);
+    type("third");
+    fireEvent.keyDown(field(), { key: "Enter", ctrlKey: true });
+    await flush();
+    expect(JSON.parse(turns()[2].body!)).toMatchObject({ attempt_id: "attempt-3", body: "third" });
+    await lose("/turns");
+    await click(check(2));
+    expect(turns()[3].body).toBe(turns()[1].body);
+    expect(pendingContinuationFor(base.id)?.parked?.map((intent) => intent.body)).toEqual(["go on", "second"]);
   });
 });

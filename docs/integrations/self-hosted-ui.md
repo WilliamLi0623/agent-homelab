@@ -289,8 +289,11 @@ authoritative in the Controller store.
 Continuation requests send an idempotency key generated per submit
 (`ui/src/components/continuationStore.ts`) and the UI does not resubmit on its
 own. After an uncertain reply it keeps the text and its key in memory and offers
-to check the same instruction, which repeats the identical request. A page load
-discards both.
+to check the same instruction, which repeats the identical request. The form
+stays locked until the Controller's answer settles the request, and only while
+the attempt of that request is the latest one: once a later attempt exists the
+request is set aside with its own check button, and the form writes to the latest
+attempt. A page load discards all of it.
 
 Task events cannot show whether a continuation was delivered. `GET .../events`
 and the event stream carry only an event ID, type and time

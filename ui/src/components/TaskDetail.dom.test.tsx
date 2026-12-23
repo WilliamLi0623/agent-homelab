@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import TaskDetail, { MAX_PENDING_CONTINUATIONS, pendingContinuationCount, pendingContinuationFor, resetPendingContinuations, savePendingContinuation } from "./TaskDetail";
+import { parkReplacedContinuation, settleDeliveredContinuation } from "./continuationStore";
 import { FakeEventSource, installBrowserFakes, type FetchQueue } from "../test/harness";
 
 afterEach(() => {
@@ -258,5 +259,34 @@ describe("pending continuation store bound", () => {
     expect(pendingContinuationCount()).toBe(MAX_PENDING_CONTINUATIONS + 3);
     expect(pendingContinuationFor("keyed-0")?.intent).toBeDefined();
     expect(pendingContinuationFor("draft-only")).toBeUndefined();
+  });
+
+  it("never evicts a request that was set aside, and a later send never drops it", () => {
+    const attempts = [{ id: "a", number: 1 }, { id: "b", number: 2 }];
+    const intent = { taskID: "parked", attemptID: "a", body: "b", key: "k-parked" };
+    savePendingContinuation("parked", { draft: " b ", intent });
+    expect(parkReplacedContinuation("parked", attempts.slice(0, 1))).toBeUndefined();
+    expect(parkReplacedContinuation("parked", attempts.slice(1))).toBeUndefined();
+    expect(parkReplacedContinuation("parked", attempts)).toBe(intent);
+    expect(pendingContinuationFor("parked")).toEqual({ draft: "", parked: [intent] });
+    for (let i = 0; i < MAX_PENDING_CONTINUATIONS + 5; i++) savePendingContinuation(`draft-${i}`, { draft: `d${i}` });
+    expect(pendingContinuationCount()).toBe(MAX_PENDING_CONTINUATIONS);
+    expect(pendingContinuationFor("parked")?.parked?.[0]).toBe(intent);
+
+    const later = { taskID: "parked", attemptID: "b", body: "b", key: "k-later" };
+    savePendingContinuation("parked", { draft: "b", intent: later });
+    expect(pendingContinuationFor("parked")?.parked).toEqual([intent]);
+    // The same text for two attempts: each delivery ends only its own request.
+    settleDeliveredContinuation("parked", intent);
+    expect(pendingContinuationFor("parked")).toEqual({ draft: "b", intent: later });
+    settleDeliveredContinuation("parked", later);
+    expect(pendingContinuationFor("parked")).toBeUndefined();
+  });
+
+  it("keeps a draft that is not the text of the request that is set aside", () => {
+    const intent = { taskID: "differs", attemptID: "a", body: "sent", key: "k-differs" };
+    savePendingContinuation("differs", { draft: "something else", intent });
+    expect(parkReplacedContinuation("differs", [{ id: "a", number: 1 }, { id: "b", number: 2 }])).toBe(intent);
+    expect(pendingContinuationFor("differs")).toEqual({ draft: "something else", parked: [intent] });
   });
 });

@@ -81,10 +81,11 @@ export function readBack(request: OpenRequest, attempts: readonly TaskAttempt[],
 }
 
 // A refusal of the console or its mode says nothing about an earlier request
-// that is still unconfirmed; only an answer to the request itself does.
+// that is still unconfirmed; only an answer to the request itself does. Nor
+// does 429: the Controller's rate limiter answers before the request is read.
 const NOT_ABOUT_THE_REQUEST = new Set(["auth", "access-session", "upstream-auth", "intake-paused", "read-only"]);
 export function settlesRequest(error: UIErrorLike, wasUnconfirmed: boolean): boolean {
-  return !isUncertain(error) && !(wasUnconfirmed && NOT_ABOUT_THE_REQUEST.has(error.errorClass));
+  return !isUncertain(error) && !(wasUnconfirmed && (error.status === 429 || NOT_ABOUT_THE_REQUEST.has(error.errorClass)));
 }
 
 // Names the attempt the cancellation was made for instead of claiming the

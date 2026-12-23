@@ -2,7 +2,9 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
-import { installBrowserFakes } from "./test/harness";
+import { FakeEventSource, installBrowserFakes, jsonResponse } from "./test/harness";
+import { resetPendingContinuations, pendingContinuationFor } from "./components/TaskDetail";
+import type { Task, TaskState } from "./types";
 
 afterEach(() => {
   cleanup();
@@ -349,5 +351,115 @@ describe("one way to sign in again", () => {
     expect(screen.getByText("This task could not be loaded")).toBeTruthy();
     expect(screen.getByText("Tasks could not be loaded")).toBeTruthy();
     expect(reloads()).toHaveLength(1);
+  });
+});
+
+// The whole page with its own reducer: what one read says about the others.
+describe("a task that is not found", () => {
+  const task = (id: string, state: TaskState = "SUCCEEDED"): Task => ({ id, repository: "owner/alpha", base_ref: "main", objective: `Objective ${id}`, execution_class: "worker", state });
+  let listed: Task[];
+  let codes: Record<string, number>;
+  let posts: number;
+
+  async function advance(ms: number) {
+    for (let left = ms; left > 0; left -= 5_000) await act(async () => { await vi.advanceTimersByTimeAsync(Math.min(left, 5_000)); });
+  }
+  async function start(id: string) {
+    vi.useFakeTimers();
+    localStorage.clear();
+    installBrowserFakes();
+    listed = [task("z"), task("a"), task("b")];
+    codes = {};
+    posts = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
+      if (init?.method === "POST") posts += 1;
+      const url = new URL(input, "http://example.invalid").pathname;
+      if (url === "/ui/api/status") return jsonResponse({ controller: "ok", tasks: 3, intake_paused: false, read_only: false });
+      if (url === "/ui/api/tasks") return jsonResponse({ tasks: listed }, codes.list);
+      const [, id, section] = /^\/ui\/api\/tasks\/([^/]+)(?:\/(\w+))?/.exec(url)!;
+      if (codes[id]) return jsonResponse({}, codes[id]);
+      const found = listed.find((item) => item.id === id) ?? task(id);
+      if (section === "attempts") return jsonResponse({ attempts: found.state === "RUNNING" ? [{ id: `${id}-1`, number: 1, model_profile: "worker", state: "RUNNING" }] : [] });
+      return jsonResponse(section ? { [section]: [] } : { task: found });
+    }));
+    window.history.replaceState(null, "", `#task=${id}`);
+    render(<App />);
+    await advance(1);
+  }
+  async function select(id: string) {
+    window.history.replaceState(null, "", `#task=${id}`);
+    act(() => { window.dispatchEvent(new HashChangeEvent("hashchange")); });
+    await advance(1);
+  }
+  const bar = () => screen.queryByRole("region", { name: /Not live/ });
+  const heading = () => document.getElementById("detail-title")!.textContent;
+  afterEach(() => resetPendingContinuations());
+
+  it("ends the outage of the task that was open before it", async () => {
+    await start("z");
+    codes = { a: 503, b: 404 };
+    await select("a");
+    await select("b");
+    expect(heading()).toBe("Task not found");
+    for (let i = 0; i < 10; i++) {
+      await advance(30_000);
+      expect(bar()).toBeNull();
+    }
+    expect(posts).toBe(0);
+  });
+
+  it("replaces a loaded task, ends its outage, and shows it again after a later read", async () => {
+    await start("a");
+    codes = { a: 503 };
+    listed = [task("z"), task("a", "FAILED"), task("b")];
+    await advance(45_000);
+    expect(bar()).toBeTruthy();
+    codes = { a: 404 };
+    await advance(5_000);
+    expect(heading()).toBe("Task not found");
+    for (let i = 0; i < 10; i++) {
+      await advance(30_000);
+      expect(bar()).toBeNull();
+      expect(document.body.textContent).not.toContain("Final state");
+    }
+    expect(FakeEventSource.instances.every((source) => source.closed)).toBe(true);
+    codes = {};
+    listed = [task("z"), task("a", "BLOCKED"), task("b")];
+    await advance(15_000);
+    expect(heading()).toBe("Objective a");
+    expect(posts).toBe(0);
+  });
+
+  it("leaves an outage of the list alone", async () => {
+    await start("a");
+    codes = { list: 503 };
+    await advance(45_000);
+    expect(bar()).toBeTruthy();
+    codes = { list: 503, b: 404 };
+    await select("b");
+    await advance(60_000);
+    expect(heading()).toBe("Task not found");
+    expect(bar()).toBeTruthy();
+  });
+
+  it("keeps a typed instruction and shows it again with the task", async () => {
+    await start("z");
+    listed = [task("z"), task("a", "RUNNING"), task("b")];
+    await advance(15_000);
+    await select("a");
+    fireEvent.change(screen.getByLabelText("Continue this attempt"), { target: { value: "typed" } });
+    codes = { a: 404 };
+    listed = [task("z"), task("a", "VALIDATING"), task("b")];
+    await advance(15_000);
+    expect(heading()).toBe("Task not found");
+    expect(pendingContinuationFor("a")).toEqual({ draft: "typed" });
+    codes = {};
+    listed = [task("z"), task("a", "RUNNING"), task("b")];
+    await advance(15_000);
+    // The list agrees with the last read of the task: the page is refreshed.
+    await select("b");
+    await select("a");
+    expect((screen.getByLabelText("Continue this attempt") as HTMLTextAreaElement).value).toBe("typed");
+    expect(posts).toBe(0);
   });
 });

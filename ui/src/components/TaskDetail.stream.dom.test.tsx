@@ -438,6 +438,148 @@ describe("what is read when", () => {
     expect(requested(before)).toEqual([]);
   });
 
+  it("shows a loaded task that is no longer found as not found, closes its stream and reads nothing by itself", async () => {
+    const onHealth = vi.fn();
+    const panel = (refreshToken: number, listState?: string) => <TaskDetail taskID={base.id} refreshToken={refreshToken} listState={listState} onHealth={onHealth} onTaskChanged={() => undefined} />;
+    const view = render(panel(1, "RUNNING"));
+    await flush();
+    await replyDetail("RUNNING", [attempt(1, "RUNNING")], history);
+    act(() => sources()[0].open());
+    fireEvent.change(screen.getByLabelText("Continue this attempt"), { target: { value: "typed" } });
+    view.rerender(panel(2, "RUNNING"));
+    await flush();
+    queue.reply("GET", path, { error: "no" }, 404);
+    await flush();
+    // The other reads of the same catch-up answer later and open nothing again.
+    queue.reply("GET", `${path}/attempts`, { attempts: [attempt(1, "RUNNING")] });
+    queue.reply("GET", `${path}/messages`, { messages: [] });
+    queue.reply("GET", `${path}/events?after=e1`, { events: [] });
+    await flush();
+    expect(screen.getByRole("heading", { name: "Task not found" })).toBeTruthy();
+    expect(document.querySelector(".task-detail__read, .verdict, .badge")).toBeNull();
+    expect(sources().map((source) => source.closed)).toEqual([true]);
+    const before = queue.requests.length;
+    await advance(120_000);
+    expect(requested(before)).toEqual([]);
+    // A change of the list still reads it again.
+    view.rerender(panel(2, "VALIDATING"));
+    await flush();
+    await replyCatchUp("RUNNING", [attempt(1, "RUNNING")], "e1", []);
+    expect(screen.getByRole("heading", { name: "Streamed task" })).toBeTruthy();
+    expect((screen.getByLabelText("Continue this attempt") as HTMLTextAreaElement).value).toBe("typed");
+    expect(sources().map((source) => source.closed)).toEqual([true, false]);
+    expect(queue.requests.every((request) => request.method === "GET")).toBe(true);
+  });
+
+  it("drops the waiting repetition of an older failed read when the task is not found", async () => {
+    const panel = (refreshToken: number) => <TaskDetail taskID={base.id} refreshToken={refreshToken} onTaskChanged={() => undefined} />;
+    const view = render(panel(1));
+    await flush();
+    await replyDetail("RUNNING", [attempt(1, "RUNNING")], history);
+    for (const token of [2, 3]) { view.rerender(panel(token)); await flush(); }
+    const [older, newer] = queue.pending("GET", path);
+    older.resolve(jsonResponse({}, 503));
+    await flush();
+    newer.resolve(jsonResponse({}, 404));
+    await flush();
+    expect(screen.getByRole("heading", { name: "Task not found" })).toBeTruthy();
+    const before = queue.requests.length;
+    await advance(120_000);
+    expect(requested(before)).toEqual([]);
+  });
+
+  it("drops the read back of a lost retry when the task is not found", async () => {
+    await show("FAILED", [attempt(1, "EXECUTION_FAILED")], failedHistory);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await flush();
+    queue.take("POST", `${path}/retry`).reject(new TypeError("offline"));
+    await flush();
+    queue.reply("GET", path, {}, 404);
+    await flush();
+    const before = queue.requests.length;
+    await advance(120_000);
+    expect(requested(before)).toEqual([]);
+  });
+
+  it("does not show an old sign-in problem when the task is found again", async () => {
+    const panel = (refreshToken: number) => <TaskDetail taskID={base.id} refreshToken={refreshToken} onTaskChanged={() => undefined} />;
+    const view = render(panel(1));
+    await flush();
+    await replyDetail("RUNNING", [attempt(1, "RUNNING")], history);
+    for (let i = 0; i < 3; i++) {
+      act(() => sources()[sources().length - 1].onerror?.());
+      if (i < 2) await advance(5_000);
+    }
+    await flush();
+    queue.reply("GET", "/ui/api/status", { error: "access_session_required" }, 401);
+    await flush();
+    expect(badge()).toContain("expired");
+    view.rerender(panel(2));
+    await flush();
+    queue.reply("GET", path, {}, 404);
+    await flush();
+    queue.reply("GET", `${path}/attempts`, { attempts: [] });
+    queue.reply("GET", `${path}/messages`, { messages: [] });
+    queue.reply("GET", `${path}/events?after=e1`, { events: [] });
+    await flush();
+    view.rerender(panel(3));
+    await flush();
+    await replyCatchUp("RUNNING", [attempt(1, "RUNNING")], "e1", []);
+    expect(badge()).not.toContain("expired");
+  });
+
+  it("orders a not-found answer among the other replies of the task", async () => {
+    const panel = (refreshToken: number) => <TaskDetail taskID={base.id} refreshToken={refreshToken} onTaskChanged={() => undefined} />;
+    const view = render(panel(1));
+    await flush();
+    await replyDetail("RUNNING", [attempt(1, "RUNNING")], history);
+    const reads = async (first: number) => {
+      for (const token of [first, first + 1]) { view.rerender(panel(token)); await flush(); }
+      return { tasks: queue.pending("GET", path), attempts: queue.pending("GET", `${path}/attempts`) };
+    };
+    // An older reply does not bring the old data back.
+    const first = await reads(2);
+    first.tasks[1].resolve(jsonResponse({}, 404));
+    await flush();
+    first.tasks[0].resolve(jsonResponse({ task: { ...base, state: "RUNNING" } }));
+    first.attempts[0].resolve(jsonResponse({ attempts: [attempt(1, "RUNNING")] }));
+    await flush();
+    expect(screen.getByRole("heading", { name: "Task not found" })).toBeTruthy();
+    expect(sources().every((source) => source.closed)).toBe(true);
+    for (const request of first.attempts.slice(1)) request.resolve(jsonResponse({ attempts: [] }));
+    // An older not-found does not stop the repetition of a newer failed read.
+    const second = await reads(4);
+    second.tasks[1].resolve(jsonResponse({}, 503));
+    await flush();
+    second.tasks[0].resolve(jsonResponse({}, 404));
+    await flush();
+    const before = queue.requests.length;
+    await advance(5_000);
+    expect(requested(before)).toContain("GET ");
+  });
+
+  it("does not take the focus again for an old notice when the task is found again", async () => {
+    const panel = (refreshToken: number) => <TaskDetail taskID={base.id} refreshToken={refreshToken} onTaskChanged={() => undefined} />;
+    const view = render(panel(1));
+    await flush();
+    await replyDetail("FAILED", [attempt(1, "EXECUTION_FAILED")], failedHistory);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await flush();
+    queue.take("POST", `${path}/retry`).reject(new TypeError("offline"));
+    await flush();
+    expect(document.activeElement?.classList.contains("notice")).toBe(true);
+    queue.reply("GET", path, {}, 404);
+    await flush();
+    queue.reply("GET", `${path}/attempts`, { attempts: [] });
+    view.rerender(panel(2));
+    await flush();
+    await replyCore("FAILED", [attempt(1, "EXECUTION_FAILED")]);
+    expect(document.body.textContent).toContain("a new attempt may or may not have been created");
+    // It went to the heading with the task, and stays there.
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Streamed task" }));
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
   it("reads an ended task again after one failed read, so that no outage outlives it", async () => {
     let health = INITIAL_HEALTH;
     render(<TaskDetail taskID={base.id} listState="FAILED" onHealth={(item) => { health = reduceHealth(health, item); }} onTaskChanged={() => undefined} />);

@@ -4,6 +4,7 @@ import { SessionUIError } from "../codex/api";
 import { asUIError, errorCode, isUncertain, needsPageReload, type UIErrorLike } from "./errors";
 import { INITIAL_HEALTH, pageHealth, reduceHealth, type HealthEvent, type HealthSource } from "./health";
 
+const missing: UIErrorLike = { status: 404, messageKey: "error.controller.notFound", errorClass: "not-found" };
 const outage: UIErrorLike = { status: 503, messageKey: "error.controller.unavailable", errorClass: "unavailable" };
 const expired: UIErrorLike = { status: 401, messageKey: "error.controller.accessSession", errorClass: "access-session" };
 const denied: UIErrorLike = { status: 502, messageKey: "error.controller.upstreamAuth", errorClass: "upstream-auth" };
@@ -57,6 +58,24 @@ describe("page health", () => {
   it.each(["not-found", "request", "conflict", "intake-paused", "read-only", "too-large"])("ignores %s", (errorClass) => {
     const error = { ...outage, errorClass };
     expect(after(90_000, ok("list", 1), fail("detail", 2, error), fail("detail", 3, error)).kind).toBe("ok");
+  });
+
+  it("ends a detail streak on a not-found answer, and on nothing else of it", () => {
+    const late = [ok("list", 1), ok("detail", 2), fail("detail", 3)];
+    expect(after(90_000, ...late).kind).toBe("outage");
+    expect(after(90_000, ...late, fail("detail", 4, missing))).toEqual({ kind: "ok", asOf: 1 });
+    // The streak starts anew: one failure is late again, not yet an outage.
+    expect(after(91_000, ...late, fail("detail", 4, missing), fail("detail", 91_000)).kind).toBe("late");
+    const reset = [...late, fail("detail", 4, missing)].reduce(reduceHealth, INITIAL_HEALTH);
+    expect([reset.list.lastSuccess, reset.detail.lastSuccess]).toEqual([1, 2]);
+  });
+
+  it("lets a not-found detail end neither a list outage nor a lost sign-in", () => {
+    const out = [ok("list", 1), ok("detail", 2), fail("list", 3), fail("list", 4), fail("detail", 5, missing)];
+    expect(after(5, ...out)).toMatchObject({ kind: "outage", asOf: 1 });
+    expect(after(5, ok("list", 1), fail("list", 3), fail("list", 4, missing), fail("list", 5)).kind).toBe("outage");
+    expect(after(5, ok("list", 1), fail("list", 3, expired), fail("detail", 5, missing)).kind).toBe("expired");
+    expect(after(5, ok("list", 1), fail("list", 3, denied), fail("detail", 5, missing)).kind).toBe("denied");
   });
 
   it("has no time to show when nothing was ever read", () => {

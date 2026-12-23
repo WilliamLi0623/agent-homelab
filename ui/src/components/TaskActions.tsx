@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type JSX } from "react";
+import { useEffect, useRef, useState, type JSX } from "react";
 import { useI18n } from "../i18n/context";
 import type { Message } from "../i18n/types";
 import type { Task, TaskAttempt } from "../types";
@@ -8,6 +8,7 @@ import { Notice, type NoticeTone } from "../ui/Notice";
 import { momentText } from "../ui/TimeText";
 import { stateKey, TERMINAL_TASK_STATES, type StateKind } from "./labels";
 import { formatCancellationNotice, type ActionResult, type CancelRecord, type OpenRequest } from "./uncertainRequests";
+import { useFocusArea } from "./useFocusArea";
 import { RETRYABLE_TASK_STATES, type BusyAction, type Signals } from "./useTaskDetail";
 
 const stateParams: Readonly<Record<string, StateKind>> = { "detail.continuationState": "continuation", "detail.cancel.endedOtherwise": "task" };
@@ -111,8 +112,7 @@ export function TaskActions({ task, latestAttempt, hasUnknown, intakePaused, bus
   const { t } = useI18n();
   const [confirming, setConfirming] = useState<{ attemptID?: string; number?: number }>();
   const [changed, setChanged] = useState<ActionResult>();
-  const area = useRef<HTMLDivElement>(null);
-  const hadFocus = useRef(false);
+  const area = useFocusArea();
 
   const ended = TERMINAL_TASK_STATES.has(task.state);
   // The panel names one attempt. When that is no longer the latest one, or the
@@ -123,13 +123,6 @@ export function TaskActions({ task, latestAttempt, hasUnknown, intakePaused, bus
     setConfirming(undefined);
     setChanged({ tone: "info", message: { key: "detail.cancel.changed" } });
   }, [outdated]);
-
-  // A button that disappears with the state it acted on must not drop the
-  // focus to the top of the page.
-  useLayoutEffect(() => {
-    if (hadFocus.current && document.activeElement === document.body) area.current?.focus({ preventScroll: true });
-    hadFocus.current = Boolean(area.current?.contains(document.activeElement));
-  });
 
   const canRetry = !open && RETRYABLE_TASK_STATES.has(task.state);
   const canStart = !open && !ended && !latestAttempt;
@@ -152,7 +145,7 @@ export function TaskActions({ task, latestAttempt, hasUnknown, intakePaused, bus
   }
 
   return (
-    <div ref={area} className="task-actions" tabIndex={-1} onFocus={() => { hadFocus.current = true; }} onBlur={(event) => { hadFocus.current = event.currentTarget.contains(event.relatedTarget); }}>
+    <div {...area} className="task-actions">
       <ResultSlot result={changed ?? result} />
       {open && (
         <ActionNotice key={`open-${signals.open}`} tone="unknown" title={{ key: "detail.request.lostTitle" }} message={{ key: "detail.request.lostWaiting" }} manner={signals.open ? "focus" : "quiet"} />

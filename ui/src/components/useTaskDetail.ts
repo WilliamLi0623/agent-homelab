@@ -1,11 +1,16 @@
-import { useEffect, useReducer, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { cancelTask, cancellationIntentFor, continueTask, ControllerError, getAttemptDiff, getTask, getTaskAttempts, getTaskEvents, getTaskMessages, getUIStatus, retryTask, startTaskAttempt } from "../api/controller";
 import { subscribeToTaskEvents, type StreamStatus } from "../api/events";
 import type { TaskDetailProps } from "../contracts";
+import type { Message } from "../i18n/types";
 import type { AttemptDiff, Task, TaskAttempt, TaskEvent, TaskMessage } from "../types";
+import { useAnnounce } from "../ui/Announcer";
 import { asUIError, errorCode, isUncertain, type UIErrorLike } from "../ui/errors";
 import type { Region } from "../ui/region";
-import { continuationIntentFor, isUnconfirmed, markAnswered, pendingContinuationFor, savePendingContinuation, settleDeliveredContinuation } from "./continuationStore";
+import {
+  continuationIntentFor, dropParkedContinuation, isParked, isUnconfirmed, markAnswered, parkReplacedContinuation, pendingContinuationFor, savePendingContinuation, settleDeliveredContinuation,
+  subscribeToContinuations, type ContinuationIntent,
+} from "./continuationStore";
 import { TERMINAL_TASK_STATES } from "./labels";
 import {
   clearCancelRecord, clearOpenRequest, formatCancellationNotice, readBack, READ_BACK_MS, readCancelRecord, readOpenRequest, settlesRequest, writeCancelRecord, writeOpenRequest,
@@ -25,7 +30,8 @@ export const RETRYABLE_TASK_STATES: ReadonlySet<string> = new Set(["FAILED", "BL
 export interface TaskCore { task: Task; attempts: TaskAttempt[] }
 // The custody diff of the newest COMPLETED attempt; absent without one.
 export type DiffRegion = { attempt: TaskAttempt; region: Region<AttemptDiff> } | undefined;
-export type BusyAction = "start" | "retry" | "cancel" | "continue";
+// "check": of an instruction that was set aside, beside the form.
+export type BusyAction = "start" | "retry" | "cancel" | "continue" | "check";
 // Counts the outcomes of this page, so a notice restored after a reload is
 // shown without taking the focus. 0: restored only.
 export interface Signals { open: number; cancel: number }
@@ -47,6 +53,27 @@ function ready<T>(data: T): Region<T> {
   return { phase: "ready", data, loadedAt: Date.now() };
 }
 
+// The result of a continuation request. `open` says that it left the request
+// unconfirmed: it is then old news once the request is settled elsewhere.
+interface ContinuationResult { intent: ContinuationIntent; outcome: ActionResult; open: boolean }
+
+type ContinuationReply = { state: string; error?: undefined } | { state?: undefined; error: UIErrorLike };
+
+const attemptTitle = (number: number | string): Message => ({ key: "detail.attemptNumber", params: { number } });
+const unconfirmed = (number: number | string): Message => ({ key: "detail.continuationUnknown", params: { number } });
+
+// What the Controller, or its silence, says about an instruction. `aside`: it
+// was set aside for a later attempt, so nothing about it concerns the form.
+function continuationOutcome({ state, error }: ContinuationReply, number: number | string, aside: boolean): ActionResult {
+  const code = error && errorCode(error);
+  if (state === "DELIVERED") return { tone: "success", message: { key: "detail.continuation.delivered", params: { number } } };
+  if (state === "PENDING") return { tone: "pending", message: { key: "detail.continuation.pending", params: { number } } };
+  if (state === "REJECTED" || error?.errorClass === "conflict") return { tone: "danger", message: { key: aside ? "detail.continuation.rejectedParked" : "detail.continuation.rejected", params: { number } }, code, focus: true };
+  if (state === "UNKNOWN" && aside) return { tone: "unknown", message: { key: "detail.continuation.recordedUnknown", params: { number } }, focus: true };
+  if (state === "UNKNOWN" || state === undefined) return { tone: "unknown", message: unconfirmed(number), code, focus: true };
+  return { tone: "pending", title: attemptTitle(number), message: { key: "detail.continuationState", params: { state } } };
+}
+
 // A failure keeps data that is already shown and marks it as not current.
 function failure<T>(current: Region<T>, error: UIErrorLike): Region<T> {
   return current.phase === "ready" ? { ...current, failed: error } : { phase: "error", error };
@@ -66,6 +93,7 @@ export function useTaskDetail(props: Props) {
   const { taskID, listState, refreshToken } = props;
   const handlers = useRef(props);
   handlers.current = props;
+  const announce = useAnnounce();
 
   const [core, setCore] = useState<Region<TaskCore>>({ phase: "loading" });
   const [messages, setMessages] = useState<Region<TaskMessage[]>>({ phase: "loading" });
@@ -116,6 +144,8 @@ export function useTaskDetail(props: Props) {
 
   function showCore(value: TaskCore, failed?: UIErrorLike) {
     shownCore.current = value;
+    const parked = parkReplacedContinuation(taskID, value.attempts);
+    if (parked) announce({ key: "detail.continuation.parkedTitle", params: { number: attemptNumber(parked) } });
     setCore({ phase: "ready", data: value, loadedAt: Date.now(), failed });
     handlers.current.onTaskChanged(value.task);
   }
@@ -143,10 +173,14 @@ export function useTaskDetail(props: Props) {
     if (error) {
       const order = generations.current.core;
       if (!mounted.current || generation <= order.shown) return;
+      const missing = error.errorClass === "not-found";
+      // The newer read failed otherwise and is repeated: that one decides.
+      if (missing && generation < order.failed) return;
       order.failed = Math.max(order.failed, generation);
       const reason = error;
       coreError.current = reason;
-      setCore((current) => failure(current, reason));
+      if (missing) forgetCore(generation, reason);
+      else setCore((current) => failure(current, reason));
       handlers.current.onHealth?.({ source: "detail", at: Date.now(), type: "failure", error });
       // Nothing else may ever update an active task (its stream can have ended,
       // or be silent behind the final event), a held request waits for this
@@ -158,8 +192,7 @@ export function useTaskDetail(props: Props) {
       const state = shownCore.current?.task.state;
       const listed = handlers.current.listState;
       const settled = state !== undefined && TERMINAL_TASK_STATES.has(state) && (!listed || listed === state) && !readOpenRequest(taskID);
-      if (error.errorClass === "not-found") clearTimeout(eventsTimer.current);
-      else if ((!settled || error.errorClass === "unavailable") && !refreshTimer.current) scheduleRefresh({ catchUp: true, retry: true });
+      if (!missing && (!settled || error.errorClass === "unavailable") && !refreshTimer.current) scheduleRefresh({ catchUp: true, retry: true });
       return;
     }
     if (!reply || !claim("core", generation)) return;
@@ -170,6 +203,25 @@ export function useTaskDetail(props: Props) {
     settleRecords(reply, startedAt);
     followDiff(reply, catchingUp);
     followStream(reply.task);
+  }
+
+  // "Not found" is an answer about the task, not a failed read: the data shown
+  // so far is not kept, older replies cannot bring it back, and nothing asks
+  // again by itself. Drafts and the records of open requests stay stored.
+  function forgetCore(generation: number, error: UIErrorLike) {
+    claim("core", generation);
+    if (shownCore.current) announce({ key: "detail.notFound.title" });
+    shownCore.current = undefined;
+    setCore({ phase: "error", error });
+    clearTimeout(refreshTimer.current?.timer);
+    refreshTimer.current = undefined;
+    clearTimeout(eventsTimer.current);
+    clearTimeout(readBackTimer.current);
+    subscription.current?.close();
+    subscription.current = undefined;
+    setSessionExpired(false);
+    // A notice that comes back with the task is not the outcome of an action.
+    setSignals({ open: 0, cancel: 0 });
   }
 
   async function readMessages(): Promise<void> {
@@ -410,11 +462,14 @@ export function useTaskDetail(props: Props) {
   }, [refreshToken]);
 
   // The list saw another state than this view: read once per such state.
+  // A task that is no longer found is compared by the state it had.
   const shownState = core.phase === "ready" ? core.data.task.state : undefined;
+  const lastState = useRef<string | undefined>(undefined);
   const comparedListState = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (!listState || !shownState) return;
-    if (listState === shownState) {
+    lastState.current = shownState ?? lastState.current;
+    if (!listState || !lastState.current) return;
+    if (listState === lastState.current) {
       comparedListState.current = undefined;
     } else if (comparedListState.current !== listState) {
       comparedListState.current = listState;
@@ -427,7 +482,8 @@ export function useTaskDetail(props: Props) {
   const busyAction = useRef<BusyAction | undefined>(undefined);
   const [busy, setBusy] = useState<BusyAction>();
   const [result, setResult] = useState<ActionResult | undefined>(() => props.initialNotice && { tone: "success", message: props.initialNotice });
-  const [continuationResult, setContinuationResult] = useState<ActionResult>();
+  const [continuationResult, setContinuationResult] = useState<ContinuationResult>();
+  const [parkedResult, setParkedResult] = useState<ContinuationResult>();
   const [open, setOpen] = useState<OpenRequest>();
   const [cancellation, setCancellation] = useState<CancelRecord>();
   const [signals, setSignals] = useState<Signals>({ open: 0, cancel: 0 });
@@ -447,9 +503,12 @@ export function useTaskDetail(props: Props) {
   // The task a confirmed mutation returned. Reads that were already on their
   // way are older than it and are dropped.
   function showMutation(task: Task, attempt?: TaskAttempt) {
+    // Not found meanwhile: without its attempts the task is not shown before
+    // the read that follows every confirmed mutation.
+    if (!shownCore.current) return;
     const generation = next("core");
     if (!claim("core", generation)) return;
-    const attempts = shownCore.current?.attempts ?? [];
+    const { attempts } = shownCore.current;
     showCore({ task, attempts: attempt ? [...attempts.filter((item) => item.id !== attempt.id), attempt] : attempts });
     followStream(task);
   }
@@ -573,63 +632,80 @@ export function useTaskDetail(props: Props) {
     else setCancellation(undefined);
   }
 
-  // The store is the only copy of the draft and its unconfirmed request, so a
-  // reply that arrives after the task was left still settles them.
-  const [, redraw] = useReducer((count: number) => count + 1, 0);
-  const pending = pendingContinuationFor(taskID);
-  const checking = isUnconfirmed(pending?.intent);
-  const draft = checking ? pending!.intent!.body : pending?.draft ?? "";
+  // The store is the only copy of the draft and its unconfirmed requests, so a
+  // reply that arrives after the task was left still settles them, and the
+  // panel shown by then is drawn again.
+  const pending = useSyncExternalStore(subscribeToContinuations, () => pendingContinuationFor(taskID));
+  const held = isUnconfirmed(pending?.intent) ? pending?.intent : undefined;
+  const parked = pending?.parked ?? [];
+  const draft = held ? held.body : pending?.draft ?? "";
+
+  // The raw id stands in for an attempt that is not in the list.
+  function attemptNumber(intent: ContinuationIntent): number | string {
+    return shownCore.current?.attempts.find((item) => item.id === intent.attemptID)?.number ?? intent.attemptID;
+  }
+
+  // A block that a reply to an earlier panel removed does not vanish in silence.
+  // The same holds for a reply to this panel, whose own result then replaces it.
+  useEffect(() => subscribeToContinuations((intent) => {
+    if (intent?.taskID !== taskID || !shownCore.current) return;
+    setParkedResult({ intent, outcome: continuationOutcome({ state: "DELIVERED" }, attemptNumber(intent), true), open: false });
+  }), [taskID]);
 
   function setDraft(text: string) {
     savePendingContinuation(taskID, { draft: text });
-    redraw();
   }
 
-  async function sendContinuation() {
+  function sendContinuation() {
     const attempt = latestOf(shownCore.current?.attempts ?? []);
     const entry = pendingContinuationFor(taskID);
-    const held = isUnconfirmed(entry?.intent) ? entry?.intent : undefined;
     const body = entry?.draft.trim() ?? "";
-    if (!held && (!attempt || !body)) return;
-    if (!begin("continue")) return;
-    const intent = held ?? continuationIntentFor(entry?.intent, taskID, attempt!.id, body);
-    savePendingContinuation(taskID, { intent });
-    setContinuationResult(undefined);
-    const number = shownCore.current?.attempts.find((item) => item.id === intent.attemptID)?.number ?? intent.attemptID;
-    const rejected: ActionResult = { tone: "danger", message: { key: "detail.continuation.rejected" }, focus: true };
-    const unknown: ActionResult = { tone: "unknown", message: { key: "detail.continuationUnknown" }, focus: true };
-    let outcome: ActionResult;
-    let readAgain = true;
+    if (isUnconfirmed(entry?.intent)) void requestContinuation(entry.intent, "continue", true);
+    else if (attempt && body) void requestContinuation(continuationIntentFor(entry?.intent, taskID, attempt.id, body), "continue", false);
+  }
+
+  function checkParked(intent: ContinuationIntent) {
+    if (isParked(intent)) void requestContinuation(intent, "check", true);
+  }
+
+  // Sends one request for this very intent. A repetition of an unconfirmed one
+  // is how the Controller's record of it is read.
+  async function requestContinuation(intent: ContinuationIntent, action: "continue" | "check", repeated: boolean) {
+    if (!begin(action)) return;
+    if (action === "continue") savePendingContinuation(taskID, { intent });
+    (action === "continue" ? setContinuationResult : setParkedResult)(undefined);
+    const number = attemptNumber(intent);
+    let reply: ContinuationReply;
     try {
-      const { state } = await continueTask(intent.taskID, intent.attemptID, intent.body, intent.key);
-      if (state === "DELIVERED") {
-        settleDeliveredContinuation(taskID, intent);
-        outcome = { tone: "success", message: { key: "detail.continuation.delivered", params: { number } } };
-      } else if (state === "PENDING") {
-        outcome = { tone: "pending", message: { key: "detail.continuation.pending" } };
-      } else if (state === "REJECTED") {
-        outcome = rejected;
-      } else if (state === "UNKNOWN") {
-        outcome = unknown;
-      } else {
-        outcome = { tone: "pending", message: { key: "detail.continuationState", params: { state: String(state) } } };
-      }
-      if (["DELIVERED", "PENDING", "REJECTED"].includes(state)) markAnswered(intent);
+      reply = { state: String((await continueTask(intent.taskID, intent.attemptID, intent.body, intent.key)).state) };
     } catch (cause: unknown) {
-      const error = asUIError(cause, "error.task.continuationFailed");
-      if (settlesRequest(error, held !== undefined)) markAnswered(intent);
-      if (isUncertain(error)) outcome = { ...unknown, code: errorCode(error) };
-      else if (error.errorClass === "conflict") outcome = { ...rejected, code: errorCode(error) };
-      else {
-        readAgain = false;
-        outcome = mounted.current ? refused(error) : refusal(error);
-      }
+      reply = { error: asUIError(cause, "error.task.continuationFailed") };
     }
     finish();
-    if (!mounted.current) return;
-    setContinuationResult(outcome);
-    if (readAgain) catchUp();
+    // A later attempt may have appeared while the request was under way.
+    const aside = action === "check" || isParked(intent);
+    const stored = aside ? isParked(intent) : pendingContinuationFor(taskID)?.intent === intent;
+    const settled = reply.error ? settlesRequest(reply.error, repeated || aside) : reply.state === "REJECTED" || (reply.state === "PENDING" && !aside);
+    if (reply.state === "DELIVERED") settleDeliveredContinuation(taskID, intent);
+    // A refusal that nobody sees leaves the request to the next check.
+    else if (settled && aside && mounted.current) dropParkedContinuation(intent);
+    if (!aside && (settled || reply.state === "DELIVERED")) markAnswered(intent);
+    // Gone from the store: the same request, sent by an earlier panel, was
+    // answered as delivered meanwhile. A lesser answer adds nothing to that.
+    if (!mounted.current || (!stored && reply.state !== "DELIVERED")) return;
+    const { error } = reply;
+    const definite = error && !isUncertain(error) && error.errorClass !== "conflict";
+    const outcome = definite ? { ...refused(error), title: attemptTitle(number) } : continuationOutcome(reply, number, aside);
+    if (aside) setParkedResult({ intent, outcome, open: isParked(intent) });
+    else setContinuationResult({ intent, outcome, open: isUnconfirmed(intent) });
+    if (!definite) catchUp();
   }
+
+  // An open result ends with the lock or the block it belongs to.
+  const formResult = continuationResult && (!continuationResult.open || continuationResult.intent === held) ? continuationResult.outcome : undefined;
+  const checkResult = parkedResult && (!parkedResult.open || parked.includes(parkedResult.intent)) ? parkedResult.outcome : undefined;
+  // Why the form is locked when this panel did not see it happen.
+  const lockedBy = held && !formResult && busy !== "continue" ? unconfirmed(attemptNumber(held)) : undefined;
 
   return {
     core, messages, events, diff, stream, sessionExpired, malformedEvent,
@@ -642,6 +718,7 @@ export function useTaskDetail(props: Props) {
     start: () => void requestAttempt("start"),
     retry: () => void requestAttempt("retry"),
     cancel, checkCancellation,
-    continuation: { draft, checking, result: continuationResult, setDraft, send: () => void sendContinuation() },
+    continuation: { draft, checking: held !== undefined, lockedBy, result: formResult, setDraft, send: sendContinuation },
+    parked: { requests: parked, result: checkResult, check: checkParked },
   };
 }

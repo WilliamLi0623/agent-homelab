@@ -27,7 +27,9 @@ import { stateKey, TERMINAL_ATTEMPT_STATES, TERMINAL_TASK_STATES } from "./label
 import { ResultSlot, TaskActions } from "./TaskActions";
 import { TaskFacts } from "./TaskFacts";
 import { CopyableID, TaskVerdict } from "./TaskVerdict";
+import { useFocusArea } from "./useFocusArea";
 import { useTaskDetail, type DiffRegion, type TaskCore } from "./useTaskDetail";
+import { ParkedContinuations } from "./ParkedContinuations";
 import { latestOf, taskVerdict, type VerdictKind } from "./verdict";
 
 export { formatHistoricalAttemptProfile } from "./AttemptList";
@@ -67,6 +69,8 @@ function TaskPanel(props: TaskDetailProps): JSX.Element {
 
   const task = core.phase === "ready" ? core.data.task : seed?.id === taskID ? seed : undefined;
   const notFound = core.phase === "error" && core.error.errorClass === "not-found";
+  // The controls of a task that is gone were unmounted with it.
+  const area = useFocusArea<HTMLElement>(() => { if (notFound) document.getElementById(DETAIL_HEADING_ID)?.focus(); });
   useStateAnnouncement(core.phase === "ready" ? core.data.task.state : undefined);
 
   function readLine(): string | undefined {
@@ -77,7 +81,7 @@ function TaskPanel(props: TaskDetailProps): JSX.Element {
   }
 
   return (
-    <article className="task-detail" aria-labelledby={DETAIL_HEADING_ID}>
+    <article ref={area.ref} onFocus={area.onFocus} onBlur={area.onBlur} className="task-detail" aria-labelledby={DETAIL_HEADING_ID}>
       <header className="task-detail__header">
         {task && !notFound && <StateBadge kind="task" code={task.state} />}
         {/* One heading element in every phase, so a focus on it survives them. */}
@@ -136,7 +140,7 @@ interface LoadedTaskProps extends TaskCore {
 
 function LoadedTask({ task, attempts, detail, readOnly, intakePaused, wide, level, onCheckIntake, onToggled }: LoadedTaskProps): JSX.Element {
   const { t, format } = useI18n();
-  const { messages, events, continuation } = detail;
+  const { messages, events, continuation, parked } = detail;
   const latestAttempt = latestOf(attempts);
   const diff = detail.diff?.region.phase === "ready" ? detail.diff.region.data : undefined;
   const verdict = taskVerdict(task, attempts, diff);
@@ -148,8 +152,9 @@ function LoadedTask({ task, attempts, detail, readOnly, intakePaused, wide, leve
   const blocked: Message | undefined = intakePaused ? { key: "detail.action.paused" }
     : continuation.checking || latestAttempt?.state === "RUNNING" ? undefined : { key: "detail.continueWait" };
   const form = showForm
-    ? <ContinueForm draft={continuation.draft} onDraft={continuation.setDraft} checking={continuation.checking} sending={detail.busy === "continue"} busy={detail.busy !== undefined} blocked={blocked} result={continuation.result} onSend={continuation.send} onCheckIntake={intakePaused ? onCheckIntake : undefined} />
+    ? <ContinueForm draft={continuation.draft} onDraft={continuation.setDraft} checking={continuation.checking} lockedBy={continuation.lockedBy} sending={detail.busy === "continue"} busy={detail.busy !== undefined} blocked={blocked} result={continuation.result} onSend={continuation.send} onCheckIntake={intakePaused ? onCheckIntake : undefined} />
     : !readOnly && <ResultSlot result={continuation.result} />;
+  const setAside = <ParkedContinuations requests={parked.requests} attempts={attempts} result={parked.result} busy={detail.busy !== undefined} blocked={intakePaused ? t("detail.action.paused") : undefined} onCheck={readOnly ? undefined : parked.check} />;
 
   // "Live" is not said beside data that the last read could not confirm.
   const contradicted = detail.stream === "live" && detail.core.phase === "ready" && detail.core.failed !== undefined;
@@ -161,7 +166,7 @@ function LoadedTask({ task, attempts, detail, readOnly, intakePaused, wide, leve
     conversation: {
       title: t("detail.conversation"),
       summary: count(messages, (value) => t("detail.messageCount", { count: value })),
-      content: <Conversation region={messages} writable={!readOnly} form={form} onRetry={detail.reloadMessages} />,
+      content: <Conversation region={messages} writable={!readOnly} parked={setAside} form={form} onRetry={detail.reloadMessages} />,
     },
     events: {
       title: t("detail.events"),
@@ -178,7 +183,8 @@ function LoadedTask({ task, attempts, detail, readOnly, intakePaused, wide, leve
     const chosen = toggles.get(task.id)?.[id];
     if (chosen !== undefined) return chosen;
     if (wide) return true;
-    return (id === shown[0] && id !== "diff") || (id === "conversation" && !readOnly && (continuation.checking || continuation.result !== undefined));
+    if (id === shown[0] && id !== "diff") return true;
+    return id === "conversation" && (parked.requests.length > 0 || parked.result !== undefined || (!readOnly && (continuation.checking || continuation.result !== undefined)));
   }
 
   return (

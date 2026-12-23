@@ -39,6 +39,14 @@ export function reduceHealth(state: HealthState, event: HealthEvent): HealthStat
     if (state.blocked?.kind === "expired" && kind === "denied") return state;
     return { ...state, blocked: { kind, source: event.source, error: event.error } };
   }
+  // The answer to the detail read is that the task does not exist for this
+  // page. Something answered, and no later read of that task would end the
+  // streak, so the bar would outlive the outage. This narrows the rule of the
+  // UI spec that not-found never feeds health: it still starts and lengthens no
+  // streak, and it is no success, so the time of the data stays.
+  if (event.error.errorClass === "not-found" && event.source === "detail") {
+    return { ...state, detail: { lastSuccess: state.detail.lastSuccess, failures: 0 } };
+  }
   // Every other class describes one request, not the connection. The mode read
   // has its own chip and never reports an outage.
   if (event.error.errorClass !== "unavailable" || event.source === "status") return state;

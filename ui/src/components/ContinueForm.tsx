@@ -3,7 +3,7 @@ import { useI18n } from "../i18n/context";
 import type { Message } from "../i18n/types";
 import { Button } from "../ui/Button";
 import { Field } from "../ui/Field";
-import { CheckIntake, ResultSlot } from "./TaskActions";
+import { ActionNotice, CheckIntake, ResultSlot } from "./TaskActions";
 import type { ActionResult } from "./uncertainRequests";
 
 interface ContinueFormProps {
@@ -12,6 +12,8 @@ interface ContinueFormProps {
   // The text belongs to a request without a confirmed outcome: it is shown
   // read-only and only the identical request can be sent.
   checking: boolean;
+  // Says so when no result of this panel does.
+  lockedBy?: Message;
   // `sending` is this form's own request; `busy` any request of the task.
   sending: boolean;
   busy: boolean;
@@ -22,7 +24,7 @@ interface ContinueFormProps {
   onCheckIntake?(): void;
 }
 
-export function ContinueForm({ draft, onDraft, checking, sending, busy, blocked, result, onSend, onCheckIntake }: ContinueFormProps): JSX.Element {
+export function ContinueForm({ draft, onDraft, checking, lockedBy, sending, busy, blocked, result, onSend, onCheckIntake }: ContinueFormProps): JSX.Element {
   const { t } = useI18n();
   const field = useRef<HTMLTextAreaElement>(null);
   const fieldError = result?.field ? t.message(result.message) : undefined;
@@ -54,6 +56,7 @@ export function ContinueForm({ draft, onDraft, checking, sending, busy, blocked,
       <Field id="continuation-body" label={t("detail.continueLabel")} error={fieldError}>
         {(attributes) => <textarea {...attributes} ref={field} rows={3} dir="auto" value={draft} readOnly={checking} onChange={(event) => onDraft(event.target.value)} onKeyDown={onKeyDown} placeholder={t("detail.continuePlaceholder")} />}
       </Field>
+      {lockedBy && <ActionNotice tone="unknown" message={lockedBy} manner="quiet" />}
       <ResultSlot result={result?.field ? undefined : result} />
       <div className="task-actions__row">
         <Button type="submit" variant="primary" busy={busy} unavailable={blocked && t.message(blocked)}>

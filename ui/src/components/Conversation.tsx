@@ -8,18 +8,22 @@ import type { Region } from "../ui/region";
 import { TimeText } from "../ui/TimeText";
 import { UserText } from "../ui/UserText";
 import { roleKey } from "./labels";
+import { useFocusArea } from "./useFocusArea";
 
 const NEWEST = 5;
 
 interface ConversationProps {
   region: Region<TaskMessage[]>;
   writable: boolean;
+  // Requests that were set aside, and the form, in this order.
+  parked: ReactNode;
   form?: ReactNode;
   onRetry(): void;
 }
 
-export function Conversation({ region, writable, form, onRetry }: ConversationProps): JSX.Element {
+export function Conversation({ region, writable, parked, form, onRetry }: ConversationProps): JSX.Element {
   const { t } = useI18n();
+  const requests = useFocusArea();
   return (
     <div className="conversation">
       <RegionState region={region} loading={t("common.loading")} errorTitle={t("detail.sectionFailed")} onRetry={onRetry} errorActions={<Button onClick={onRetry}>{t("common.tryAgain")}</Button>}
@@ -28,7 +32,7 @@ export function Conversation({ region, writable, form, onRetry }: ConversationPr
       </RegionState>
       {region.phase === "ready" && region.failed && <Freshness at={region.loadedAt} failed />}
       {writable && <p className="region-text">{t("detail.message.deliveryNote")}</p>}
-      {form}
+      <div {...requests} className="conversation__requests">{parked}{form}</div>
     </div>
   );
 }

@@ -65,5 +65,9 @@ describe("what settles a request", () => {
       expect(settlesRequest(error(name), true)).toBe(false);
     }
     expect(settlesRequest(error("conflict"), true)).toBe(true);
+    // The rate limiter answers before anything reads the request.
+    expect(settlesRequest({ ...error("request"), status: 429 }, true)).toBe(false);
+    expect(settlesRequest({ ...error("request"), status: 429 }, false)).toBe(true);
+    expect(settlesRequest({ ...error("request"), status: 400 }, true)).toBe(true);
   });
 });

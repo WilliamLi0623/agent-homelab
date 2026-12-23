@@ -46,6 +46,9 @@
 .conversation > *, .timeline > *, .custody > * { max-inline-size: 100%; }
 .conversation > :is(ol, form, div), .timeline > ol, .custody > div { inline-size: 100%; }
 .conversation__list { gap: var(--s2); }
+.conversation__requests { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s3); }
+.conversation__requests:empty { display: none; }
+.conversation__requests .notice .user-text { margin-block-start: var(--s1); white-space: pre-wrap; }
 .conversation__message { border-inline-start: 3px solid var(--line); padding: var(--s2) var(--s3); background: var(--well); font-size: var(--text-ui); }
 .conversation__message[data-role="user"] { border-inline-start-color: var(--accent); background: var(--selected); }
 .conversation__meta { display: flex; flex-wrap: wrap; gap: 0 var(--s2); font-size: var(--text-meta); }
