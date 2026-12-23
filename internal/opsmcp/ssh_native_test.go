@@ -438,31 +438,41 @@ func TestX4NativePreflightAndPollBound(t *testing.T) {
 	starting := remoteQuote(string(x4JSON(t, p)))
 	p.State = "running"
 	running := remoteQuote(string(x4JSON(t, p)))
-	// Repetition is counted by the peer, not timed: it answers "starting" to its
-	// first two status calls and "running" to its third, so the result does not
-	// depend on how many SSH processes fit inside a caller deadline. Elapsed time
-	// has only a lower bound, which a slow machine can only make easier to meet.
+	// Repetition is counted by the peer, not timed against the wall clock: it
+	// answers "starting" to its first two status calls and "running" to its third.
+	// The three real fake-SSH processes run on synctest's fake clock, which only
+	// advances while every goroutine in the bubble is durably blocked. The two
+	// pauses are; waiting for a process and reading its pipes are not. So the
+	// elapsed time is exactly two intervals on any machine, and any other wait in
+	// the loop shows up in it.
+	// synctest's documentation advises against external processes in a bubble.
+	// This relies on process wait and pipe I/O not being durably blocking; do not
+	// "fix" that. The cost: no fake deadline can stop a hung peer in here, only
+	// go test's -timeout can, so this peer uses shell builtins only.
 	repeats := filepath.Join(t.TempDir(), "calls")
 	x4Write(t, s.config.SSHBinary, "#!/bin/sh\nfor command do :; done\nprintf '%s\\n' \"$command\" >> "+remoteQuote(repeats)+
 		"\nseen=0\nwhile read -r line; do seen=$((seen+1)); done < "+remoteQuote(repeats)+
 		"\nif test \"$seen\" -lt 3; then printf '%s' "+starting+"; else printf '%s' "+running+"; fi\n")
-	started := time.Now()
-	rec, err := n.GetRun(x4Timeout(t, 10*time.Second), runIdentity(r))
-	if elapsed := time.Since(started); err != nil || rec.Status != RunStatusRunning || elapsed < 2*nativePollInterval {
-		t.Fatal("poll did not repeat at its interval", rec, err, elapsed)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		rec, err := n.GetRun(t.Context(), runIdentity(r))
+		if elapsed := time.Since(started); err != nil || rec.Status != RunStatusRunning || elapsed != 2*nativePollInterval {
+			t.Fatal("poll did not repeat at its interval", rec, err, elapsed)
+		}
+	})
 	if count := x4Count(t, repeats, "status"); count != 3 {
 		t.Fatal("poll did not stop at the first settled reply", count)
 	}
 	// The bound below once also required a second status call inside its 100 ms
 	// deadline, which held only on a fast machine. This bounds the constant only;
-	// TestX4NativePauseWaitsOneInterval checks the pause that is actually taken.
+	// the bubble above and TestX4NativePauseWaitsOneInterval check the waits that
+	// are actually taken.
 	if nativePollInterval > 75*time.Millisecond {
 		t.Fatal("poll interval too long for a short caller deadline", nativePollInterval)
 	}
 	x4Write(t, s.config.SSHBinary, "#!/bin/sh\nfor command do :; done\nprintf '%s\\n' \"$command\" >> "+remoteQuote(calls)+"\nprintf '%s' "+starting+"\n")
-	started = time.Now()
-	rec, err = n.GetRun(x4Timeout(t, 100*time.Millisecond), runIdentity(r))
+	started := time.Now()
+	rec, err := n.GetRun(x4Timeout(t, 100*time.Millisecond), runIdentity(r))
 	if !errors.Is(err, ErrOutcomeUncertain) || rec.Status != RunStatusUnknown || time.Since(started) > 1500*time.Millisecond {
 		t.Fatal("poll exceeded total bound", rec, err)
 	}
@@ -486,7 +496,8 @@ func TestX4NativePreflightAndPollBound(t *testing.T) {
 }
 
 // nativePause is what paces pollRun. On synctest's fake clock its length is
-// exact on any machine, and a caller that has already given up is not held.
+// exact on any machine; a caller that has already given up is not held, and one
+// that gives up midway is released at that moment.
 func TestX4NativePauseWaitsOneInterval(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -499,6 +510,12 @@ func TestX4NativePauseWaitsOneInterval(t *testing.T) {
 		started = time.Now()
 		if err := nativePause(ctx); !errors.Is(err, ErrOutcomeUncertain) || time.Since(started) != 0 {
 			t.Fatal("cancelled pause waited", err, time.Since(started))
+		}
+		ctx, cancel = context.WithTimeout(t.Context(), nativePollInterval/2)
+		defer cancel()
+		started = time.Now()
+		if err := nativePause(ctx); !errors.Is(err, ErrOutcomeUncertain) || time.Since(started) != nativePollInterval/2 {
+			t.Fatal("pause outlasted its caller", err, time.Since(started))
 		}
 	})
 }
