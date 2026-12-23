@@ -1,0 +1,18 @@
+{
+  "method": "item/commandExecution/requestApproval",
+  "id": 0,
+  "params": {
+    "kind": "command",
+    "threadId": "0199c1de-7a00-7000-8000-000000000001",
+    "turnId": "0199c1de-7a00-7000-8000-000000000002",
+    "itemId": "call_1",
+    "startedAtMs": 1798027811223,
+    "environmentId": "local",
+    "reason": "Create the probe folder?",
+    "command": "\"C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe\" -Command 'mkdir zz-approval-probe'",
+    "cwd": "C:\\src\\project",
+    "commandActions": [{ "type": "unknown", "command": "mkdir zz-approval-probe" }],
+    "proposedExecpolicyAmendment": ["mkdir", "zz-approval-probe"],
+    "availableDecisions": ["accept", { "acceptWithExecpolicyAmendment": { "execpolicy_amendment": ["mkdir", "zz-approval-probe"] } }, "cancel"]
+  }
+}
