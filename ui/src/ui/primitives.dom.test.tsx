@@ -84,6 +84,12 @@ describe("Notice", () => {
     fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
     expect(onDismiss).toHaveBeenCalledOnce();
   });
+
+  it("says which notice a Dismiss button belongs to", () => {
+    render(<><Notice tone="warning" onDismiss={() => undefined}>first warning</Notice><Notice tone="warning" onDismiss={() => undefined}>second warning</Notice></>);
+    const described = screen.getAllByRole("button", { name: "Dismiss" }).map((button) => document.getElementById(button.getAttribute("aria-describedby") ?? "")?.textContent);
+    expect(described).toEqual(["first warning", "second warning"]);
+  });
 });
 
 describe("RegionState", () => {
@@ -133,7 +139,7 @@ describe("HealthBar and Freshness", () => {
     expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual(["Reload page"]);
     rerender(bar({ kind: "ok", asOf: 2 }));
     expect(document.querySelector(".health-bar")).toBeNull();
-    expect(spoken("polite")).toBe("Up to date again.");
+    expect(spoken("polite")).toBe("Not live: the Controller cannot be reached Up to date again.");
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
@@ -336,6 +342,7 @@ describe("Announcer", () => {
         <button type="button" onClick={() => announce({ key: "fresh.recovered" })}>one</button>
         <button type="button" onClick={() => announce({ key: "health.expired.title" }, "assertive")}>two</button>
         <button type="button" onClick={() => setLocale("ja")}>{first.current === announce ? "stable" : "changed"}</button>
+        <button type="button" onClick={() => { announce({ key: "fresh.recovered" }); announce({ key: "common.copied" }); announce({ key: "health.expired.title" }, "assertive"); }}>three</button>
       </>
     );
   }
@@ -347,15 +354,46 @@ describe("Announcer", () => {
     fireEvent.click(one);
     expect(spoken("polite")).toBe("Up to date again.");
     const node = document.querySelector('[data-announcer="polite"] span');
+    const entries = () => [...document.querySelectorAll('[data-announcer="polite"] > *')];
     fireEvent.click(one);
-    expect(document.querySelector('[data-announcer="polite"] span')).toBe(node);
-    vi.advanceTimersByTime(5_000);
+    expect(entries()).toHaveLength(1);
+    expect(entries()[0]).toBe(node);
+    vi.advanceTimersByTime(4_999);
     fireEvent.click(one);
-    expect(document.querySelector('[data-announcer="polite"] span')).not.toBe(node);
+    expect(entries()).toHaveLength(1);
+    expect(entries()[0]).toBe(node);
+    vi.advanceTimersByTime(1);
+    fireEvent.click(one);
+    expect(entries()).toHaveLength(1);
+    expect(entries()[0]).not.toBe(node);
     fireEvent.click(two);
-    expect([spoken("polite"), spoken("assertive")]).toEqual(["", "Your sign-in expired"]);
+    expect([spoken("polite"), spoken("assertive")]).toEqual(["Up to date again.", "Your sign-in expired"]);
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("keeps every message of one moment, each in its node and element", () => {
+    render(<Page><Speaker /></Page>);
+    fireEvent.click(screen.getByRole("button", { name: "three" }));
+    const texts = (urgency: string) => [...document.querySelector(`[data-announcer="${urgency}"]`)!.children].map((node) => node.textContent);
+    expect(texts("polite")).toEqual(["Up to date again.", "Copied"]);
+    expect(texts("assertive")).toEqual(["Your sign-in expired"]);
+    // Read as one text they are still two sentences.
+    expect(spoken("polite")).toBe("Up to date again. Copied");
+  });
+
+  it.each([["one", 1_001], ["two", 5_000]])("removes older messages from both nodes with the next one (%s)", (next, later) => {
+    vi.useFakeTimers();
+    render(<Page><Speaker /></Page>);
+    fireEvent.click(screen.getByRole("button", { name: "three" }));
+    const old = [...document.querySelectorAll("[data-announcer] > *")];
+    expect(old).toHaveLength(3);
+    vi.advanceTimersByTime(later);
+    // Nothing is removed before there is something to say.
+    expect(old.every((node) => node.isConnected)).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: next }));
+    expect(old.some((node) => node.isConnected)).toBe(false);
+    expect(document.querySelectorAll("[data-announcer] > *")).toHaveLength(1);
   });
 
   it("does not repeat an old message in a new language", () => {

@@ -146,9 +146,11 @@ function SessionPage() {
   }, [pane, route.session, shown, wide]);
 
   async function startSession() {
-    if (creating) return;
+    // Without a list that was read, a start with an unknown outcome could not be
+    // recognised afterwards.
+    if (creating || !list) return;
     const { cwd, prompt } = draft;
-    const known = list && new Set(list.map(({ id }) => id));
+    const known = new Set(list.map(({ id }) => id));
     setCreating(true);
     setCreateError(undefined);
     try {
@@ -166,7 +168,7 @@ function SessionPage() {
     } catch (cause: unknown) {
       const error = asUIError(cause, "error.session.generic");
       setCreateError(error);
-      if (error.errorClass === "unavailable" && known) setBaseline((present) => present ?? known);
+      if (error.errorClass === "unavailable") setBaseline((present) => present ?? known);
     } finally {
       setCreating(false);
       void refreshList();
@@ -200,14 +202,14 @@ function SessionPage() {
         <section ref={workspace} className="session-workspace" aria-label={t("session.workspace.label")} hidden={!wide && pane === "list"}>
           {pane === "new" && <>
             {elsewhereBar}
-            <NewSessionView draft={draft} onDraft={setDraft} busy={creating} result={cwdError ? undefined : createError} cwdError={cwdError} status={status} wide={wide} onSubmit={() => void startSession()} onClose={closeNew} />
+            <NewSessionView draft={draft} onDraft={setDraft} busy={creating} result={cwdError ? undefined : createError} cwdError={cwdError} status={status} sessions={sessions} wide={wide} onSubmit={() => void startSession()} onRetry={refresh} onClose={closeNew} />
           </>}
           {pane !== "new" && selected && feed && <>
             <SessionHeader key={`header ${selected.id}`} session={selected} connection={feed.connection} retryAt={feed.retryAt} turn={feed.turn} gone={feed.gone} onBack={wide ? undefined : toList} onReconnect={() => feeds.reconnect(selected.id)}
               onInterrupt={() => "turnID" in feed.turn ? feeds.interrupt(selected.id, feed.turn.turnID) : Promise.resolve()} details={<SessionDetails session={selected} activity={feed.activity} />} />
             <ConversationView key={selected.id} entries={feed.entries} history={feed.history} historyError={feed.historyError} truncated={feed.truncated} onReload={() => feeds.reloadHistory(selected.id)} />
             {elsewhereBar}
-            <ApprovalDock sessionID={selected.id} approvals={feed.approvals} notice={feed.notices[0]} onRespond={(pending, decision) => void feeds.respond(selected.id, pending, decision)} onDismissNotice={() => dispatch({ type: "notice/dismissed", id: selected.id })} onLeave={() => composer.current?.focus()} />
+            <ApprovalDock key={`dock ${selected.id}`} approvals={feed.approvals} notices={feed.notices} noticeCount={feed.noticeCount} onRespond={(pending, decision) => void feeds.respond(selected.id, pending, decision)} onDismissNotice={(noticeID) => dispatch({ type: "notice/dismissed", id: selected.id, noticeID })} onLeave={() => composer.current?.focus()} />
             <Composer ref={composer} session={selected} draft={feed.draft} turn={feed.turn} approvalWaiting={feed.approvals.length > 0} gone={feed.gone} refused={feed.refused} mayBeStuck={feed.mayBeStuck} routeAccepted={feed.unknownRouteAccepted} reloading={feed.history === "loading"}
               onDraft={(text) => dispatch({ type: "draft", id: selected.id, text })} onSend={() => void feeds.send(selected.id, feed.draft)} onAcceptRoute={() => dispatch({ type: "route/accepted", id: selected.id })} onUnlock={() => dispatch({ type: "unlock", id: selected.id })} onReload={() => feeds.reloadHistory(selected.id)} />
           </>}

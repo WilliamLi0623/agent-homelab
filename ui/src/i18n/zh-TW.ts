@@ -382,6 +382,7 @@ export const zhTW = {
   "session.row.draft": "有未傳送的草稿",
   "session.row.notFollowed": "開啟後才會追蹤",
   "session.row.new": "在你的要求之後出現",
+  "session.form.needsList": "工作階段清單載入完成後，才能開始工作階段。",
   "session.form.cwdHint": "現有資料夾的完整路徑，例如 {example}",
   "session.form.unknownTitle": "未確認：可能已啟動工作階段",
   "session.form.unknownCopy": "在你的要求之後出現的工作階段已在清單中標示。再次新增之前，請先查看。",

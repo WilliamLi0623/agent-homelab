@@ -61,20 +61,36 @@
 .history-note { display: grid; gap: var(--s1); max-inline-size: 60ch; margin: auto; color: var(--muted); font-size: var(--text-ui); text-align: center; }
 .history-note h3 { color: var(--ink); }
 
-/* Approvals: the text scrolls, the buttons do not. */
+/* Approvals. The dock is bounded as a whole. The list of notices and the text
+   of the request share what the headings and buttons leave, and scroll; only
+   their two rows can be smaller than their content. The card has no box of its
+   own, so its parts are rows of the dock. The lower bound is what all rows need
+   at their smallest, with the list and without it. */
 .approval-elsewhere { display: grid; gap: var(--s2); padding-block: var(--s2); }
-.approval-dock { display: grid; gap: var(--s2); border-block-start: 1px solid var(--state-warn-fg); padding-block: var(--s2); }
-.approval { display: flex; flex-direction: column; gap: var(--s2); min-inline-size: 0; max-block-size: max(14rem, min(50dvh, 100dvh - 25rem)); }
+.approval-dock { display: grid; align-content: start; gap: var(--s2); max-block-size: max(15rem, min(50dvh, 100dvh - 24rem)); border-block-start: 1px solid var(--state-warn-fg); padding-block: var(--s2); grid-template-columns: minmax(0, 1fr); grid-auto-rows: max-content; overflow-y: auto; }
+.approval-dock--card { grid-template-rows: max-content minmax(2.5rem, max-content); }
+.approval-dock--card.approval-dock--notices { max-block-size: max(19rem, min(50dvh, 100dvh - 24rem)); grid-template-rows: minmax(3.5rem, max-content) max-content minmax(2.5rem, max-content); }
+.approval-notices { display: grid; align-content: start; gap: var(--s2); max-block-size: max(6rem, 25dvh); grid-template-columns: minmax(0, 1fr); overflow-y: auto; }
+.approval-notices > .notice:focus-visible { outline-offset: -2px; }
+/* Dismiss stands beside the text and stays at the top of the visible part of
+   its notice. A notice is therefore never lower than 54px, which the smallest
+   row of the list (3.5rem) still shows whole. */
+.approval-notices > .notice { padding-block: var(--s1); }
+.approval-notices > .notice > .icon { margin-block-start: calc(var(--s2) + .15em); }
+.approval-notices .notice__body { grid-template-columns: minmax(0, 1fr) fit-content(50%); gap: var(--s2); }
+.approval-notices .notice__text { padding-block: var(--s2); }
+.approval-notices .notice__actions { position: sticky; inset-block-start: 0; align-self: start; margin: 0; }
+.approval { display: contents; }
 .approval__heading { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--s2); font-size: var(--text-meta); }
 .approval__heading > .icon { color: var(--state-warn-fg); }
 .approval__heading h3 { font-size: var(--text-ui); }
 .approval__heading > span { margin-inline-start: auto; color: var(--muted); }
-.approval__text { display: grid; flex: 0 1 auto; align-content: start; gap: var(--s2); min-block-size: 2.5rem; max-inline-size: 78ch; font-size: var(--text-ui); }
+.approval__text { display: grid; align-content: start; gap: var(--s2); max-inline-size: 78ch; font-size: var(--text-ui); }
 .approval__text > .code--block { border: 1px solid var(--line); border-radius: var(--radius); padding: var(--s2); background: var(--well); }
 .approval__cwd { color: var(--muted); font-size: var(--text-meta); }
 .approval__cwd .code { color: var(--ink); }
 .approval__missing { color: var(--state-warn-fg); }
-.approval__actions { display: flex; flex: none; flex-wrap: wrap; gap: var(--s2); background: var(--surface); }
+.approval__actions { display: flex; flex-wrap: wrap; gap: var(--s2); background: var(--surface); }
 
 /* Composer */
 .turn-composer { display: grid; gap: var(--s2); border-block-start: 1px solid var(--line); padding-block: var(--s2) max(var(--s2), env(safe-area-inset-bottom)); }
@@ -102,9 +118,12 @@
 @media (max-height: 30em) {
   .session-app { block-size: auto; min-block-size: 100dvh; scroll-padding-block-end: 4rem; }
   .session-layout { flex: 1 0 auto; }
-  .session-sidebar, .session-workspace, .conversation-stream, .approval__text { overflow: visible; }
+  .session-sidebar, .session-workspace, .conversation-stream, .approval-dock, .approval-notices, .approval__text { overflow: visible; }
   .session-workspace > .conversation { flex: none; }
-  .approval { max-block-size: none; }
+  .approval-dock.approval-dock, .approval-notices { max-block-size: none; grid-template-rows: none; }
+  .approval-notices .notice__body { grid-template-columns: minmax(0, 1fr); }
+  .approval-notices .notice__actions { position: static; }
+  .approval { display: flex; flex-direction: column; gap: var(--s2); }
   .session-header__details { max-block-size: none; overflow: visible; }
   .conversation__newer { position: static; align-self: center; margin-block: var(--s2); }
   .approval__actions { position: sticky; inset-block-end: 0; padding-block: var(--s2); }

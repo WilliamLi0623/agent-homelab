@@ -14,6 +14,12 @@ export interface ActivityEntry {
   decision?: string;
 }
 
+// One occurrence of a warning. The object stays the same until it is removed.
+export interface QueuedNotice {
+  id: number;
+  message: Message;
+}
+
 export interface SessionFeed {
   entries: ConversationEntry[];
   history: "none" | "loading" | "ready" | "failed";
@@ -29,8 +35,10 @@ export interface SessionFeed {
   recordTurn?: string;
   lastCompleted?: string;
   approvals: PendingApproval[];
-  // Shown above the composer until dismissed, the oldest first.
-  notices: Message[];
+  // Shown above the composer until dismissed, the newest first.
+  notices: QueuedNotice[];
+  // How many notices were ever raised; the id of the latest one.
+  noticeCount: number;
   activity: ActivityEntry[];
   draft: string;
   refused?: MessageKey;
@@ -74,14 +82,14 @@ export type SessionAction =
   | { type: "approval/conflict"; id: string; approvalID: string }
   | { type: "approval/unconfirmed"; id: string; approvalID: string }
   | { type: "approval/refused"; id: string; approvalID: string; messageKey: MessageKey }
-  | { type: "notice/dismissed"; id: string };
+  | { type: "notice/dismissed"; id: string; noticeID: number };
 
 export const INITIAL_SESSIONS: SessionsState = { feeds: {}, summaries: {}, opened: [] };
 
 const MAX_ACTIVITY = 12;
 
 const EMPTY_FEED: SessionFeed = {
-  entries: [], history: "none", truncated: false, turn: { kind: "idle" }, readCounts: false, approvals: [], notices: [], activity: [],
+  entries: [], history: "none", truncated: false, turn: { kind: "idle" }, readCounts: false, approvals: [], notices: [], noticeCount: 0, activity: [],
   draft: "", mayBeStuck: false, unknownRouteAccepted: false, connection: "idle", gone: false,
 };
 
@@ -112,8 +120,11 @@ function withActivity(feed: SessionFeed, entry: ActivityEntry): ActivityEntry[] 
   return [...feed.activity.filter(({ id }) => id !== entry.id), entry].slice(-MAX_ACTIVITY);
 }
 
-function withNotice(feed: SessionFeed, notice: Message): Message[] {
-  return feed.notices.some(({ key }) => key === notice.key) ? feed.notices : [...feed.notices, notice];
+// A repeat is news: it takes the place of the older notice of its kind, as a
+// new entry, so the list cannot grow beyond one entry of each kind.
+function withNotice(feed: SessionFeed, message: Message): Pick<SessionFeed, "notices" | "noticeCount"> {
+  const id = feed.noticeCount + 1;
+  return { notices: [{ id, message }, ...feed.notices.filter((notice) => notice.message.key !== message.key)], noticeCount: id };
 }
 
 function updateEntry(feed: SessionFeed, id: string, change: Partial<ConversationEntry>): ConversationEntry[] {
@@ -139,7 +150,7 @@ function turnStarted(feed: SessionFeed, turnID: string): SessionFeed {
     turn: feed.turn.kind === "active" && feed.turn.turnID === turnID ? feed.turn : { kind: "active", turnID },
     recordTurn: turnID,
     approvals,
-    notices: approvals.length < feed.approvals.length ? withNotice(feed, { key: "session.approval.turnEnded" }) : feed.notices,
+    ...(approvals.length < feed.approvals.length && withNotice(feed, { key: "session.approval.turnEnded" })),
     mayBeStuck: false,
     entries: feed.entries.map((entry) => entry.state === "sending" ? { ...entry, turnID, state: "sent" as const } : entry),
     activity: withActivity(feed, { id: `start-${turnID}`, label: { key: "session.activity.turnStarted" } }),
@@ -155,7 +166,7 @@ function turnCompleted(feed: SessionFeed, turnID: string, status: string): Sessi
     recordTurn: own ? undefined : feed.recordTurn,
     lastCompleted: turnID,
     approvals,
-    notices: approvals.length < feed.approvals.length ? withNotice(feed, { key: "session.approval.turnEnded" }) : feed.notices,
+    ...(approvals.length < feed.approvals.length && withNotice(feed, { key: "session.approval.turnEnded" })),
     entries: feed.entries.map((entry) => entry.turnID === turnID ? { ...entry, state: "complete" as const } : entry),
     activity: withActivity(feed, { id: `complete-${turnID}`, label: status ? { key: "session.activity.turnCompletedStatus", params: { status } } : { key: "session.activity.turnCompleted" } }),
   };
@@ -167,13 +178,13 @@ function approvalArrived(before: SessionFeed, notice: Extract<SessionNotice, { t
   if (!notice.supported) {
     return {
       ...feed,
-      notices: withNotice(feed, { key: "session.approval.unsupported" }),
+      ...withNotice(feed, { key: "session.approval.unsupported" }),
       activity: withActivity(feed, { id: `unsupported-${approval.id}`, label: { key: "session.activity.approvalUnsupported" } }),
     };
   }
   // Events and requests travel separately, so a request can come after the end
   // of its turn. Nothing waits for the answer then.
-  if (feed.lastCompleted === approval.turnId) return { ...feed, notices: withNotice(feed, { key: "session.approval.turnEnded" }) };
+  if (feed.lastCompleted === approval.turnId) return { ...feed, ...withNotice(feed, { key: "session.approval.turnEnded" }) };
   // A turn that asks is running, also when its start was not seen here. Only
   // turn/started itself clears an uncertain send.
   if (feed.turn.kind !== "sending" && feed.turn.kind !== "unknown" && runningTurn(feed) !== approval.turnId) feed = turnStarted(feed, approval.turnId);
@@ -193,7 +204,7 @@ function noticeReceived(feed: SessionFeed, notice: SessionNotice, at: number): S
     case "turn/started": return turnStarted(feed, notice.turn_id);
     case "turn/completed": return turnCompleted(feed, notice.turn_id, notice.status);
     case "approval": return approvalArrived(feed, notice, at);
-    case "stream_error": return { ...feed, notices: withNotice(feed, { key: "error.session.stream", params: { detail: notice.message } }) };
+    case "stream_error": return { ...feed, ...withNotice(feed, { key: "error.session.stream", params: { detail: notice.message } }) };
   }
 }
 
@@ -275,13 +286,16 @@ function reduceFeed(feed: SessionFeed, action: FeedAction): SessionFeed {
       approvals: withoutApproval(feed, action.approvalID),
       activity: withActivity(feed, { id: `answered-${action.approvalID}`, label: { key: "session.activity.approvalAnswered" }, decision: action.decision }),
     };
-    case "approval/conflict": return { ...feed, approvals: withoutApproval(feed, action.approvalID), notices: withNotice(feed, { key: "session.approval.conflict" }) };
-    case "approval/unconfirmed": return {
-      ...feed,
-      approvals: feed.approvals.map((pending) => pending.approval.id === action.approvalID && pending.answer ? { ...pending, answer: { ...pending.answer, state: "unconfirmed" as const } } : pending),
-    };
-    case "approval/refused": return { ...feed, approvals: withAnswer(feed, action.approvalID, undefined), notices: withNotice(feed, { key: action.messageKey }) };
-    case "notice/dismissed": return { ...feed, notices: feed.notices.slice(1) };
+    case "approval/conflict": return { ...feed, approvals: withoutApproval(feed, action.approvalID), ...withNotice(feed, { key: "session.approval.conflict" }) };
+    case "approval/unconfirmed":
+      // The request left while its answer was under way, so no card can say it.
+      if (!feed.approvals.some((pending) => pending.approval.id === action.approvalID)) return { ...feed, ...withNotice(feed, { key: "session.approval.unconfirmed" }) };
+      return {
+        ...feed,
+        approvals: feed.approvals.map((pending) => pending.approval.id === action.approvalID && pending.answer ? { ...pending, answer: { ...pending.answer, state: "unconfirmed" as const } } : pending),
+      };
+    case "approval/refused": return { ...feed, approvals: withAnswer(feed, action.approvalID, undefined), ...withNotice(feed, { key: action.messageKey }) };
+    case "notice/dismissed": return { ...feed, notices: feed.notices.filter(({ id }) => id !== action.noticeID) };
   }
 }
 

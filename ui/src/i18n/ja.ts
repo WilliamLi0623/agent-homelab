@@ -382,6 +382,7 @@ export const ja = {
   "session.row.draft": "未送信の下書きあり",
   "session.row.notFollowed": "開くと追跡を開始",
   "session.row.new": "リクエスト後に追加",
+  "session.form.needsList": "セッション一覧の読み込みが完了すると、セッションを開始できます。",
   "session.form.cwdHint": "既存フォルダーの完全なパス（例：{example}）",
   "session.form.unknownTitle": "未確認：セッションが開始されている可能性があります",
   "session.form.unknownCopy": "リクエスト後に追加されたセッションには、一覧で印が付いています。別のセッションを開始する前に確認してください。",

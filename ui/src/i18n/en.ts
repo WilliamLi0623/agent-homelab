@@ -405,6 +405,7 @@ export const en = {
   "session.row.draft": "Unsent draft",
   "session.row.notFollowed": "Open to follow",
   "session.row.new": "Appeared after your request",
+  "session.form.needsList": "A session can be started once the session list has loaded.",
   "session.form.cwdHint": "The full path of an existing folder, for example {example}",
   "session.form.unknownTitle": "Not confirmed: a session may have been started",
   "session.form.unknownCopy": "Sessions that appeared after your request are marked in the list. Look there before you start another one.",

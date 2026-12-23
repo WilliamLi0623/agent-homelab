@@ -96,7 +96,7 @@ describe("reading the list", () => {
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await reply(TASKS, { tasks: [task("t-1", "FAILED")] });
     expect(screen.queryByRole("region", { name: /Not live/ })).toBeNull();
-    expect(document.querySelector('[data-announcer="polite"]')?.textContent).toBe("Up to date again.");
+    expect(document.querySelector('[data-announcer="polite"]')?.textContent).toBe("Not live: the Controller cannot be reached Up to date again.");
     expect(text()).not.toContain("Last check failed");
   });
 

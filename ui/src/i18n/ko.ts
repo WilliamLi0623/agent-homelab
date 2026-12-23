@@ -382,6 +382,7 @@ export const ko = {
   "session.row.draft": "보내지 않은 초안",
   "session.row.notFollowed": "열면 추적 시작",
   "session.row.new": "요청 후 추가됨",
+  "session.form.needsList": "세션 목록을 불러온 후에 세션을 시작할 수 있습니다.",
   "session.form.cwdHint": "기존 폴더의 전체 경로(예: {example})",
   "session.form.unknownTitle": "확인되지 않음: 세션이 시작되었을 수 있습니다",
   "session.form.unknownCopy": "요청 후에 추가된 세션은 목록에 표시되어 있습니다. 새로 시작하기 전에 먼저 확인하세요.",

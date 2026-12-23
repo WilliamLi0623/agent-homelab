@@ -81,7 +81,7 @@ describe("approvals", () => {
   it("removes the cards of a turn that ended, and says so", () => {
     const { a } = run(start("a"), turn("turn/started", "t1"), approval("r1"), approval("r2"), turn("turn/completed", "t1")).feeds;
     expect(a.approvals).toEqual([]);
-    expect(a.notices).toEqual([{ key: "session.approval.turnEnded" }]);
+    expect(a.notices).toEqual([{ id: 1, message: { key: "session.approval.turnEnded" } }]);
     expect(recoveryRecordOf(a)).toBeUndefined();
     // Requests and events travel separately: this one came too late.
     expect(run({ ...INITIAL_SESSIONS, feeds: { a } }, approval("r3")).feeds.a).toMatchObject({ approvals: [], turn: { kind: "idle" } });
@@ -93,15 +93,50 @@ describe("approvals", () => {
 
   it("drops the card on 409 and keeps that message until it is dismissed", () => {
     let state = run(start("a"), turn("turn/started", "t1"), approval("r1"), approval("r2"), { type: "approval/conflict", id: "a", approvalID: "r1" }, turn("turn/completed", "t1"));
-    expect(state.feeds.a.notices[0]).toEqual({ key: "session.approval.conflict" });
-    state = run(state, { type: "notice/dismissed", id: "a" });
-    expect(state.feeds.a.notices).toEqual([{ key: "session.approval.turnEnded" }]);
+    expect(state.feeds.a.notices[1]).toEqual({ id: 1, message: { key: "session.approval.conflict" } });
+    state = run(state, { type: "notice/dismissed", id: "a", noticeID: 1 });
+    expect(state.feeds.a.notices).toEqual([{ id: 2, message: { key: "session.approval.turnEnded" } }]);
+  });
+
+  it("raises a repeated notice again, with a new id and in front", () => {
+    const error = (message: string) => notice({ type: "stream_error", message });
+    const first = run(start("a", "b"), error("one"), approval("r1", "t1", false));
+    expect(first.feeds.a.notices).toEqual([
+      { id: 2, message: { key: "session.approval.unsupported" } },
+      { id: 1, message: { key: "error.session.stream", params: { detail: "one" } } },
+    ]);
+    const again = run(first, error("two"));
+    expect(again.feeds.a.notices).toEqual([
+      { id: 3, message: { key: "error.session.stream", params: { detail: "two" } } },
+      { id: 2, message: { key: "session.approval.unsupported" } },
+    ]);
+    // A notice that stays is the same object: the dock tells them apart by it.
+    expect(again.feeds.a.notices[1]).toBe(first.feeds.a.notices[0]);
+    expect(again.feeds.b.notices).toEqual([]);
+  });
+
+  it("dismisses the named notice only, and never uses its id again", () => {
+    const state = run(start("a"), approval("r1", "t1", false), { type: "approval/conflict", id: "a", approvalID: "x" }, { type: "approval/refused", id: "a", approvalID: "x", messageKey: "error.request" });
+    const left = run(state, { type: "notice/dismissed", id: "a", noticeID: 2 });
+    expect(left.feeds.a.notices.map(({ id }) => id)).toEqual([3, 1]);
+    expect(run(left, { type: "notice/dismissed", id: "a", noticeID: 2 }).feeds.a.notices.map(({ id }) => id)).toEqual([3, 1]);
+    const emptied = run(left, { type: "notice/dismissed", id: "a", noticeID: 3 }, { type: "notice/dismissed", id: "a", noticeID: 1 }, { type: "approval/conflict", id: "a", approvalID: "x" });
+    expect(emptied.feeds.a.notices.map(({ id }) => id)).toEqual([4]);
+  });
+
+  it("gives equal results when React calls it twice", () => {
+    const state = run(start("a"), turn("turn/started", "t1"), approval("r1"), approval("r2", "t1", false));
+    const before = structuredClone(state.feeds.a.notices);
+    for (const action of [turn("turn/completed", "t1"), approval("r3", "t1", false), { type: "notice/dismissed", id: "a", noticeID: 1 } as const]) {
+      expect(reduceSessions(state, action)).toEqual(reduceSessions(state, action));
+    }
+    expect(state.feeds.a.notices).toEqual(before);
   });
 
   it("reports an unsupported request without counting it", () => {
     const { a } = run(start("a"), approval("r1", "t1", false)).feeds;
     expect(a.approvals).toEqual([]);
-    expect(a.notices).toEqual([{ key: "session.approval.unsupported" }]);
+    expect(a.notices).toEqual([{ id: 1, message: { key: "session.approval.unsupported" } }]);
     expect(a.activity.map(({ label }) => label.key)).toEqual(["session.activity.approvalUnsupported"]);
   });
 });

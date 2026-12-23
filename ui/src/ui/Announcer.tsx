@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type JSX, type ReactNode } from "react";
+import { createContext, Fragment, useCallback, useContext, useEffect, useRef, useState, type JSX, type ReactNode } from "react";
 import { useI18n } from "../i18n/context";
 import type { Message } from "../i18n/types";
 
@@ -6,6 +6,8 @@ type Urgency = "polite" | "assertive";
 type Announce = (message: Message, urgency?: Urgency) => void;
 
 const REPEAT_MS = 5_000;
+// Messages this close together belong to one moment, and all of them stay.
+const KEEP_MS = 1_000;
 
 // Without a provider (isolated component tests) nothing is announced.
 const AnnouncerContext = createContext<Announce>(() => undefined);
@@ -14,7 +16,9 @@ export function useAnnounce(): Announce {
   return useContext(AnnouncerContext);
 }
 
-interface Spoken { text: string; id: number }
+interface Spoken { text: string; id: number; at: number }
+
+const URGENCIES = ["polite", "assertive"] as const;
 
 // Two hidden live nodes without a role, so getByRole("alert") finds only real
 // notices. The text is fixed when it is announced: a language change must not
@@ -23,7 +27,7 @@ export function AnnouncerProvider({ children }: { children: ReactNode }): JSX.El
   const { t } = useI18n();
   const translate = useRef(t);
   useEffect(() => { translate.current = t; }, [t]);
-  const [spoken, setSpoken] = useState<Partial<Record<Urgency, Spoken>>>({});
+  const [spoken, setSpoken] = useState<Record<Urgency, Spoken[]>>({ polite: [], assertive: [] });
   const last = useRef<{ text: string; at: number } | undefined>(undefined);
   const counter = useRef(0);
 
@@ -33,17 +37,24 @@ export function AnnouncerProvider({ children }: { children: ReactNode }): JSX.El
     if (last.current && last.current.text === text && now - last.current.at < REPEAT_MS) return;
     last.current = { text, at: now };
     counter.current += 1;
-    // The new message replaces the previous one in both nodes. The key makes a
-    // repeated text a new node, which is what a screen reader reacts to.
-    setSpoken({ [urgency]: { text, id: counter.current } });
+    // A new message removes the old ones from both nodes, but not those of the
+    // same moment. The id makes a repeated text a new element, which is what a
+    // screen reader reacts to.
+    const next: Spoken = { text, id: counter.current, at: now };
+    setSpoken((present) => {
+      const recent = (entries: Spoken[]) => entries.filter(({ at }) => now - at <= KEEP_MS);
+      const kept = { polite: recent(present.polite), assertive: recent(present.assertive) };
+      return { ...kept, [urgency]: [...kept[urgency], next] };
+    });
   }, []);
 
   return (
     <AnnouncerContext.Provider value={announce}>
       {children}
-      {(["polite", "assertive"] as const).map((urgency) => (
+      {URGENCIES.map((urgency) => (
         <div key={urgency} className="visually-hidden" aria-live={urgency} data-announcer={urgency}>
-          {spoken[urgency] && <span key={spoken[urgency].id}>{spoken[urgency].text}</span>}
+          {/* The space keeps two texts apart where they are read as one. */}
+          {spoken[urgency].map(({ id, text }, index) => <Fragment key={id}>{index > 0 && " "}<span>{text}</span></Fragment>)}
         </div>
       ))}
     </AnnouncerContext.Provider>

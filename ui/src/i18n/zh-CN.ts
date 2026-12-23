@@ -381,6 +381,7 @@ export const zhCN = {
   "session.row.draft": "有未发送的草稿",
   "session.row.notFollowed": "打开后才会跟踪",
   "session.row.new": "在你的请求之后出现",
+  "session.form.needsList": "会话列表加载完成后，才能开始会话。",
   "session.form.cwdHint": "现有文件夹的完整路径，例如 {example}",
   "session.form.unknownTitle": "未确认：可能已启动会话",
   "session.form.unknownCopy": "列表中已标记在你的请求之后出现的会话。再次新建之前，请先查看。",
