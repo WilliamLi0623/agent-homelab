@@ -434,13 +434,37 @@ func TestX4NativePreflightAndPollBound(t *testing.T) {
 	p.Quiescent = false
 	p.ExitCode = nil
 	p.ResultCommit = ""
-	x4Write(t, s.config.SSHBinary, "#!/bin/sh\nfor command do :; done\nprintf '%s\\n' \"$command\" >> "+remoteQuote(calls)+"\nprintf '%s' "+remoteQuote(string(x4JSON(t, p)))+"\n")
+	starting := remoteQuote(string(x4JSON(t, p)))
+	p.State = "running"
+	running := remoteQuote(string(x4JSON(t, p)))
+	// Repetition is counted by the peer, not timed: it answers "starting" to its
+	// first two status calls and "running" to its third, so the result does not
+	// depend on how many SSH processes fit inside a caller deadline. Elapsed time
+	// has only a lower bound, which a slow machine can only make easier to meet.
+	repeats := filepath.Join(t.TempDir(), "calls")
+	x4Write(t, s.config.SSHBinary, "#!/bin/sh\nfor command do :; done\nprintf '%s\\n' \"$command\" >> "+remoteQuote(repeats)+
+		"\nseen=0\nwhile read -r line; do seen=$((seen+1)); done < "+remoteQuote(repeats)+
+		"\nif test \"$seen\" -lt 3; then printf '%s' "+starting+"; else printf '%s' "+running+"; fi\n")
 	started := time.Now()
-	rec, err := n.GetRun(x4Timeout(t, 100*time.Millisecond), runIdentity(r))
+	rec, err := n.GetRun(x4Timeout(t, 10*time.Second), runIdentity(r))
+	if elapsed := time.Since(started); err != nil || rec.Status != RunStatusRunning || elapsed < 2*nativePollInterval {
+		t.Fatal("poll did not repeat at its interval", rec, err, elapsed)
+	}
+	if count := x4Count(t, repeats, "status"); count != 3 {
+		t.Fatal("poll did not stop at the first settled reply", count)
+	}
+	// The bound below once also required a second status call inside its 100 ms
+	// deadline. That held only on a fast machine, so the cadence is pinned here.
+	if nativePollInterval > 75*time.Millisecond {
+		t.Fatal("poll interval too long for a short caller deadline", nativePollInterval)
+	}
+	x4Write(t, s.config.SSHBinary, "#!/bin/sh\nfor command do :; done\nprintf '%s\\n' \"$command\" >> "+remoteQuote(calls)+"\nprintf '%s' "+starting+"\n")
+	started = time.Now()
+	rec, err = n.GetRun(x4Timeout(t, 100*time.Millisecond), runIdentity(r))
 	if !errors.Is(err, ErrOutcomeUncertain) || rec.Status != RunStatusUnknown || time.Since(started) > 1500*time.Millisecond {
 		t.Fatal("poll exceeded total bound", rec, err)
 	}
-	if count := x4Count(t, calls, "status"); count < 2 || count > 12 {
+	if count := x4Count(t, calls, "status"); count > 12 {
 		t.Fatal("poll not bounded", count)
 	}
 	// A blocked individual SSH process cannot consume a fresh timeout per poll.
