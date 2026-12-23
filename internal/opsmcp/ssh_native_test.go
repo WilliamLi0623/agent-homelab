@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/resultcustody"
@@ -454,7 +455,8 @@ func TestX4NativePreflightAndPollBound(t *testing.T) {
 		t.Fatal("poll did not stop at the first settled reply", count)
 	}
 	// The bound below once also required a second status call inside its 100 ms
-	// deadline. That held only on a fast machine, so the cadence is pinned here.
+	// deadline, which held only on a fast machine. This bounds the constant only;
+	// TestX4NativePauseWaitsOneInterval checks the pause that is actually taken.
 	if nativePollInterval > 75*time.Millisecond {
 		t.Fatal("poll interval too long for a short caller deadline", nativePollInterval)
 	}
@@ -481,6 +483,24 @@ func TestX4NativePreflightAndPollBound(t *testing.T) {
 			t.Fatal(code, err)
 		}
 	}
+}
+
+// nativePause is what paces pollRun. On synctest's fake clock its length is
+// exact on any machine, and a caller that has already given up is not held.
+func TestX4NativePauseWaitsOneInterval(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		if err := nativePause(t.Context()); err != nil || time.Since(started) != nativePollInterval {
+			t.Fatal("pause differs from the poll interval", err, time.Since(started))
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		started = time.Now()
+		if err := nativePause(ctx); !errors.Is(err, ErrOutcomeUncertain) || time.Since(started) != 0 {
+			t.Fatal("cancelled pause waited", err, time.Since(started))
+		}
+	})
 }
 
 func TestX4ProductionFenceHasNoNativeEntry(t *testing.T) {
