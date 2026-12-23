@@ -62,7 +62,7 @@ func (s *Store) startAttempt(ctx context.Context, taskID, modelProfile string, r
 	if _, err := tx.ExecContext(ctx, "INSERT INTO task_events(id,task_id,attempt_id,event_type,payload_json,created_at) VALUES (?,?,?,?,?,?)", newStoreID("event"), taskID, attempt.ID, "attempt.created", "{}", now); err != nil {
 		return domain.Task{}, domain.Attempt{}, fmt.Errorf("record initial attempt: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return domain.Task{}, domain.Attempt{}, fmt.Errorf("commit initial attempt: %w", err)
 	}
 	return task, attempt, nil

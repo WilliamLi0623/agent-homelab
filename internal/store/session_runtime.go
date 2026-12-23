@@ -63,7 +63,7 @@ func (s *Store) CreateSessionRuntimeBinding(ctx context.Context, binding Session
 	if _, err := tx.ExecContext(ctx, `UPDATE session_epochs SET revision = revision + 1, runtime_binding_id = ? WHERE id = ? AND session_id = ?`, binding.ID, binding.EpochID, binding.SessionID); err != nil {
 		return fmt.Errorf("link epoch to runtime binding: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return fmt.Errorf("commit session runtime binding: %w", err)
 	}
 	return nil
@@ -114,7 +114,7 @@ func (s *Store) ReserveSessionRuntimeBinding(ctx context.Context, binding Sessio
 	if linked != 1 {
 		return SessionRuntimeBinding{}, fmt.Errorf("%w: epoch %q is not linked to session %q", ErrSessionRuntimeBindingInvalid, binding.EpochID, binding.SessionID)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return SessionRuntimeBinding{}, fmt.Errorf("commit exact Session runtime reservation: %w", err)
 	}
 	return binding, nil
@@ -174,7 +174,7 @@ func (s *Store) AllocateSessionRuntimeBinding(ctx context.Context, binding Sessi
 		if linked != 1 {
 			return SessionRuntimeBinding{}, fmt.Errorf("%w: epoch %q is not linked to session %q", ErrSessionRuntimeBindingInvalid, binding.EpochID, binding.SessionID)
 		}
-		if err := tx.Commit(); err != nil {
+		if err := commitTx(ctx, tx); err != nil {
 			return SessionRuntimeBinding{}, fmt.Errorf("commit session runtime allocation: %w", err)
 		}
 		return binding, nil
@@ -313,7 +313,7 @@ func (s *Store) updateSessionRuntimeBindingState(ctx context.Context, id, expect
 			return fmt.Errorf("discard Session workspace record: %w", err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return fmt.Errorf("commit runtime binding state update: %w", err)
 	}
 	return nil
@@ -446,7 +446,7 @@ func (s *Store) BeginSessionRuntimeReplacement(ctx context.Context, intent Sessi
 	} else if updated != 1 {
 		return s.runtimeBindingConflictOrNotFound(ctx, tx, intent.RuntimeBindingID)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return fmt.Errorf("commit Session runtime replacement intent: %w", err)
 	}
 	return nil
@@ -528,7 +528,7 @@ func (s *Store) ReserveSessionRuntimeReplacementTarget(ctx context.Context, bind
 	} else if updated != 1 {
 		return fmt.Errorf("%w: replacement target was reserved concurrently", ErrSessionRuntimeBindingConflict)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return fmt.Errorf("commit replacement target reservation: %w", err)
 	}
 	return nil

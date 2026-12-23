@@ -62,7 +62,7 @@ func (s *Store) RecordGitRef(ctx context.Context, taskID, attemptID, branch, com
 	if _, err := tx.ExecContext(ctx, "INSERT INTO git_refs(id, task_id, attempt_id, branch, commit_sha, remote_state) VALUES (?, ?, ?, ?, ?, ?)", ref.ID, ref.TaskID, ref.AttemptID, ref.Branch, ref.CommitSHA, ref.RemoteState); err != nil {
 		return GitRef{}, false, fmt.Errorf("insert git ref: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return GitRef{}, false, fmt.Errorf("commit git ref: %w", err)
 	}
 	return ref, true, nil
@@ -100,7 +100,7 @@ func (s *Store) RecordGitPublication(ctx context.Context, taskID, attemptID, bra
 		taskID, attemptID, branch, commitSHA, remoteState, pullRequestURL, now); err != nil {
 		return GitRef{}, fmt.Errorf("upsert git publication: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return GitRef{}, fmt.Errorf("commit git publication: %w", err)
 	}
 	existing.RemoteState = remoteState

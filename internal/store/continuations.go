@@ -102,7 +102,7 @@ func (s *Store) StartContinuation(ctx context.Context, taskID, attemptID, idempo
 	if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(id, task_id, attempt_id, event_type, payload_json, created_at) VALUES (?, ?, ?, 'task.continuation_requested', ?, ?)`, newStoreID("event"), taskID, attemptID, payload, now.Format(time.RFC3339Nano)); err != nil {
 		return TaskContinuation{}, false, fmt.Errorf("record continuation event: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return TaskContinuation{}, false, fmt.Errorf("commit continuation: %w", err)
 	}
 	return continuation, true, nil

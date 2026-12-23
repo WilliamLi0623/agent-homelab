@@ -93,7 +93,7 @@ func (s *Store) RecordExecutionHandle(ctx context.Context, taskID, attemptID, ex
 	if _, err := tx.ExecContext(ctx, "INSERT INTO execution_handles(id,attempt_id,executor,external_id,state) VALUES (?,?,?,?,?)", handle.ID, handle.AttemptID, handle.Executor, handle.ExternalID, handle.State); err != nil {
 		return ExecutionHandle{}, false, fmt.Errorf("insert execution handle: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return ExecutionHandle{}, false, fmt.Errorf("commit execution handle: %w", err)
 	}
 	return handle, true, nil

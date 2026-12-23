@@ -215,7 +215,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("record migration %d: %w", migration.Version, err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return fmt.Errorf("commit migration: %w", err)
 	}
 	return nil

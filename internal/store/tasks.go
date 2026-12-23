@@ -211,7 +211,7 @@ func (s *Store) CancelTask(ctx context.Context, id string) (domain.Task, error) 
 	if _, err := tx.ExecContext(ctx, "INSERT INTO task_events(id, task_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?)", newStoreID("event"), task.ID, "task.cancelled", "{}", now); err != nil {
 		return domain.Task{}, fmt.Errorf("record task cancellation: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return domain.Task{}, fmt.Errorf("commit task cancellation: %w", err)
 	}
 	return task, nil
@@ -303,7 +303,7 @@ func (s *Store) retryTask(ctx context.Context, id string, route *AttemptRouteSna
 	if _, err := tx.ExecContext(ctx, "INSERT INTO task_events(id, task_id, attempt_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)", newStoreID("event"), task.ID, attempt.ID, "attempt.created", "{}", now); err != nil {
 		return domain.Task{}, domain.Attempt{}, fmt.Errorf("record attempt creation: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return domain.Task{}, domain.Attempt{}, fmt.Errorf("commit task retry: %w", err)
 	}
 	return task, attempt, nil

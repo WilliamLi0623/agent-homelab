@@ -51,7 +51,7 @@ func (s *Store) RecordCodexThread(ctx context.Context, attemptID, codexThreadID 
 	if _, err := tx.ExecContext(ctx, "INSERT INTO codex_threads(id, attempt_id, codex_thread_id, created_at) VALUES (?, ?, ?, ?)", thread.ID, thread.AttemptID, thread.CodexThreadID, thread.CreatedAt.Format(time.RFC3339Nano)); err != nil {
 		return CodexThread{}, false, fmt.Errorf("insert codex thread: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return CodexThread{}, false, fmt.Errorf("commit codex thread: %w", err)
 	}
 	return thread, true, nil

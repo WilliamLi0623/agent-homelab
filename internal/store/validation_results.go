@@ -54,7 +54,7 @@ func (s *Store) RecordValidationResult(ctx context.Context, result ValidationRes
 		// and monotonic metadata: compare the instant, not its representation.
 		if existing.ID == result.ID && existing.AttemptID == result.AttemptID && existing.Command == result.Command &&
 			existing.State == result.State && existing.OutputRef == result.OutputRef && existing.CreatedAt.Equal(result.CreatedAt) {
-			if err := tx.Commit(); err != nil {
+			if err := commitTx(ctx, tx); err != nil {
 				return ValidationResult{}, fmt.Errorf("commit validation replay: %w", err)
 			}
 			return existing, nil
@@ -68,7 +68,7 @@ func (s *Store) RecordValidationResult(ctx context.Context, result ValidationRes
 	if _, err := tx.ExecContext(ctx, "INSERT INTO validation_results(id, attempt_id, command, state, output_ref, created_at) VALUES (?, ?, ?, ?, ?, ?)", result.ID, result.AttemptID, result.Command, result.State, nullableString(result.OutputRef), result.CreatedAt.UTC().Format(time.RFC3339Nano)); err != nil {
 		return ValidationResult{}, fmt.Errorf("insert validation result: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return ValidationResult{}, fmt.Errorf("commit validation result: %w", err)
 	}
 	return result, nil
