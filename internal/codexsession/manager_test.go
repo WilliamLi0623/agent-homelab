@@ -509,3 +509,103 @@ func readApprovalWireResponse(t *testing.T, conn net.Conn) struct {
 }
 
 func stringPointer(value string) *string { return &value }
+
+// A client that declares experimentalApi may be sent messages it does not know.
+// Unknown requests are refused, unknown notifications never reach the page, and
+// the session goes on to answer an ordinary approval.
+func TestSessionManagerOutlivesUnknownExperimentalMessages(t *testing.T) {
+	client, serverConn := newFakeAppServerClient(t)
+	manager, err := NewSessionManager(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.Close)
+	thread := AppServerThread{ID: "thread-1", ModelProvider: "openai", Model: "gpt-6.3-astra", ReasoningEffort: stringPointer("medium"), ThreadSource: stringPointer(sessionUIServiceName)}
+	session, err := manager.RegisterThread(thread, RoutePin{Mode: "normal", Provider: "openai", Model: "gpt-6.3-astra", Effort: "medium"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(message string) {
+		t.Helper()
+		_ = serverConn.SetWriteDeadline(time.Now().Add(time.Second))
+		if _, err := serverConn.Write([]byte(message + "\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next := func() SessionNotice {
+		t.Helper()
+		select {
+		case notice, ok := <-session.Notices:
+			if !ok {
+				t.Fatal("session stream ended")
+			}
+			return notice
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for a session notice")
+		}
+		return SessionNotice{}
+	}
+
+	send(`{"method":"experimental/connection/changed","params":{"value":1}}`)
+	send(`{"method":"experimental/connection/list","params":[1,2]}`)
+	send(`{"method":"experimental/connection/bare"}`)
+	send(`{"method":"experimental/thread/changed","params":{"threadId":"thread-1","value":1}}`)
+	notice := next()
+	if notice.Event == nil || notice.Event.Method != "experimental/thread/changed" {
+		t.Fatalf("notice=%+v", notice)
+	}
+	if visible, ok := publicSessionNotice("thread-1", notice); ok {
+		t.Fatalf("unknown notification reached the page: %v", visible)
+	}
+
+	for _, request := range []struct {
+		message string
+		notice  bool
+	}{
+		{`{"id":1,"method":"experimental/request","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"item-1","availableDecisions":["accept"]}}`, true},
+		{`{"id":2,"method":"experimental/request","params":{"threadId":"thread-1","reason":{"text":"other shape"}}}`, true},
+		{`{"id":3,"method":"experimental/request","params":{"value":1}}`, false},
+		{`{"id":4,"method":"experimental/request"}`, false},
+		{`{"id":5,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"item-1","command":"mkdir probe","availableDecisions":["accept","cancel"],"additionalPermissions":{"network":{"enabled":true},"fileSystem":null}}}`, true},
+	} {
+		send(request.message)
+		_ = serverConn.SetReadDeadline(time.Now().Add(time.Second))
+		line, err := bufio.NewReader(serverConn).ReadBytes('\n')
+		if err != nil {
+			t.Fatalf("request %s was not refused: %v", request.message, err)
+		}
+		var response struct {
+			Result json.RawMessage `json:"result"`
+			Error  *struct {
+				Code int `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(line, &response); err != nil {
+			t.Fatal(err)
+		}
+		if response.Error == nil || response.Error.Code == 0 || response.Result != nil {
+			t.Fatalf("request %s was answered with %s", request.message, line)
+		}
+		if request.notice {
+			if notice := next(); notice.Approval == nil || notice.Supported || notice.Error == "" {
+				t.Fatalf("refused request notice=%+v", notice)
+			}
+		}
+	}
+
+	send(`{"id":6,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"item-2","command":"git status","availableDecisions":["accept","cancel"]}}`)
+	notice = next()
+	if notice.Approval == nil || !notice.Supported {
+		t.Fatalf("approval after unknown messages=%+v", notice)
+	}
+	answered := make(chan error, 1)
+	go func() {
+		answered <- manager.RespondApprovalID(testAppServerContext(t), "thread-1", notice.Approval.PublicID, "decline")
+	}()
+	if response := readApprovalWireResponse(t, serverConn); response.ID != 6 || response.Result["decision"] != "decline" {
+		t.Fatalf("approval response=%+v", response)
+	}
+	if err := <-answered; err != nil {
+		t.Fatal(err)
+	}
+}

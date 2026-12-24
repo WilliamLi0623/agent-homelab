@@ -77,6 +77,11 @@ is entered into the page.
   ignore a press in the first 600 ms. Allowing a request that names no command,
   or any file change, takes two presses. An answer that got no reply can only be
   repeated, not changed. After a 409 do not assume that the answer was applied.
+  Every command card offers Decline, which lets the turn go on, even when the App
+  Server does not list that answer; the other answers appear only when it does. A
+  command that asks for additional permissions gets no card: the service rejects
+  it and the page says so. To be told of such permissions the service declares
+  the `experimentalApi` capability to the App Server.
 - **Reload.** For recovery in the same tab, `sessionStorage` holds the id of the
   running turn and, per pending request, its id, its kind and the offered
   decisions. It holds no command, directory, reason, file path, conversation

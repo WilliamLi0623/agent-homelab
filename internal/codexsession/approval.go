@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 )
 
 var ErrUnsupportedApproval = errors.New("unsupported App Server approval request")
@@ -31,6 +32,48 @@ type ApprovalRequest struct {
 	Decisions []string        `json:"decisions"`
 }
 
+// commandApprovalParams holds what this backend reads of a command approval.
+// availableDecisions and additionalPermissions are marked experimental upstream and
+// are absent from the schema generated without --experimental. The App Server
+// (observed with codex-cli 0.177.4) sends availableDecisions to every client, but
+// additionalPermissions only to one that declared experimentalApi, as Initialize
+// does; from any other client it hides the field without a trace.
+type commandApprovalParams struct {
+	Command               *string           `json:"command"`
+	CWD                   *string           `json:"cwd"`
+	Kind                  string            `json:"kind"`
+	AvailableDecisions    []json.RawMessage `json:"availableDecisions"`
+	AdditionalPermissions json.RawMessage   `json:"additionalPermissions"`
+}
+
+// decisions is the one rule for what a command approval may be answered with; none
+// means that the request is unsupported. accept and cancel must be listed by the
+// server. decline refuses the command and lets the turn go on; the server accepts
+// it without listing it, so it is offered with any of the three. A request for
+// additional permissions is unsupported, because the card cannot show them.
+func (p commandApprovalParams) decisions() []string {
+	if len(p.AdditionalPermissions) != 0 && string(p.AdditionalPermissions) != "null" {
+		return nil
+	}
+	var listed []string
+	for _, raw := range p.AvailableDecisions {
+		var decision string
+		if json.Unmarshal(raw, &decision) == nil && isEphemeralDecision(decision) {
+			listed = append(listed, decision)
+		}
+	}
+	if len(listed) == 0 {
+		return nil
+	}
+	var decisions []string
+	for _, decision := range []string{"accept", "decline", "cancel"} {
+		if decision == "decline" || slices.Contains(listed, decision) {
+			decisions = append(decisions, decision)
+		}
+	}
+	return decisions
+}
+
 func ParseApprovalRequest(request ServerRequest) (ApprovalRequest, error) {
 	approval := ApprovalRequest{
 		RequestID: append(json.RawMessage(nil), request.ID...),
@@ -52,17 +95,7 @@ func ParseApprovalRequest(request ServerRequest) (ApprovalRequest, error) {
 	}
 	switch request.Method {
 	case "item/commandExecution/requestApproval":
-		// availableDecisions is marked experimental upstream and is absent from the
-		// schema generated without --experimental, but the App Server also sends it to
-		// a client that did not opt in (observed with codex-cli 0.177.4); for such a
-		// client it strips additionalPermissions. Without the field a command approval
-		// is treated as unsupported.
-		var params struct {
-			Command            *string           `json:"command"`
-			CWD                *string           `json:"cwd"`
-			Kind               string            `json:"kind"`
-			AvailableDecisions []json.RawMessage `json:"availableDecisions"`
-		}
+		var params commandApprovalParams
 		if err := json.Unmarshal(request.Params, &params); err != nil {
 			return ApprovalRequest{}, fmt.Errorf("decode command approval: %w", err)
 		}
@@ -76,12 +109,7 @@ func ParseApprovalRequest(request ServerRequest) (ApprovalRequest, error) {
 		if len(approval.Command) > maxApprovalCommandBytes || len(approval.CWD) > maxApprovalPathBytes {
 			return approval, ErrUnsupportedApproval
 		}
-		for _, raw := range params.AvailableDecisions {
-			var decision string
-			if json.Unmarshal(raw, &decision) == nil && isEphemeralDecision(decision) {
-				approval.Decisions = append(approval.Decisions, decision)
-			}
-		}
+		approval.Decisions = params.decisions()
 		if len(approval.Decisions) == 0 {
 			return approval, ErrUnsupportedApproval
 		}
@@ -102,26 +130,18 @@ func BuildApprovalResponse(method string, params json.RawMessage, decision strin
 	allowed := false
 	switch method {
 	case "item/commandExecution/requestApproval":
-		var request struct {
-			AvailableDecisions []json.RawMessage `json:"availableDecisions"`
-		}
+		var request commandApprovalParams
 		if err := json.Unmarshal(params, &request); err != nil {
 			return nil, fmt.Errorf("decode command approval decisions: %w", err)
 		}
-		for _, raw := range request.AvailableDecisions {
-			var available string
-			if json.Unmarshal(raw, &available) == nil && available == decision {
-				allowed = true
-				break
-			}
-		}
+		allowed = slices.Contains(request.decisions(), decision)
 	case "item/fileChange/requestApproval":
 		allowed = true
 	default:
 		return nil, ErrUnsupportedApproval
 	}
 	if !allowed {
-		return nil, errors.New("approval decision was not offered by App Server")
+		return nil, errors.New("approval decision was not offered for this request")
 	}
 	return map[string]string{"decision": decision}, nil
 }

@@ -2,6 +2,8 @@ package codexsession
 
 import (
 	"encoding/json"
+	"errors"
+	"reflect"
 	"testing"
 )
 
@@ -31,6 +33,28 @@ func TestBuildApprovalResponseRejectsUnadvertisedAndSessionWideDecisions(t *test
 	}
 }
 
+// The App Server also accepts decisions for a file change that outlast it.
+func TestFileChangeResponseAllowsOnlyDecisionsForThisRequest(t *testing.T) {
+	params := json.RawMessage(`{"threadId":"thread-1","turnId":"turn-1","itemId":"item-1"}`)
+	for decision, allowed := range map[string]bool{
+		"accept": true, "decline": true, "cancel": true,
+		"acceptForSession": false, "unknown": false, "": false,
+	} {
+		t.Run(decision, func(t *testing.T) {
+			result, err := BuildApprovalResponse("item/fileChange/requestApproval", params, decision)
+			if !allowed {
+				if err == nil {
+					t.Fatalf("decision %q was answered with %v", decision, result)
+				}
+				return
+			}
+			if want := map[string]string{"decision": decision}; err != nil || !reflect.DeepEqual(result, want) {
+				t.Fatalf("result=%v error=%v", result, err)
+			}
+		})
+	}
+}
+
 func TestBuildApprovalResponseFailsClosedForPermissionGrantRequests(t *testing.T) {
 	if _, err := BuildApprovalResponse("item/permissions/requestApproval", json.RawMessage(`{"additionalPermissions":{"network":{"enabled":true}}}`), "accept"); err == nil {
 		t.Fatal("permission grants need a separately designed explicit scope and profile UI")
@@ -40,5 +64,51 @@ func TestBuildApprovalResponseFailsClosedForPermissionGrantRequests(t *testing.T
 func TestBuildApprovalResponseRejectsUnknownApprovalMethods(t *testing.T) {
 	if _, err := BuildApprovalResponse("item/future/requestApproval", json.RawMessage(`{}`), "accept"); err == nil {
 		t.Fatal("unknown approval method must fail closed")
+	}
+}
+
+// The two functions must agree on every request: what the card offers is exactly
+// what can be sent.
+func TestCommandApprovalDecisionsAreTheSameWhenParsedAndAnswered(t *testing.T) {
+	const amendment = `{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["mkdir"]}}`
+	for _, test := range []struct {
+		name   string
+		fields string
+		want   []string
+	}{
+		{"decline is added", `"availableDecisions":["accept",` + amendment + `,"cancel"]`, []string{"accept", "decline", "cancel"}},
+		{"decline is not repeated", `"availableDecisions":["cancel","decline","accept"]`, []string{"accept", "decline", "cancel"}},
+		{"accept is not added", `"availableDecisions":["cancel"]`, []string{"decline", "cancel"}},
+		{"cancel is not added", `"availableDecisions":["accept"]`, []string{"accept", "decline"}},
+		{"only decline", `"availableDecisions":["decline"]`, []string{"decline"}},
+		{"only persisting decisions", `"availableDecisions":["acceptForSession",` + amendment + `]`, nil},
+		{"empty list", `"availableDecisions":[]`, nil},
+		{"null list", `"availableDecisions":null`, nil},
+		{"no list", `"kind":"command"`, nil},
+		{"null permissions", `"availableDecisions":["accept"],"additionalPermissions":null`, []string{"accept", "decline"}},
+		{"network permission", `"availableDecisions":["accept","cancel"],"additionalPermissions":{"network":{"enabled":true},"fileSystem":null}`, nil},
+		{"empty permissions", `"availableDecisions":["accept","cancel"],"additionalPermissions":{}`, nil},
+		{"permissions of an unknown shape", `"availableDecisions":["accept","cancel"],"additionalPermissions":false`, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const method = "item/commandExecution/requestApproval"
+			params := json.RawMessage(`{"threadId":"thread-1","turnId":"turn-1","itemId":"item-1","command":"mkdir probe",` + test.fields + `}`)
+			approval, err := ParseApprovalRequest(ServerRequest{ID: json.RawMessage("1"), Method: method, Params: params})
+			if test.want == nil && !errors.Is(err, ErrUnsupportedApproval) || test.want != nil && err != nil {
+				t.Errorf("parse error=%v", err)
+			}
+			if !reflect.DeepEqual(approval.Decisions, test.want) {
+				t.Errorf("offered decisions=%q want %q", approval.Decisions, test.want)
+			}
+			var answerable []string
+			for _, decision := range []string{"accept", "decline", "cancel", "acceptForSession", "acceptWithExecpolicyAmendment"} {
+				if _, err := BuildApprovalResponse(method, params, decision); err == nil {
+					answerable = append(answerable, decision)
+				}
+			}
+			if !reflect.DeepEqual(answerable, test.want) {
+				t.Errorf("answerable decisions=%q want %q", answerable, test.want)
+			}
+		})
 	}
 }
