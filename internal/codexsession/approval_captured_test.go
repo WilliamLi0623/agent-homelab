@@ -1,9 +1,10 @@
 // The fixture read by these tests is a command approval request that a real App
 // Server (codex-cli 0.177.4) sent on 2026-12-23 to a client that initialised with
-// clientInfo only, as this backend does. Three values were replaced: threadId,
-// turnId and cwd. Capture it again from a real server when the Codex version
-// changes: availableDecisions is outside the stable schema, so a schema
-// comparison does not show that the server stopped sending it.
+// clientInfo only. This backend now also declares experimentalApi; the same server
+// sends such a client the same fields for this request. Three values were replaced:
+// threadId, turnId and cwd. Capture it again from a real server when the Codex
+// version changes: availableDecisions is outside the stable schema, so a comparison
+// of stable schemas does not show that the server stopped sending it.
 
 package codexsession
 
@@ -50,7 +51,7 @@ func assertCapturedApproval(t *testing.T, approval ApprovalRequest) {
 	if approval.Command != capturedApprovalCommand || approval.CWD != capturedApprovalCWD {
 		t.Fatalf("captured approval command=%q cwd=%q", approval.Command, approval.CWD)
 	}
-	if want := []string{"accept", "cancel"}; !reflect.DeepEqual(approval.Decisions, want) {
+	if want := []string{"accept", "decline", "cancel"}; !reflect.DeepEqual(approval.Decisions, want) {
 		t.Fatalf("captured approval decisions=%q want %q", approval.Decisions, want)
 	}
 }
@@ -64,9 +65,9 @@ func TestCapturedCommandApprovalIsParsed(t *testing.T) {
 	assertCapturedApproval(t, approval)
 }
 
-func TestCapturedCommandApprovalResponseAllowsOnlyOfferedDecisions(t *testing.T) {
+func TestCapturedCommandApprovalResponseAllowsDeclineAndListedDecisions(t *testing.T) {
 	_, request := readCapturedApproval(t)
-	for _, decision := range []string{"accept", "cancel"} {
+	for _, decision := range []string{"accept", "decline", "cancel"} {
 		t.Run(decision, func(t *testing.T) {
 			result, err := BuildApprovalResponse(request.Method, request.Params, decision)
 			if err != nil {
@@ -81,7 +82,7 @@ func TestCapturedCommandApprovalResponseAllowsOnlyOfferedDecisions(t *testing.T)
 			}
 		})
 	}
-	for _, decision := range []string{"decline", "acceptForSession"} {
+	for _, decision := range []string{"acceptWithExecpolicyAmendment", "acceptForSession"} {
 		t.Run(decision, func(t *testing.T) {
 			if _, err := BuildApprovalResponse(request.Method, request.Params, decision); err == nil {
 				t.Fatalf("decision %q should be rejected", decision)

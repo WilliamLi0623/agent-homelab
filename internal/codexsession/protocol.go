@@ -306,6 +306,9 @@ func (c *ProtocolClient) readLoop() {
 					return
 				}
 			} else {
+				if !isPublicSessionEvent(message.Method) && message.Method != "account/login/completed" {
+					continue
+				}
 				event := Event{Method: message.Method, Params: message.Params}
 				select {
 				case c.events <- event:

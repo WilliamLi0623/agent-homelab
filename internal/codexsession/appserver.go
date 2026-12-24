@@ -80,6 +80,10 @@ func (c *AppServerClient) Initialize(ctx context.Context) error {
 			"title":   "Codex Local Session UI",
 			"version": "0.1.0",
 		},
+		// Without it the App Server strips additionalPermissions from a command
+		// approval, and the user could grant permissions that the card never names.
+		// See commandApprovalParams.
+		"capabilities": map[string]bool{"experimentalApi": true},
 	}, &result); err != nil {
 		return err
 	}

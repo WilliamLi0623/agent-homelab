@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -85,6 +86,11 @@ func TestAppServerClientInitializesAndStartsRoutePinnedThread(t *testing.T) {
 		if initialize.Method != "initialize" {
 			serverDone <- unexpectedMethodError(initialize.Method)
 			return
+		}
+		// Nothing else is declared: this client answers no attestation, elicitation
+		// or human-command request.
+		if !reflect.DeepEqual(initialize.Params["capabilities"], map[string]any{"experimentalApi": true}) {
+			t.Errorf("initialize capabilities=%v", initialize.Params["capabilities"])
 		}
 		writeAppServerResponse(t, serverConn, initialize.ID, map[string]any{})
 		initialized := readAppServerRequest(t, serverConn)
