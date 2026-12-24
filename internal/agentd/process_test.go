@@ -3,6 +3,7 @@ package agentd
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -177,7 +178,9 @@ func TestProcessCancellationUnblocksReadHeldByDescendant(t *testing.T) {
 // blocking until the descendant exits.
 func TestProcessReleasesStdoutAfterExitWhenDescendantHoldsIt(t *testing.T) {
 	previous := stdoutDrainGrace
-	stdoutDrainGrace = 100 * time.Millisecond
+	// Long enough for a busy machine to move the response out of the pipe, and
+	// well below the 4 s that the descendant lives.
+	stdoutDrainGrace = time.Second
 	t.Cleanup(func() { stdoutDrainGrace = previous })
 	process, _ := startDescendantHelper(t, context.Background(), "exit")
 	if err := process.Client.write(map[string]any{"id": 1, "method": "ping", "params": map[string]any{}}); err != nil {
@@ -187,11 +190,11 @@ func TestProcessReleasesStdoutAfterExitWhenDescendantHoldsIt(t *testing.T) {
 	if !process.Client.reader.Scan() || process.Client.reader.Text() != `{"id":1,"result":{"ok":true}}` {
 		t.Fatalf("response written before exit was lost: %v", process.Client.reader.Err())
 	}
-	started := time.Now()
 	for process.Client.reader.Scan() {
 	}
-	if elapsed := time.Since(started); elapsed > 2*time.Second {
-		t.Fatalf("stdout stayed open %s after exit because a descendant holds it", elapsed)
+	// Had the read waited for the descendant, it would have ended with EOF.
+	if err := process.Client.reader.Err(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("stdout ended with %v after exit, want it released while a descendant holds it", err)
 	}
 }
 
