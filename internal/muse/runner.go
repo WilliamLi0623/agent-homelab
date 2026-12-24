@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 )
 
@@ -97,7 +98,7 @@ func (r *Runner) Run(ctx context.Context, prompt string) (RunResult, error) {
 			}
 			toolResult, err := r.Terminal.Run(ctx, arguments.Command)
 			if err != nil {
-				toolResult = ToolResult{ExitCode: 1, Stderr: err.Error()}
+				toolResult = failedToolResult(toolResult, err, r.Terminal.MaxOutputBytes)
 			}
 			encoded, marshalErr := json.Marshal(toolResult)
 			if marshalErr != nil {
@@ -118,6 +119,30 @@ func (r *Runner) Run(ctx context.Context, prompt string) (RunResult, error) {
 		request = Request{Model: r.Model, Input: outputs, PreviousResponseID: response.ID, Tools: []Tool{terminalTool()}, Store: false, Reasoning: reasoningConfig(r.ReasoningEffort), ReasoningEffort: r.ReasoningEffort}
 	}
 	return RunResult{}, fmt.Errorf("Muse Responses turn limit reached: %d", maxTurns)
+}
+
+// failedToolResult keeps what a failed command printed. An ordinary non-zero
+// exit is already fully described by its exit code and output. Every other
+// failure (rejection, timeout, signal, start error) is reported in Stderr with a
+// non-zero exit code; captured stderr gives way so the note adds nothing to limit.
+func failedToolResult(result ToolResult, err error, limit int) ToolResult {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && result.ExitCode != 0 {
+		return result
+	}
+	if result.ExitCode == 0 {
+		result.ExitCode = 1
+	}
+	note := err.Error()
+	if result.Stderr != "" {
+		note = "\n" + note
+	}
+	if keep := max(0, limit-len(note)); len(result.Stderr) > keep {
+		result.Stderr = result.Stderr[:keep]
+		result.Truncated = true
+	}
+	result.Stderr += note
+	return result
 }
 
 func reasoningConfig(effort string) *Reasoning {

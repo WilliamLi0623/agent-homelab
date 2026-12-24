@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/capacity"
 	"github.com/WilliamLi0623/agent-homelab/internal/store"
@@ -30,20 +31,30 @@ func (m *ExecutionMaintenance) RequestCancellation(ctx context.Context, task str
 	return m.store.RequestTaskCancellation(ctx, task, in)
 }
 func (m *ExecutionMaintenance) RunOnce(ctx context.Context) error {
+	_, err := m.runPass(ctx)
+	return err
+}
+
+// runPass is RunOnce that also returns the errors of single items. They name
+// their attempt, stay pending and do not stop the pass.
+func (m *ExecutionMaintenance) runPass(ctx context.Context) ([]error, error) {
 	if err := m.store.RetainLegacyTerminalMaintenance(ctx); err != nil {
-		return err
+		return nil, err
 	}
 	items, err := m.store.ListPendingExecutionMaintenance(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var failed []error
 	for _, item := range items {
 		if err := ctx.Err(); err != nil {
-			return err
+			return failed, err
 		}
-		_ = m.Reconcile(ctx, item)
+		if err := m.Reconcile(ctx, item); err != nil {
+			failed = append(failed, fmt.Errorf("maintenance of task %s attempt %s: %w", item.TaskID, item.AttemptID, err))
+		}
 	}
-	return nil
+	return failed, nil
 }
 func (m *ExecutionMaintenance) Reconcile(ctx context.Context, item store.ExecutionMaintenance) error {
 	if item.State != "SETTLED" {

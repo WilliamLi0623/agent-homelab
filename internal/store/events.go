@@ -53,7 +53,7 @@ func (s *Store) AppendAttemptEvent(ctx context.Context, attemptID, eventType, su
 	if _, err := tx.ExecContext(ctx, "INSERT INTO task_events(id, task_id, attempt_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)", newStoreID("event"), taskID, attemptID, eventType, string(payload), now); err != nil {
 		return fmt.Errorf("insert attempt event: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return fmt.Errorf("commit attempt event: %w", err)
 	}
 	return nil
@@ -83,7 +83,7 @@ func (s *Store) AppendUserMessage(ctx context.Context, taskID, body string) (Tas
 	if _, err := tx.ExecContext(ctx, "INSERT INTO task_events(id, task_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?)", newStoreID("event"), taskID, "task.message_received", "{}", now.Format(time.RFC3339Nano)); err != nil {
 		return TaskMessage{}, fmt.Errorf("insert message event: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return TaskMessage{}, fmt.Errorf("commit message append: %w", err)
 	}
 	return message, nil

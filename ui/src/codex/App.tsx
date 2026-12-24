@@ -1,306 +1,243 @@
-import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
-import { approveAction, createSession, getRoutingStatus, getSessionHistory, interruptTurn, listSessions, sendTurn, SessionUIError, subscribeToSession, type SessionConnection } from "./api";
-import { mergeHistoryEntries, type ConversationEntry } from "./history";
-import type { ApprovalRequest, RoutingStatus, SessionNotice, SessionSummary } from "./types";
+import { useEffect, useLayoutEffect, useReducer, useRef, useState, type MouseEvent } from "react";
+import { createSession, SessionUIError } from "./api";
+import { ApprovalDock, decisionLabel } from "./ApprovalDock";
+import { Composer, type ComposerHandle } from "./Composer";
+import { ConversationView } from "./ConversationView";
+import { formatSessionHash, isSessionHash, parseSessionHash, type SessionHash } from "./hash";
+import { NewSessionView, type NewSessionDraft } from "./NewSessionView";
+import { SessionHeader } from "./SessionHeader";
+import { SessionList } from "./SessionList";
+import { INITIAL_SESSIONS, reduceSessions, type SessionFeed } from "./sessionReducer";
 import StatusSummary from "./StatusSummary";
-import { I18nProvider, useI18n } from "../i18n/context";
+import type { SessionSummary } from "./types";
+import { useSessionFeeds } from "./useSessionFeeds";
+import { useSessions } from "./useSessions";
+import { I18nProvider, usePageTitle, useI18n } from "../i18n/context";
 import LanguageSwitcher from "../i18n/LanguageSwitcher";
 import type { Message } from "../i18n/types";
-
-type ActivityEntry = { id: string; label: Message };
-type PendingApproval = { approval: ApprovalRequest; supported: boolean; error?: string };
-
-// Errors are kept as messages (keys), so they follow a language change.
-export function errorText(error: unknown, outcomeMayBeUnknown = false): Message {
-  if (outcomeMayBeUnknown && error instanceof SessionUIError && error.status >= 500) return { key: "error.session.unknownOutcome" };
-  if (error instanceof SessionUIError) return { key: error.messageKey };
-  return { key: "error.session.generic" };
-}
-
-function routeLabel(session: SessionSummary): string {
-  return `${session.model} · ${session.effort}`;
-}
+import { AnnouncerProvider } from "../ui/Announcer";
+import { Button } from "../ui/Button";
+import { CodeText } from "../ui/CodeText";
+import { asUIError, type UIErrorLike } from "../ui/errors";
+import { HealthBar } from "../ui/HealthBar";
+import { Notice } from "../ui/Notice";
+import { paneHistory } from "../ui/paneHistory";
+import { RegionState } from "../ui/RegionState";
+import { useWide } from "../ui/useMediaQuery";
 
 export default function SessionApp() {
-  return <I18nProvider titleKey="session.documentTitle"><SessionPage /></I18nProvider>;
+  return <I18nProvider titleKey="session.documentTitle"><AnnouncerProvider><SessionPage /></AnnouncerProvider></I18nProvider>;
 }
 
-function SessionPage() {
-  const { t, format } = useI18n();
-  const [status, setStatus] = useState<RoutingStatus>();
-  const [sessions, setSessions] = useState<SessionSummary[]>([]);
-  const [selectedID, setSelectedID] = useState<string>();
-  const [loading, setLoading] = useState(true);
-  const [newSessionOpen, setNewSessionOpen] = useState(false);
-  const [cwd, setCwd] = useState("");
-  const [newPrompt, setNewPrompt] = useState("");
-  const [turnText, setTurnText] = useState("");
-  const [creating, setCreating] = useState(false);
-  const [sending, setSending] = useState(false);
-  const [activeTurns, setActiveTurns] = useState<Record<string, string>>({});
-  const [entries, setEntries] = useState<Record<string, ConversationEntry[]>>({});
-  const [historyTruncated, setHistoryTruncated] = useState<Record<string, boolean>>({});
-  const [historyLoading, setHistoryLoading] = useState(false);
-  const [activity, setActivity] = useState<Record<string, ActivityEntry[]>>({});
-  const [approvals, setApprovals] = useState<Record<string, PendingApproval[]>>({});
-  const [approvalBusy, setApprovalBusy] = useState<string>();
-  const [connection, setConnection] = useState<SessionConnection>("connecting");
-  const [error, setError] = useState<Message>();
-  const historyLoaded = useRef(new Set<string>());
-  const historyLoads = useRef(new Map<string, ReturnType<typeof getSessionHistory>>());
+type Pane = "list" | "session" | "new";
+const paneOf = ({ session, view }: SessionHash): Pane => view === "new" ? "new" : session ? "session" : "list";
 
-  const refreshSessions = useCallback(async () => {
-    const [nextStatus, nextSessions] = await Promise.all([getRoutingStatus(), listSessions()]);
-    setStatus(nextStatus);
-    setSessions(nextSessions);
-    setSelectedID((current) => current && nextSessions.some((item) => item.id === current) ? current : nextSessions[0]?.id);
-    return nextSessions;
-  }, []);
+function SessionPage() {
+  const { t } = useI18n();
+  const wide = useWide();
+  const { sessions, status, health, refresh, refreshList, add } = useSessions();
+  const [state, dispatch] = useReducer(reduceSessions, INITIAL_SESSIONS);
+  const [route, setRoute] = useState<SessionHash>(() => parseSessionHash(window.location.hash));
+  const [draft, setDraft] = useState<NewSessionDraft>({ cwd: "", prompt: "" });
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<UIErrorLike>();
+  // The sessions that existed before a request with an unknown outcome.
+  const [baseline, setBaseline] = useState<ReadonlySet<string>>();
+  const list = sessions.phase === "ready" ? sessions.data : undefined;
+  const feeds = useSessionFeeds({ state, dispatch, selectedID: route.session, sessions: list, probe: () => void refreshList() });
+  const pane = paneOf(route);
+  const selected = route.session === undefined ? undefined : state.summaries[route.session];
+  const feed = selected && state.feeds[selected.id];
+
+  const waiting = Object.entries(state.feeds).filter(([, item]) => item.approvals.length > 0);
+  const waitingCount = waiting.reduce((sum, [, item]) => sum + item.approvals.length, 0);
+  usePageTitle(waitingCount ? { key: "session.documentTitle.approval", params: { count: waitingCount } } : undefined);
+
+  const main = useRef<HTMLElement>(null);
+  const sidebar = useRef<HTMLElement>(null);
+  const workspace = useRef<HTMLElement>(null);
+  const composer = useRef<ComposerHandle>(null);
+  const listScroll = useRef(0);
+  const lastOpened = useRef<string>(undefined);
+  const headingWanted = useRef(false);
+  const latest = useRef({ route, wide });
+  useLayoutEffect(() => { latest.current = { route, wide }; });
+
+  // On a narrow page a step away from the list is a history entry, so the
+  // browser's Back returns to it; everything else replaces the location.
+  function go(next: SessionHash, heading: boolean) {
+    headingWanted.current = heading;
+    if (!wide && pane === "list") {
+      listScroll.current = sidebar.current?.scrollTop ?? 0;
+      paneHistory.open(formatSessionHash(next));
+    } else paneHistory.replace(formatSessionHash(next));
+    setRoute(next);
+  }
+  function openSession(id: string, heading = false) {
+    if (baseline && !baseline.has(id)) setBaseline(new Set([...baseline, id]));
+    go({ session: id }, heading);
+  }
+  // While a pane loads or its list failed it has no heading.
+  function skipToContent(event: MouseEvent) {
+    event.preventDefault();
+    const shownPane = pane !== "list" || wide ? workspace : sidebar;
+    (shownPane.current?.querySelector<HTMLElement>("[data-pane-heading], h1") ?? main.current)?.focus();
+  }
+  const openNew = () => go({ ...route, view: "new" }, true);
+  function toList() {
+    if (wide) go({}, true);
+    else if (!paneHistory.back("")) setRoute({});
+  }
+  function closeNew() {
+    if (wide || route.session) go({ session: route.session }, true);
+    else toList();
+  }
 
   useEffect(() => {
-    let alive = true;
-    Promise.all([getRoutingStatus(), listSessions()])
-      .then(([nextStatus, nextSessions]) => {
-        if (!alive) return;
-        setStatus(nextStatus);
-        setSessions(nextSessions);
-        setSelectedID(nextSessions[0]?.id);
-      })
-      .catch((cause: unknown) => alive && setError(errorText(cause)))
-      .finally(() => alive && setLoading(false));
-    const timer = window.setInterval(() => {
-      getRoutingStatus().then((nextStatus) => alive && setStatus(nextStatus)).catch(() => undefined);
-    }, 30_000);
+    const follow = () => {
+      if (!isSessionHash(window.location.hash)) return;
+      const next = parseSessionHash(window.location.hash);
+      // Beside the list an empty location keeps the open conversation.
+      setRoute((present) => latest.current.wide && !next.session && !next.view ? { session: present.session } : next);
+    };
+    window.addEventListener("hashchange", follow);
+    window.addEventListener("popstate", follow);
     return () => {
-      alive = false;
-      window.clearInterval(timer);
+      window.removeEventListener("hashchange", follow);
+      window.removeEventListener("popstate", follow);
     };
   }, []);
 
-  const selected = sessions.find((session) => session.id === selectedID);
-  const activeTurn = selected ? activeTurns[selected.id] : undefined;
-  const selectedEntries = selected ? entries[selected.id] ?? [] : [];
-  const selectedActivity = selected ? activity[selected.id] ?? [] : [];
-  const selectedApprovals = selected ? approvals[selected.id] ?? [] : [];
+  // Beside an empty conversation pane the newest session opens, once.
+  const settled = useRef(false);
+  useLayoutEffect(() => {
+    if (settled.current || !list || !wide) return;
+    settled.current = true;
+    const newest = list[0]?.id;
+    if (paneOf(latest.current.route) !== "list" || newest === undefined) return;
+    paneHistory.replace(formatSessionHash({ session: newest }));
+    setRoute({ session: newest });
+  }, [list, wide]);
 
-  useEffect(() => {
-    if (!selectedID || historyLoaded.current.has(selectedID)) return;
-    let alive = true;
-    setHistoryLoading(true);
-    let load = historyLoads.current.get(selectedID);
-    if (!load) {
-      load = getSessionHistory(selectedID);
-      historyLoads.current.set(selectedID, load);
+  // Focus follows the pane on a narrow page: to the heading of what was opened
+  // and back to the row it was opened from. Never on the first render.
+  const shown = JSON.stringify([pane, route.session]);
+  const before = useRef({ shown, wide });
+  useLayoutEffect(() => {
+    if (pane === "session") lastOpened.current = route.session;
+    const last = before.current;
+    before.current = { shown, wide };
+    const wanted = headingWanted.current;
+    headingWanted.current = false;
+    const heading = () => (pane === "list" && !wide ? undefined : workspace.current?.querySelector<HTMLElement>("[data-pane-heading]")) ?? sidebar.current?.querySelector<HTMLElement>("h1");
+    if (last.wide !== wide) {
+      const hidden = wide ? undefined : pane === "list" ? workspace.current : sidebar.current;
+      if (wanted || hidden?.contains(document.activeElement)) heading()?.focus();
+      return;
     }
-    load
-      .then((history) => {
-        if (!alive) return;
-        historyLoaded.current.add(selectedID);
-        setEntries((current) => ({
-          ...current,
-          [selectedID]: mergeHistoryEntries(history.messages, current[selectedID] ?? []),
-        }));
-        setHistoryTruncated((current) => ({ ...current, [selectedID]: history.truncated }));
-      })
-      .catch((cause: unknown) => {
-        if (!alive) return;
-        historyLoads.current.delete(selectedID);
-        setError(errorText(cause));
-      })
-      .finally(() => alive && setHistoryLoading(false));
-    return () => { alive = false; };
-  }, [selectedID]);
+    if (last.shown === shown || (wide && !wanted)) return;
+    if (wide || pane !== "list") {
+      heading()?.focus();
+      return;
+    }
+    if (sidebar.current) sidebar.current.scrollTop = listScroll.current;
+    const rows = [...(sidebar.current?.querySelectorAll<HTMLElement>("[data-row]") ?? [])];
+    (rows.find((row) => row.dataset.row === lastOpened.current) ?? heading())?.focus();
+  }, [pane, route.session, shown, wide]);
 
-  useEffect(() => {
-    if (!selectedID) return;
-    setConnection("connecting");
-    const subscription = subscribeToSession(selectedID, (notice) => {
-      const id = selectedID;
-      if (notice.type === "assistant_delta") {
-        setEntries((current) => {
-          const list = [...(current[id] ?? [])];
-          const index = list.findIndex((entry) => entry.role === "assistant" && entry.id === notice.item_id);
-          if (index >= 0) list[index] = { ...list[index], body: list[index].body + notice.delta, turnID: notice.turn_id };
-          else list.push({ id: notice.item_id, role: "assistant", body: notice.delta, turnID: notice.turn_id });
-          return { ...current, [id]: list.slice(-200) };
-        });
-      } else if (notice.type === "turn/started") {
-        setActiveTurns((current) => ({ ...current, [id]: notice.turn_id }));
-        setEntries((current) => {
-          const list = (current[id] ?? []).map((entry) => entry.state === "sending" ? { ...entry, turnID: notice.turn_id, state: "sent" as const } : entry);
-          return { ...current, [id]: list };
-        });
-        const started: ActivityEntry = { id: `start-${notice.turn_id}`, label: { key: "session.activity.turnStarted" } };
-        setActivity((current) => ({ ...current, [id]: [...(current[id] ?? []), started].slice(-12) }));
-      } else if (notice.type === "turn/completed") {
-        setActiveTurns((current) => current[id] === notice.turn_id ? { ...current, [id]: "" } : current);
-        setEntries((current) => ({ ...current, [id]: (current[id] ?? []).map((entry) => entry.turnID === notice.turn_id ? { ...entry, state: "complete" as const } : entry) }));
-        const completed: ActivityEntry = { id: `complete-${notice.turn_id}`, label: notice.status ? { key: "session.activity.turnCompletedStatus", params: { status: notice.status } } : { key: "session.activity.turnCompleted" } };
-        setActivity((current) => ({ ...current, [id]: [...(current[id] ?? []), completed].slice(-12) }));
-      } else if (notice.type === "approval") {
-        setApprovals((current) => {
-          const list = current[id] ?? [];
-          const pending = { approval: notice.approval, supported: notice.supported, error: notice.error };
-          return { ...current, [id]: [...list.filter((item) => item.approval.id !== notice.approval.id), pending].slice(-8) };
-        });
-      } else if (notice.type === "stream_error") {
-        setError({ key: "error.session.stream", params: { detail: notice.message } });
-      }
-    }, undefined, setConnection);
-    return () => subscription.close();
-  }, [selectedID]);
-
-  async function submitNewSession(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function startSession() {
+    // Without a list that was read, a start with an unknown outcome could not be
+    // recognised afterwards.
+    if (creating || !list) return;
+    const { cwd, prompt } = draft;
+    const known = new Set(list.map(({ id }) => id));
     setCreating(true);
-    setError(undefined);
+    setCreateError(undefined);
     try {
-      const result = await createSession(cwd, newPrompt);
-      historyLoaded.current.add(result.session.id);
-      setSessions((current) => [result.session, ...current.filter((item) => item.id !== result.session.id)]);
-      setSelectedID(result.session.id);
-      setEntries((current) => ({ ...current, [result.session.id]: [{ id: result.turn_id, role: "user", body: newPrompt, turnID: result.turn_id, state: "sent" }] }));
-      setActiveTurns((current) => ({ ...current, [result.session.id]: result.turn_id }));
-      setCwd("");
-      setNewPrompt("");
-      setNewSessionOpen(false);
-    } catch (cause: unknown) {
-      setError(errorText(cause, true));
-      try {
-        const refreshed = await refreshSessions();
-        if (refreshed.length) setSelectedID(refreshed[0].id);
-      } catch {
-        // The original safe error is more useful; no request is replayed.
+      const result = await createSession(cwd, prompt);
+      if (!result?.session?.id || !result.turn_id) throw new SessionUIError(502);
+      dispatch({ type: "created", session: result.session, turnID: result.turn_id, prompt });
+      add(result.session);
+      setBaseline(undefined);
+      setDraft({ cwd: "", prompt: "" });
+      if (latest.current.route.view === "new") {
+        headingWanted.current = true;
+        paneHistory.replace(formatSessionHash({ session: result.session.id }));
+        setRoute({ session: result.session.id });
       }
+    } catch (cause: unknown) {
+      const error = asUIError(cause, "error.session.generic");
+      setCreateError(error);
+      if (error.errorClass === "unavailable") setBaseline((present) => present ?? known);
     } finally {
       setCreating(false);
+      void refreshList();
     }
   }
 
-  async function submitTurn(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!selected || !turnText.trim() || activeTurns[selected.id]) return;
-    const text = turnText;
-    const localID = `local-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    setSending(true);
-    setError(undefined);
-    setTurnText("");
-    setActiveTurns((current) => ({ ...current, [selected.id]: "starting" }));
-    setEntries((current) => ({ ...current, [selected.id]: [...(current[selected.id] ?? []), { id: localID, role: "user" as const, body: text, state: "sending" as const }].slice(-200) }));
-    try {
-      const result = await sendTurn(selected.id, text);
-      setActiveTurns((current) => current[selected.id] === "starting" ? { ...current, [selected.id]: result.turn_id } : current);
-      setEntries((current) => ({ ...current, [selected.id]: (current[selected.id] ?? []).map((entry) => entry.id === localID && entry.state === "sending" ? { ...entry, turnID: result.turn_id, state: "sent" } : entry) }));
-    } catch (cause: unknown) {
-      setActiveTurns((current) => current[selected.id] === "starting" ? { ...current, [selected.id]: "unknown" } : current);
-      setEntries((current) => ({ ...current, [selected.id]: (current[selected.id] ?? []).map((entry) => entry.id === localID ? { ...entry, state: "unknown" } : entry) }));
-      setError(errorText(cause, true));
-    } finally {
-      setSending(false);
-    }
-  }
-
-  async function interruptActiveTurn() {
-    if (!selected || !activeTurn || activeTurn === "starting" || activeTurn === "unknown") return;
-    setError(undefined);
-    try {
-      await interruptTurn(selected.id, activeTurn);
-    } catch (cause: unknown) {
-      setError(errorText(cause));
-    }
-  }
-
-  async function respondToApproval(approval: ApprovalRequest, decision: string) {
-    if (!selected || !approval.decisions.includes(decision)) return;
-    setApprovalBusy(approval.id);
-    setError(undefined);
-    try {
-      await approveAction(selected.id, approval.id, decision);
-      setApprovals((current) => ({ ...current, [selected.id]: (current[selected.id] ?? []).filter((item) => item.approval.id !== approval.id) }));
-    } catch (cause: unknown) {
-      setError(errorText(cause));
-    } finally {
-      setApprovalBusy(undefined);
-    }
-  }
-
-  const modeLabel = (mode: string): Message => ({ key: mode === "normal" ? "session.mode.normal" : mode === "quota_fallback" ? "session.mode.fallback" : "session.mode.unknown" });
-  const approvalLabel = (decision: string): Message => ({ key: decision === "accept" ? "session.approval.accept" : decision === "decline" ? "session.approval.decline" : "common.cancel" });
+  const cwdError: Message | undefined = createError?.messageKey === "error.session.invalidCwd" ? CWD_ERROR : undefined;
+  const markedNew = new Set(baseline && list ? list.map(({ id }) => id).filter((id) => !baseline.has(id)) : []);
+  const elsewhere = waiting.filter(([id]) => pane !== "session" || id !== route.session).map(([id]) => id);
+  const elsewhereBar = elsewhere.length > 0 && (
+    <div className="approval-elsewhere">
+      {elsewhere.map((id) => <Notice key={id} tone="warning" actions={<Button onClick={() => openSession(id, true)}>{t("session.approval.goto")}</Button>}>{t("session.approval.elsewhere", { session: id })}</Notice>)}
+    </div>
+  );
 
   return (
     <div className="session-app">
-      <header className="session-topbar">
-        <a className="session-brand" href="/" aria-label={t("session.homeLabel")}><span className="brand-mark" aria-hidden="true" /><span>{t("session.brand")}</span></a>
-        <nav className="session-nav" aria-label={t("common.primaryNavigation")}><a href="/">{t("session.nav.console")}</a><span aria-current="page">{t("session.nav.sessions")}</span></nav>
-        <span className="local-only"><span aria-hidden="true" />{t("session.localOnly")}</span>
+      <a className="skip-link" href="#main-content" onClick={skipToContent}>{t("common.skipToContent")}</a>
+      {wide && <header className="session-topbar">
+        <span className="session-brand"><span className="brand-mark" aria-hidden="true" />{t("session.brand")}</span>
+        <span className="session-topbar__scope">{t("session.localOnly")}</span>
         <LanguageSwitcher />
-      </header>
-
-      <main className="session-layout">
-        <aside className="session-sidebar" aria-label={t("session.sidebar.label")}>
-          <div className="sidebar-heading"><div><p className="eyebrow">{t("session.sidebar.eyebrow")}</p><h1>{t("session.sidebar.title")}</h1></div><button className="button button-primary" type="button" onClick={() => setNewSessionOpen((open) => !open)} aria-expanded={newSessionOpen}>{t("session.sidebar.new")}</button></div>
-          {newSessionOpen && <form className="new-session-form" onSubmit={submitNewSession}>
-            <label htmlFor="session-cwd">{t("session.form.cwd")}<input id="session-cwd" name="cwd" required value={cwd} onChange={(event) => setCwd(event.target.value)} placeholder="C:\\src\\project" autoComplete="off" /></label>
-            <label htmlFor="session-first-prompt">{t("session.form.prompt")}<textarea id="session-first-prompt" name="prompt" required value={newPrompt} onChange={(event) => setNewPrompt(event.target.value)} placeholder={t("session.form.promptPlaceholder")} rows={4} /></label>
-            <button className="button button-primary button-wide" type="submit" disabled={creating}>{creating ? t("session.form.starting") : t("session.form.start")}</button>
-            <p className="helper-copy">{t("session.form.helper")}</p>
-          </form>}
-
-          <div className="session-list-heading"><h2>{t("session.list.title")}</h2><span>{loading ? t("common.loading") : format.number(sessions.length)}</span></div>
-          {loading && <p className="sidebar-empty" role="status">{t("session.list.loading")}</p>}
-          {!loading && sessions.length === 0 && <p className="sidebar-empty">{t("session.list.empty")}</p>}
-          <ul className="session-list" role="list">{sessions.map((session) => <li key={session.id}>
-            <button type="button" className={session.id === selectedID ? "session-row is-selected" : "session-row"} aria-pressed={session.id === selectedID} onClick={() => setSelectedID(session.id)}>
-              <span className="session-row-title">{session.id}</span><span className="session-row-route">{routeLabel(session)}</span><span className="session-row-mode">{t.message(modeLabel(session.mode))}</span>
-            </button>
-          </li>)}</ul>
-          <p className="sidebar-note">{t("session.sidebar.note")}</p>
+      </header>}
+      <HealthBar health={health} page="sessions" onRetry={refresh} />
+      <main ref={main} id="main-content" className="session-layout" tabIndex={-1}>
+        <aside ref={sidebar} className="session-sidebar" aria-label={t("session.sidebar.label")} hidden={!wide && pane !== "list"}>
+          <SessionList region={sessions} feeds={state.feeds} followed={feeds.followed} selectedID={pane === "session" ? route.session : undefined} markedNew={markedNew} wide={wide} tools={!wide && <LanguageSwitcher />} onOpen={openSession} onNew={openNew} onRetry={refresh} />
+          {!wide && elsewhereBar}
+          <StatusSummary region={status} variant="line" />
         </aside>
-
-        <section className="session-workspace" aria-label={t("session.workspace.label")}>
-          {status && <StatusSummary status={status} />}
-          {error && <div className="session-notice session-notice--error" role="alert">{t.message(error)}<button type="button" className="notice-dismiss" aria-label={t("session.error.dismissLabel")} onClick={() => setError(undefined)}>{t("common.dismiss")}</button></div>}
-          {!selected && <div className="conversation-empty"><p className="eyebrow">{t("session.empty.eyebrow")}</p><h2>{t("session.empty.title")}</h2><p>{t("session.empty.copy")}</p><button type="button" className="button button-primary" onClick={() => setNewSessionOpen(true)}>{t("session.empty.button")}</button></div>}
-          {selected && <>
-            <header className="conversation-heading">
-              <div><p className="eyebrow">{t("session.pinnedRoute", { route: selected.mode === "normal" ? "OpenAI" : selected.mode === "quota_fallback" ? "Spark" : t("session.pinnedRoute.unknown") })}</p><h2>{selected.model}</h2><p className="conversation-meta">{t("session.meta", { effort: selected.effort, id: selected.id })}</p></div>
-              <div className="conversation-actions"><span className={`connection-state connection-state--${connection}`} role="status">{connection === "connected" ? t("session.connection.connected") : connection === "reconnecting" ? t("session.connection.reconnecting") : t("session.connection.connecting")}</span><button type="button" className="button button-danger-quiet" disabled={!activeTurn || activeTurn === "starting" || activeTurn === "unknown"} onClick={interruptActiveTurn}>{t("session.interrupt")}</button></div>
-            </header>
-
-            <section className="conversation-stream" aria-label={t("session.stream.label")} aria-live="polite" aria-relevant="additions text">
-              {selectedEntries.length === 0 && <div className="history-note"><h3>{historyLoading ? t("session.history.loadingTitle") : t("session.history.emptyTitle")}</h3><p>{historyLoading ? t("session.history.loadingCopy") : t("session.history.emptyCopy")}</p></div>}
-              {selectedEntries.map((entry) => <article key={entry.id} className={`conversation-entry conversation-entry--${entry.role}`}>
-                <div className="entry-heading"><h3>{entry.role === "user" ? t("session.entry.you") : "Codex"}</h3>{entry.state === "sending" && <span>{t("session.entry.sending")}</span>}{entry.state === "unknown" && <span>{t("session.entry.unknown")}</span>}{entry.state === "complete" && <span>{t("session.entry.complete")}</span>}</div>
-                <p>{entry.body}</p>
-              </article>)}
-              {selected && historyTruncated[selected.id] && <p className="history-note" role="status">{t("session.history.truncated")}</p>}
-            </section>
-
-            {selectedApprovals.length > 0 && <section className="approval-section" aria-labelledby="approval-heading"><div className="subsection-heading"><div><p className="eyebrow">{t("session.approval.eyebrow")}</p><h3 id="approval-heading">{t("session.approval.title")}</h3></div><span>{format.number(selectedApprovals.length)}</span></div>
-              {selectedApprovals.map((pending) => {
-                const approval = pending.approval;
-                return <article className="approval-request" key={approval.id}>
-                {pending.supported ? <>
-                  <p className="approval-reason">{approval.reason || (approval.method === "item/fileChange/requestApproval" ? t("session.approval.fileChange") : t("session.approval.command"))}</p>
-                  {approval.command && <pre>{approval.command}</pre>}
-                  {approval.cwd && <p className="approval-cwd">{t("session.approval.cwd")} <code>{approval.cwd}</code></p>}
-                  <div className="approval-actions">{approval.decisions.map((decision) => <button key={decision} type="button" className="button button-quiet" disabled={approvalBusy === approval.id} onClick={() => respondToApproval(approval, decision)}>{approvalBusy === approval.id ? t("session.approval.responding") : t.message(approvalLabel(decision))}</button>)}</div>
-                </> : <p className="approval-reason">{t("session.approval.unsupported")}</p>}
-              </article>;
-              })}
-            </section>}
-
-            <section className="activity-section" aria-labelledby="activity-heading"><div className="subsection-heading"><div><p className="eyebrow">{t("session.activity.eyebrow")}</p><h3 id="activity-heading">{t("session.activity.title")}</h3></div><span>{format.number(selectedActivity.length)}</span></div>
-              {selectedActivity.length === 0 ? <p className="activity-empty">{t("session.activity.empty")}</p> : <ol className="activity-list">{selectedActivity.map((item) => <li key={item.id}>{t.message(item.label)}</li>)}</ol>}
-            </section>
-
-            <form className="turn-composer" onSubmit={submitTurn}>
-              <label htmlFor="turn-text">{t("session.composer.label")}<textarea id="turn-text" name="text" value={turnText} onChange={(event) => setTurnText(event.target.value)} placeholder={t("session.composer.placeholder")} rows={3} disabled={Boolean(activeTurn) || sending} /></label>
-              <div className="composer-footer"><span>{activeTurn === "unknown" ? t("session.composer.unknown") : activeTurn ? t("session.composer.active") : t("session.composer.idle")}</span><button className="button button-secondary" type="submit" disabled={!turnText.trim() || Boolean(activeTurn) || sending}>{sending ? t("common.sending") : t("session.composer.send")}</button></div>
-            </form>
+        <section ref={workspace} className="session-workspace" aria-label={t("session.workspace.label")} hidden={!wide && pane === "list"}>
+          {pane === "new" && <>
+            {elsewhereBar}
+            <NewSessionView draft={draft} onDraft={setDraft} busy={creating} result={cwdError ? undefined : createError} cwdError={cwdError} status={status} sessions={sessions} wide={wide} onSubmit={() => void startSession()} onRetry={refresh} onClose={closeNew} />
           </>}
+          {pane !== "new" && selected && feed && <>
+            <SessionHeader key={`header ${selected.id}`} session={selected} connection={feed.connection} retryAt={feed.retryAt} turn={feed.turn} gone={feed.gone} onBack={wide ? undefined : toList} onReconnect={() => feeds.reconnect(selected.id)}
+              onInterrupt={() => "turnID" in feed.turn ? feeds.interrupt(selected.id, feed.turn.turnID) : Promise.resolve()} details={<SessionDetails session={selected} activity={feed.activity} />} />
+            <ConversationView key={selected.id} entries={feed.entries} history={feed.history} historyError={feed.historyError} truncated={feed.truncated} onReload={() => feeds.reloadHistory(selected.id)} />
+            {elsewhereBar}
+            <ApprovalDock key={`dock ${selected.id}`} approvals={feed.approvals} notices={feed.notices} noticeCount={feed.noticeCount} onRespond={(pending, decision) => void feeds.respond(selected.id, pending, decision)} onDismissNotice={(noticeID) => dispatch({ type: "notice/dismissed", id: selected.id, noticeID })} onLeave={() => composer.current?.focus()} />
+            <Composer ref={composer} session={selected} draft={feed.draft} turn={feed.turn} approvalWaiting={feed.approvals.length > 0} gone={feed.gone} refused={feed.refused} mayBeStuck={feed.mayBeStuck} routeAccepted={feed.unknownRouteAccepted} reloading={feed.history === "loading"}
+              onDraft={(text) => dispatch({ type: "draft", id: selected.id, text })} onSend={() => void feeds.send(selected.id, feed.draft)} onAcceptRoute={() => dispatch({ type: "route/accepted", id: selected.id })} onUnlock={() => dispatch({ type: "unlock", id: selected.id })} onReload={() => feeds.reloadHistory(selected.id)} />
+          </>}
+          {pane !== "new" && !feed && (wide || pane === "session") && <div className="session-empty">
+            {!wide && <Button variant="quiet" onClick={toList}>{t("session.back")}</Button>}
+            {(sessions.phase !== "error" || !wide) && <RegionState region={sessions} loading={t("session.list.loading")} errorTitle={t("session.list.failed")} onRetry={refresh}>
+              {() => route.session
+                ? <><h2 aria-level={wide ? 2 : 1} tabIndex={-1} data-pane-heading>{t("error.session.notFound")}</h2><CodeText value={route.session} />{wide && <Button onClick={toList}>{t("session.back")}</Button>}</>
+                : <><h2 tabIndex={-1} data-pane-heading>{t("session.empty.title")}</h2><p>{t("session.empty.copy")}</p><Button variant="primary" onClick={openNew}>{t("session.empty.button")}</Button></>}
+            </RegionState>}
+          </div>}
         </section>
       </main>
+    </div>
+  );
+}
+
+const CWD_ERROR: Message = { key: "error.session.invalidCwd" };
+
+function SessionDetails({ session, activity }: { session: SessionSummary; activity: SessionFeed["activity"] }) {
+  const { t, format } = useI18n();
+  const mode: Message = { key: session.mode === "normal" ? "session.mode.normal" : session.mode === "quota_fallback" ? "session.mode.fallback" : "session.mode.unknown" };
+  return (
+    <div className="session-details">
+      <p>{t.message(mode)} · <CodeText value={session.provider} /> · {format.dateTime(session.created_at)}</p>
+      <p>{t("session.sidebar.note")}</p>
+      <h3>{t("session.activity.title")}</h3>
+      {activity.length === 0 ? <p>{t("session.activity.empty")}</p> : <ol>{activity.map(({ id, label, decision }) => <li key={id}>{decision ? t("session.activity.approvalAnswered", { decision: t.message(decisionLabel(decision)) }) : t.message(label)}</li>)}</ol>}
     </div>
   );
 }

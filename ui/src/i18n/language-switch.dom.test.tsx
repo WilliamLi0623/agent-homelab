@@ -68,7 +68,7 @@ describe("language switch mid-edit", () => {
     expect(queue.requests.length).toBe(before);
     expect(pendingContinuationFor("task-b")?.intent?.key).toBe(key);
     expect((screen.getByLabelText("이 시도 이어서 진행") as HTMLTextAreaElement).value).toBe("run tests");
-    fireEvent.click(screen.getByRole("button", { name: "후속 지시 보내기" }));
+    fireEvent.click(screen.getByRole("button", { name: createTranslator("ko")("detail.continuation.checkSame") }));
     await flush();
     const turns = queue.requests.filter((r) => r.method === "POST" && r.url === "/ui/api/tasks/task-b/turns");
     expect(turns).toHaveLength(2);

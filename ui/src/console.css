@@ -1,0 +1,90 @@
+/* The task console: shell, task list and new-task form. Tokens and primitives
+   come from styles.css, which App.tsx imports first. */
+
+/* Keeps a focused element clear of the sticky bar. */
+:root { scroll-padding-block-start: 56px; }
+
+.console { min-block-size: 100dvh; isolation: isolate; }
+
+.top-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); min-block-size: 52px; border-block-end: 1px solid var(--line); padding: var(--s1) var(--gutter); background: var(--surface); }
+.top-bar__end { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); margin-inline-start: auto; }
+
+/* Narrow pages only: it replaces the top bar while one task is shown. */
+.task-bar { position: sticky; inset-block-start: 0; z-index: 10; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 var(--s2); min-block-size: 48px; border-block-end: 1px solid var(--line); padding-inline: calc(var(--gutter) - var(--s3)); background: var(--surface); }
+
+.console-main { max-inline-size: calc(48rem + 2 * var(--gutter)); margin-inline: auto; padding: var(--s2) var(--gutter) var(--s6); }
+.list-pane, .detail-pane { min-inline-size: 0; }
+.list-pane { display: grid; align-content: start; gap: var(--s2); }
+
+.state-chips { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s2); }
+
+.filters { display: grid; gap: var(--s2); }
+.filters__toggle[aria-expanded="true"] > .icon { transform: rotate(90deg); }
+.filters__fields { display: grid; gap: var(--s2); }
+.filters__fields[data-collapsed] { display: none; }
+
+.list-pane__facts { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 var(--s3); color: var(--muted); font-size: var(--text-meta); }
+
+.task-groups { display: grid; gap: var(--s4); }
+.task-group__title { display: flex; align-items: baseline; justify-content: space-between; gap: var(--s2); border-block-end: 1px solid var(--line); padding-block-end: var(--s1); }
+.task-group__count { color: var(--muted); font-size: var(--text-ui); font-weight: 400; font-variant-numeric: tabular-nums; }
+.task-group__note { padding: var(--s2); color: var(--muted); font-size: var(--text-meta); }
+.task-group__older > summary, .about > summary { min-block-size: var(--target); padding: var(--s2); color: var(--accent-dark); font-size: var(--text-ui); cursor: pointer; }
+.task-list-empty { display: grid; justify-items: start; gap: var(--s2); }
+
+.task-list { margin: 0; padding: 0; list-style: none; }
+.task-list > li + li { border-block-start: 1px solid var(--line); }
+.task-row { display: grid; gap: var(--s1); min-block-size: var(--target); border-inline-start: 3px solid transparent; padding: var(--s2); color: var(--ink); text-decoration: none; transition: background-color var(--motion); }
+.task-row:hover { background: var(--well); }
+.task-row[aria-current] { border-inline-start-color: var(--accent); background: var(--selected); }
+.task-row__title { overflow-wrap: anywhere; font-weight: 600; }
+.task-row__meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s3); min-inline-size: 0; color: var(--muted); font-size: var(--text-meta); overflow-wrap: anywhere; }
+.task-row__reason { overflow-wrap: anywhere; font-size: var(--text-meta); }
+.task-row__reason[data-tone] { display: flex; align-items: center; gap: var(--s1); color: var(--tone-fg); font-weight: 600; }
+
+.about { border-block-start: 1px solid var(--line); }
+.about__body { display: grid; gap: var(--s3); padding: 0 var(--s2) var(--s4); color: var(--muted); font-size: var(--text-ui); overflow-wrap: anywhere; }
+.about__switch { display: flex; align-items: center; gap: var(--s2); min-block-size: var(--target); color: var(--ink); }
+
+.new-task { display: grid; gap: var(--s4); max-inline-size: 48rem; padding-block: var(--s2); }
+.new-task__head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s2); }
+.new-task__form { display: grid; gap: var(--s4); }
+.new-task__submit { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); }
+
+/* On a phone the closed filters share their line with the freshness text, so
+   the first task starts higher. Open, the fields take the whole width. */
+@media (max-width: 30em) {
+  .list-pane { grid-template-columns: auto minmax(0, 1fr); }
+  .list-pane > * { grid-column: 1 / -1; }
+  .filters:has(> [data-collapsed]) { grid-column: 1; }
+  .filters:has(> [data-collapsed]) + .list-pane__facts { grid-column: 2; align-self: center; justify-content: flex-end; }
+}
+
+@media (min-width: 30.0625em) {
+  .state-chips { display: flex; flex-wrap: wrap; }
+  /* The disclosure exists on phones only; the fields are always shown here. */
+  .filters__toggle { display: none; }
+  .filters__fields, .filters__fields[data-collapsed] { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; }
+}
+
+@media (min-width: 64em) {
+  .console-main { display: grid; grid-template-columns: minmax(20rem, 25rem) minmax(0, 1fr); align-items: start; gap: var(--s5); max-inline-size: none; padding-block: 0; }
+  .top-bar { position: sticky; inset-block-start: 0; z-index: 10; }
+  /* The document is the task; the list scrolls on its own beside it. */
+  .list-pane { position: sticky; inset-block-start: 52px; max-block-size: calc(100dvh - 52px); overflow-y: auto; border-inline-end: 1px solid var(--line); padding-block: var(--s4); padding-inline: var(--s1) var(--s3); }
+  .detail-pane { padding-block: var(--s4) var(--s6); }
+  .state-chips { display: grid; }
+  .task-row__title { font-size: var(--text-ui); }
+}
+
+/* Landscape phones and high zoom: nothing keeps space for itself. */
+@media (max-height: 30em) {
+  :root { scroll-padding-block-start: 0; }
+  .top-bar, .task-bar, .list-pane { position: static; }
+  .list-pane { max-block-size: none; overflow-y: visible; }
+}
+
+@media (forced-colors: active) {
+  .task-row { border-inline-start-color: Canvas; }
+  .task-row[aria-current] { border-inline-start-color: Highlight; }
+}

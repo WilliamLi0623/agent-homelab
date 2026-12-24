@@ -1,500 +1,254 @@
-import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
-import { cancelTask, cancellationIntentFor, continueTask, ControllerError, getAttemptDiff, getTask, getTaskAttempts, getTaskEvents, getTaskMessages, getUIStatus, retryTask, startTaskAttempt } from "../api/controller";
-import { subscribeToTaskEvents, type StreamStatus } from "../api/events";
-import type { AttemptDiff, Task, TaskAttempt, TaskEvent, TaskMessage } from "../types";
-import type { CancellationIdentity } from "../api/controller";
+import "./detail.css";
+import { useEffect, useMemo, useReducer, useRef, type JSX, type ReactNode } from "react";
+import { DETAIL_HEADING_ID, type TaskDetailProps } from "../contracts";
 import { useI18n } from "../i18n/context";
-import type { Message, MessageKey } from "../i18n/types";
+import type { Message } from "../i18n/types";
+import type { AttemptDiff } from "../types";
+import { useAnnounce } from "../ui/Announcer";
+import { Button } from "../ui/Button";
+import { errorCode, needsPageReload } from "../ui/errors";
+import { Notice } from "../ui/Notice";
+import type { Region } from "../ui/region";
+import { RecoveryButton, RegionState } from "../ui/RegionState";
+import { ScrollRegion } from "../ui/ScrollRegion";
+import { Section } from "../ui/Section";
+import { StateBadge } from "../ui/StateBadge";
+import { relativeText, TimeText } from "../ui/TimeText";
+import { UserText } from "../ui/UserText";
+import { useWide } from "../ui/useMediaQuery";
+import { useNow } from "../ui/useNow";
+import { AttemptList } from "./AttemptList";
+import { ContinueForm } from "./ContinueForm";
+import { Conversation } from "./Conversation";
 import DiffView from "./DiffView";
-import CopyButton from "./CopyButton";
-import HandoffCard from "./HandoffCard";
-import RetryHandoffCard from "./RetryHandoffCard";
-import { failureCodeKey, failureDetailMessages, stateKey } from "./labels";
-import StateBadge from "./StateBadge";
+import { parseUnifiedDiff } from "./diff";
+import { EventTimeline, StreamChip } from "./EventTimeline";
+import { stateKey, TERMINAL_ATTEMPT_STATES, TERMINAL_TASK_STATES } from "./labels";
+import { ResultSlot, TaskActions } from "./TaskActions";
+import { TaskFacts } from "./TaskFacts";
+import { CopyableID, TaskVerdict } from "./TaskVerdict";
+import { useFocusArea } from "./useFocusArea";
+import { useTaskDetail, type DiffRegion, type TaskCore } from "./useTaskDetail";
+import { ParkedContinuations } from "./ParkedContinuations";
+import { latestOf, taskVerdict, type VerdictKind } from "./verdict";
 
-interface TaskDetailProps {
-  taskID: string;
-  readOnly?: boolean;
-  onTaskChanged(task: Task): void;
-}
+export { formatHistoricalAttemptProfile } from "./AttemptList";
+export { MAX_PENDING_CONTINUATIONS, continuationIntentFor, pendingContinuationCount, pendingContinuationFor, resetPendingContinuations, savePendingContinuation, type ContinuationIntent } from "./continuationStore";
+export { formatCancellationNotice } from "./uncertainRequests";
 
-const terminalTaskStates = new Set(["SUCCEEDED", "FAILED", "BLOCKED", "CANCELLED"]);
-const terminalAttemptStates = new Set(["COMPLETED", "PROVIDER_FAILED", "EXECUTION_FAILED", "VALIDATION_FAILED", "CANCELLED"]);
-const EVENT_REFRESH_DEBOUNCE_MS = 300;
+type SectionID = "attempts" | "diff" | "conversation" | "events" | "facts";
 
-export function formatHistoricalAttemptProfile(profile: string): string {
-  return profile;
-}
-
-// Names the attempt the cancellation was made for instead of claiming the
-// current task stopped. Returned as a message so the view translates it.
-export function formatCancellationNotice(cancellation: CancellationIdentity, pending: boolean): Message {
-  const outcome = pending ? "pending" : cancellation.cleanup_state === "DONE" ? "cleaned" : "cleanupPending";
-  if (cancellation.attempt_id) return { key: `cancel.attempt.${outcome}`, params: { id: cancellation.attempt_id } };
-  return { key: `cancel.cold.${outcome}` };
-}
-
-function makeIdempotencyKey(): string {
-  return `ui-turn-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-}
-
-export interface ContinuationIntent {
-  readonly taskID: string;
-  readonly attemptID: string;
-  readonly body: string;
-  readonly key: string;
-}
-
-// Keep drafts only in memory. A retry of an uncertain send must keep its ledger
-// identity; changing the task, attempt or draft is a new explicit operation.
-export function continuationIntentFor(current: ContinuationIntent | undefined, taskID: string, attemptID: string, body: string): ContinuationIntent {
-  if (current?.taskID === taskID && current.attemptID === attemptID && current.body === body) return current;
-  return { taskID, attemptID, body, key: makeIdempotencyKey() };
-}
-
-// The panel is remounted per selected task, so a pending continuation (its
-// draft and, after an uncertain send, its idempotency key) is kept per task id
-// outside the component, in memory only. It is restored when the task is
-// selected again and cleared on a confirmed delivery; a changed draft gets a
-// new key from continuationIntentFor.
-interface PendingContinuation {
-  draft: string;
-  intent?: ContinuationIntent;
-}
-const pendingContinuations = new Map<string, PendingContinuation>();
-
-// A small bound for the page lifetime. The oldest draft-only entries are
-// evicted first; an entry holding an unconfirmed key is never evicted, even if
-// that leaves the store above the bound.
-export const MAX_PENDING_CONTINUATIONS = 20;
-export function pendingContinuationFor(taskID: string): PendingContinuation | undefined { return pendingContinuations.get(taskID); }
-export function pendingContinuationCount(): number { return pendingContinuations.size; }
-export function resetPendingContinuations() { pendingContinuations.clear(); }
-
-export function savePendingContinuation(taskID: string, update: Partial<PendingContinuation>) {
-  const next = { draft: "", ...pendingContinuations.get(taskID), ...update };
-  pendingContinuations.delete(taskID);
-  if (!next.draft && !next.intent) return;
-  pendingContinuations.set(taskID, next);
-  for (const [id, entry] of pendingContinuations) {
-    if (pendingContinuations.size <= MAX_PENDING_CONTINUATIONS) break;
-    if (!entry.intent) pendingContinuations.delete(id);
-  }
-}
-
-// A confirmed delivery ends the pending continuation of the task the request
-// was made for, whichever task is shown now: its key is dropped, and its draft
-// too while it still holds the delivered text.
-function settleDeliveredContinuation(taskID: string, intent: ContinuationIntent) {
-  const entry = pendingContinuations.get(taskID);
-  if (!entry) return;
-  savePendingContinuation(taskID, {
-    intent: entry.intent === intent ? undefined : entry.intent,
-    draft: entry.draft.trim() === intent.body ? "" : entry.draft,
-  });
-}
-
-const streamStatusKey: Record<StreamStatus, MessageKey> = {
-  connecting: "detail.stream.connecting",
-  live: "detail.stream.live",
-  reconnecting: "detail.stream.reconnecting",
-  ended: "detail.stream.ended",
-  failed: "detail.stream.failed",
+// What to look at after the verdict, most useful first.
+const order: Readonly<Record<VerdictKind, readonly SectionID[]>> = {
+  failed: ["attempts", "diff", "conversation", "events", "facts"],
+  cancelled: ["attempts", "diff", "conversation", "events", "facts"],
+  blocked: ["attempts", "conversation", "events", "diff", "facts"],
+  unknown: ["attempts", "events", "conversation", "diff", "facts"],
+  running: ["conversation", "events", "attempts", "diff", "facts"],
+  waiting: ["conversation", "events", "attempts", "diff", "facts"],
+  finishing: ["conversation", "events", "attempts", "diff", "facts"],
+  succeeded: ["diff", "attempts", "conversation", "events", "facts"],
 };
 
-export default function TaskDetail({ taskID, readOnly = false, onTaskChanged }: TaskDetailProps) {
+// The sections a user opened or closed, per task, for the page lifetime.
+const toggles = new Map<string, Partial<Record<SectionID, boolean>>>();
+
+// One panel per task: nothing of another task can stay on screen.
+export default function TaskDetail(props: TaskDetailProps): JSX.Element {
+  return <TaskPanel key={props.taskID} {...props} />;
+}
+
+function TaskPanel(props: TaskDetailProps): JSX.Element {
+  const { taskID, readOnly = false, intakePaused = false, headingLevel = 2, seed, reloadOffered = false, onShowList } = props;
   const { t, format } = useI18n();
-  const localiseNotice = useLocalisedNotice();
-  const [task, setTask] = useState<Task>();
-  const [attempts, setAttempts] = useState<TaskAttempt[]>([]);
-  const [messages, setMessages] = useState<TaskMessage[]>([]);
-  const [events, setEvents] = useState<TaskEvent[]>([]);
-  const [diff, setDiff] = useState<AttemptDiff>();
-  const [diffLoading, setDiffLoading] = useState(false);
-  const [diffError, setDiffError] = useState<"not-found" | "load-failed">();
-  const [streamStatus, setStreamStatus] = useState<StreamStatus>("connecting");
-  const [sessionExpired, setSessionExpired] = useState(false);
-  const [body, setBodyState] = useState(() => pendingContinuations.get(taskID)?.draft ?? "");
-  const [loading, setLoading] = useState(true);
-  const [working, setWorking] = useState(false);
-  const [error, setError] = useState<ControllerError>();
-  const [notice, setNotice] = useState<Message>();
-  const continuationIntent = useRef<ContinuationIntent | undefined>(pendingContinuations.get(taskID)?.intent);
-  function setBody(update: string | ((current: string) => string)) {
-    setBodyState((current) => {
-      const next = typeof update === "function" ? update(current) : update;
-      savePendingContinuation(taskID, { draft: next });
-      return next;
-    });
+  const wide = useWide();
+  const now = useNow();
+  const detail = useTaskDetail(props);
+  const { core } = detail;
+  const [, redraw] = useReducer((count: number) => count + 1, 0);
+
+  const task = core.phase === "ready" ? core.data.task : seed?.id === taskID ? seed : undefined;
+  const notFound = core.phase === "error" && core.error.errorClass === "not-found";
+  // The controls of a task that is gone were unmounted with it.
+  const area = useFocusArea<HTMLElement>(() => { if (notFound) document.getElementById(DETAIL_HEADING_ID)?.focus(); });
+  useStateAnnouncement(core.phase === "ready" ? core.data.task.state : undefined);
+
+  function readLine(): string | undefined {
+    if (core.phase !== "ready") return undefined;
+    const relative = relativeText(format, core.loadedAt, now);
+    if (TERMINAL_TASK_STATES.has(core.data.task.state)) return t("detail.read.final", { relative });
+    return detail.stream === "live" && !core.failed && !detail.sessionExpired ? t("detail.read.live", { relative }) : t("detail.read.notLive", { relative });
   }
-  // Every asynchronous result is tagged with the task it was requested for and
-  // a generation. A result for another task, or older than what is already
-  // shown, is dropped, so a slow reply can never replace the shown task.
-  const currentTaskID = useRef(taskID);
-  currentTaskID.current = taskID;
-  const mounted = useRef(true);
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
-  const nextGeneration = useRef(0);
-  const shownGeneration = useRef(0);
-  const refreshTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const seenEventIDs = useRef<Set<string>>(new Set());
-  const loadedDiffAttemptID = useRef<string | undefined>(undefined);
-
-  const latestAttempt = useMemo(() => attempts.reduce<TaskAttempt | undefined>((latest, attempt) => !latest || attempt.number > latest.number ? attempt : latest, undefined), [attempts]);
-  const completedAttempt = useMemo(
-    () => attempts
-      .filter((item) => item.state === "COMPLETED")
-      .reduce<TaskAttempt | undefined>((latest, item) => !latest || item.number > latest.number ? item : latest, undefined),
-    [attempts],
-  );
-  const hasUnknownAttempt = useMemo(() => attempts.some((attempt) => attempt.state === "UNKNOWN"), [attempts]);
-  const canContinue = Boolean(latestAttempt && !terminalAttemptStates.has(latestAttempt.state) && body.trim());
-
-  function claim(requestedID: string): number | undefined {
-    const generation = ++nextGeneration.current;
-    return requestedID === currentTaskID.current ? generation : undefined;
-  }
-
-  function stillCurrent(requestedID: string, generation: number | undefined): boolean {
-    if (generation === undefined || requestedID !== currentTaskID.current || generation <= shownGeneration.current) return false;
-    shownGeneration.current = generation;
-    return true;
-  }
-
-  function showTask(requestedID: string, nextTask: Task, generation: number | undefined): boolean {
-    if (nextTask.id !== requestedID || !stillCurrent(requestedID, generation)) return false;
-    setTask(nextTask);
-    onTaskChanged(nextTask);
-    return true;
-  }
-
-  async function refresh(requestedID = taskID, forceDiff = false): Promise<Task | undefined> {
-    const generation = claim(requestedID);
-    const [nextTask, nextAttempts, nextMessages, nextEvents] = await Promise.all([
-      getTask(requestedID),
-      getTaskAttempts(requestedID),
-      getTaskMessages(requestedID),
-      getTaskEvents(requestedID),
-    ]);
-    if (!showTask(requestedID, nextTask, generation)) return undefined;
-    for (const item of nextEvents) {
-      seenEventIDs.current.add(item.id);
-    }
-    setAttempts(nextAttempts);
-    setMessages(nextMessages);
-    setEvents(nextEvents);
-    const completed = nextAttempts
-      .filter((item) => item.state === "COMPLETED")
-      .reduce<TaskAttempt | undefined>((latest, item) => !latest || item.number > latest.number ? item : latest, undefined);
-    if (completed) {
-      if (forceDiff || loadedDiffAttemptID.current !== completed.id) {
-        loadedDiffAttemptID.current = completed.id;
-        setDiffLoading(true);
-        setDiffError(undefined);
-        getAttemptDiff(requestedID, completed.id)
-          .then((nextDiff) => {
-            if (mounted.current && requestedID === currentTaskID.current) {
-              setDiff(nextDiff);
-              setDiffError(undefined);
-            }
-          })
-          .catch((cause: unknown) => {
-            if (mounted.current && requestedID === currentTaskID.current) {
-              loadedDiffAttemptID.current = undefined;
-              setDiff(undefined);
-              setDiffError(cause instanceof ControllerError && cause.errorClass === "not-found" ? "not-found" : "load-failed");
-            }
-          })
-          .finally(() => {
-            if (mounted.current && requestedID === currentTaskID.current) setDiffLoading(false);
-          });
-      }
-    } else {
-      loadedDiffAttemptID.current = undefined;
-      setDiff(undefined);
-      setDiffError(undefined);
-      setDiffLoading(false);
-    }
-    return nextTask;
-  }
-
-  useEffect(() => {
-    let active = true;
-    let reconnectStreak = 0;
-    let subscription: { close(): void } | undefined;
-    seenEventIDs.current = new Set();
-    loadedDiffAttemptID.current = undefined;
-    setLoading(true);
-    setError(undefined);
-    setNotice(undefined);
-    setDiff(undefined);
-    setStreamStatus("connecting");
-    setSessionExpired(false);
-
-    void refresh(taskID)
-      .then((initialTask) => {
-        if (!active) return;
-        if (initialTask && terminalTaskStates.has(initialTask.state)) {
-          setStreamStatus("ended");
-          return;
-        }
-        subscription = subscribeToTaskEvents(taskID, {
-          onEvent(event) {
-            if (!active) return;
-            if (seenEventIDs.current.has(event.id)) return;
-            seenEventIDs.current.add(event.id);
-            setEvents((current) => current.some((item) => item.id === event.id) ? current : [...current, event]);
-            if (refreshTimer.current !== undefined) clearTimeout(refreshTimer.current);
-            refreshTimer.current = setTimeout(() => {
-              refreshTimer.current = undefined;
-              if (active) void refresh(taskID).catch(() => undefined);
-            }, EVENT_REFRESH_DEBOUNCE_MS);
-          },
-          onStatus(status) {
-            if (!active) return;
-            setStreamStatus(status);
-            if (status === "live" || status === "ended") {
-              reconnectStreak = 0;
-              setSessionExpired(false);
-              return;
-            }
-            if (status === "reconnecting") {
-              reconnectStreak += 1;
-              if (reconnectStreak >= 3) {
-                void getUIStatus()
-                  .then(() => undefined)
-                  .catch((cause: unknown) => {
-                    if (active && cause instanceof ControllerError && cause.errorClass === "access-session") {
-                      setSessionExpired(true);
-                    }
-                  });
-              }
-            }
-          },
-          onError() {
-            if (active) setError(new ControllerError(0, "error.events.malformed"));
-          },
-        });
-      })
-      .catch((cause: unknown) => {
-        if (active) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "error.task.loadDetail"));
-      })
-      .finally(() => active && setLoading(false));
-
-    return () => {
-      active = false;
-      if (refreshTimer.current !== undefined) {
-        clearTimeout(refreshTimer.current);
-        refreshTimer.current = undefined;
-      }
-      subscription?.close();
-    };
-  }, [taskID]);
-
-  // Actions act only on the task whose data is on screen, and only while it is
-  // still the selected task.
-  function shownTarget(): Task | undefined {
-    if (task && task.id === taskID && task.id === currentTaskID.current) return task;
-    setError(new ControllerError(409, "error.task.shownChanged"));
-    return undefined;
-  }
-
-  // A mutation's own result is shown first. A failed refresh afterwards adds
-  // an error but never replaces the confirmed result.
-  async function refreshAfterMutation(requestedID: string) {
-    // A panel that was unmounted meanwhile does not refresh; the remounted
-    // panel loads its own data.
-    if (!mounted.current) return;
-    try {
-      await refresh(requestedID);
-    } catch {
-      if (requestedID === currentTaskID.current) setError(new ControllerError(0, "error.task.refreshFailed"));
-    }
-  }
-
-  async function retryShownTask() {
-    const target = shownTarget();
-    if (!target) return;
-    setWorking(true);
-    setError(undefined);
-    setNotice(undefined);
-    try {
-      const result = await retryTask(target.id);
-      if (!showTask(target.id, result.task, claim(target.id))) return;
-      setNotice({ key: "detail.retryCreated" });
-    } catch (cause: unknown) {
-      if (target.id === currentTaskID.current) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "error.task.operationFailed"));
-      return;
-    } finally {
-      setWorking(false);
-    }
-    await refreshAfterMutation(target.id);
-  }
-
-  async function cancelCurrentAttempt() {
-    const target = shownTarget();
-    if (!target) return;
-    // The attempt shown on screen is the one cancelled. A cold request (no
-    // attempt id) is sent only when the shown task has no attempt at all.
-    const intent = cancellationIntentFor(target.id, latestAttempt?.id);
-    setWorking(true);
-    setError(undefined);
-    setNotice(undefined);
-    try {
-      const result = await cancelTask(intent.taskID, intent.expectedAttemptID, intent.idempotencyKey);
-      if (!showTask(target.id, result.task, claim(target.id))) return;
-      setNotice(formatCancellationNotice(result.cancellation, result.pending));
-    } catch (cause: unknown) {
-      if (target.id === currentTaskID.current) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "error.task.cancelUnconfirmed"));
-      return;
-    } finally {
-      setWorking(false);
-    }
-    await refreshAfterMutation(target.id);
-  }
-
-  async function submitAttempt(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const target = shownTarget();
-    if (!target) return;
-    setWorking(true);
-    setError(undefined);
-    try {
-      const result = await startTaskAttempt(target.id);
-      if (!showTask(target.id, result.task, claim(target.id))) return;
-      setAttempts((current) => [...current, result.attempt]);
-      setNotice({ key: "detail.attemptCreated", params: { number: result.attempt.number } });
-    } catch (cause: unknown) {
-      if (target.id === currentTaskID.current) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "error.task.attemptStartFailed"));
-    } finally {
-      setWorking(false);
-    }
-  }
-
-  async function submitContinuation(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!latestAttempt || !body.trim()) return;
-    const target = shownTarget();
-    if (!target) return;
-    setWorking(true);
-    setError(undefined);
-    setNotice(undefined);
-    const message = body.trim();
-    const intent = continuationIntentFor(continuationIntent.current, target.id, latestAttempt.id, message);
-    continuationIntent.current = intent;
-    savePendingContinuation(target.id, { intent });
-    try {
-      const result = await continueTask(intent.taskID, intent.attemptID, intent.body, intent.key);
-      if (result.state === "DELIVERED") {
-        if (continuationIntent.current === intent) continuationIntent.current = undefined;
-        settleDeliveredContinuation(target.id, intent);
-        setBody((current) => current.trim() === message ? "" : current);
-      }
-      if (target.id !== currentTaskID.current) return;
-      // The state code is stored, not its label, so the notice follows a
-      // later language change.
-      setNotice(result.state === "UNKNOWN" ? { key: "detail.continuationUnknown" } : { key: "detail.continuationState", params: { state: result.state } });
-    } catch (cause: unknown) {
-      if (target.id === currentTaskID.current) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "error.task.continuationFailed"));
-      return;
-    } finally {
-      setWorking(false);
-    }
-    await refreshAfterMutation(target.id);
-  }
-
-  if (loading) return <aside className="task-detail-panel"><p className="state-message">{t("detail.loading")}</p></aside>;
-  if (!task) return <aside className="task-detail-panel"><p className="state-message">{t("detail.unavailable")}</p></aside>;
-
-  const streamClass = sessionExpired ? "conn-state conn-state--expired" : `conn-state conn-state--${streamStatus}`;
-  const streamLabel = sessionExpired ? t("detail.stream.sessionExpired") : t.message({ key: streamStatusKey[streamStatus] });
 
   return (
-    <aside className="task-detail-panel" aria-labelledby="detail-title">
-      <div className="section-heading"><div><p className="eyebrow">{t("detail.eyebrow")}</p><h2 id="detail-title">{task.objective}</h2></div><StateBadge kind="task" code={task.state} /></div>
-      {error && <div className="notice notice-error" role="alert"><span>{t.message({ key: error.messageKey })}</span>{error.status > 0 && <code className="notice-code">{`${error.status} ${error.errorClass}`}</code>}</div>}
-      {notice && <div className="notice notice-success" role="status">{t.message(localiseNotice(notice))}</div>}
-      {hasUnknownAttempt && <div className="notice notice-warning" role="status">{t("detail.reconcileHold")}</div>}
-      {readOnly && ["FAILED", "BLOCKED"].includes(task.state) && <div className="notice notice-info" role="status">{t("detail.handleInHermes")}</div>}
-      <dl className="detail-list">
-        <div><dt>{t("detail.repository")}</dt><dd>{task.repository}</dd></div>
-        <div><dt>{t("detail.baseRef")}</dt><dd>{task.base_ref}</dd></div>
-        <div><dt>{t("detail.execution")}</dt><dd>{task.execution_class}</dd></div>
-        <div><dt>{t("detail.taskId")}</dt><dd className="mono">{task.id}</dd></div>
-        {task.created_at && <div><dt>{t("detail.createdAt")}</dt><dd><time dateTime={task.created_at}>{format.dateTime(task.created_at)}</time></dd></div>}
-        {task.idempotency_key && <div><dt>{t("detail.idempotencyKey")}</dt><dd className="detail-key-value mono"><span>{task.idempotency_key}</span><CopyButton value={task.idempotency_key} label={t("detail.idempotencyKey")} /></dd></div>}
-      </dl>
-      {readOnly && ["FAILED", "CANCELLED"].includes(task.state) && !hasUnknownAttempt && <RetryHandoffCard task={task} latestAttempt={latestAttempt} />}
+    <article ref={area.ref} onFocus={area.onFocus} onBlur={area.onBlur} className="task-detail" aria-labelledby={DETAIL_HEADING_ID}>
+      <header className="task-detail__header">
+        {task && !notFound && <StateBadge kind="task" code={task.state} />}
+        {/* One heading element in every phase, so a focus on it survives them. */}
+        <div className="task-detail__title"><UserText as={headingLevel === 1 ? "h1" : "h2"} id={DETAIL_HEADING_ID} clamp={3} tabIndex={-1} value={notFound ? t("detail.notFound.title") : task?.objective ?? taskID} /></div>
+        {task && !notFound && (
+          <p className="task-detail__meta">
+            <span dir="ltr" translate="no">{task.repository}</span>
+            <span dir="ltr" translate="no">{task.base_ref}</span>
+            {task.created_at && <TimeText value={task.created_at} />}
+          </p>
+        )}
+        {core.phase === "ready" && <p className="task-detail__read">{readLine()}</p>}
+      </header>
 
-      <section className="detail-section" aria-labelledby="attempts-title"><div className="subsection-heading"><h3 id="attempts-title">{t("detail.attempts")}</h3><span className="muted-label">{format.number(attempts.length)}</span></div>
-        {!readOnly && attempts.length === 0 && <form className="inline-form" onSubmit={submitAttempt}><label htmlFor="attempt-profile">{t("console.form.workerRole")}<output id="attempt-profile" aria-readonly="true">{t("console.form.workerRoleAutomatic")}</output></label><button className="button button-primary" disabled={working}>{t("detail.startAttempt")}</button></form>}
-        {attempts.length > 0 && <ol className="attempt-list">{attempts.map((attempt) => <li key={attempt.id}><span><strong>{t("detail.attemptNumber", { number: attempt.number })}</strong><small className={attempt.model_profile === "worker-strong" ? "profile-badge profile-badge--strong mono" : "profile-badge mono"}>{t("detail.historicalProfile", { profile: formatHistoricalAttemptProfile(attempt.model_profile) })}</small>{attempt.route && <small className="route-meta mono">{t("detail.routeSummary", { provider: attempt.route.provider, model: attempt.route.model, effort: attempt.route.reasoning_effort, mode: attempt.route.mode })}</small>}<AttemptFailure code={attempt.failure_code} detail={attempt.failure_detail} /></span><StateBadge kind="attempt" code={attempt.state} /></li>)}</ol>}
-      </section>
-
-      {completedAttempt && (
-        <section className="detail-section" aria-labelledby="custody-title">
-          <div className="subsection-heading">
-            <h3 id="custody-title">{t("detail.custody.title")}</h3>
-            {diff?.custody_reference && <span className="muted-label mono">{t("detail.custody.reference", { ref: diff.custody_reference })}</span>}
-          </div>
-          {diffLoading && <p className="state-message">{t("detail.custody.loading")}</p>}
-          {!diffLoading && !diff && <p className="state-message">{diffError === "load-failed" ? t("detail.custody.loadFailed") : t("detail.custody.unavailable")}</p>}
-          {diff && (
-            <div className="custody-diff">
-              <div className="custody-meta mono">
-                {diff.branch && <span>{t("detail.custody.branch", { branch: diff.branch })}</span>}
-                <span>{t("detail.custody.commit", { sha: diff.commit_sha })}</span>
-                <span>{t("detail.custody.baseCommit", { sha: diff.base_commit })}</span>
-              </div>
-              {diff.truncated && <p className="notice notice-warning helper-text">{t("detail.custody.truncated")}</p>}
-              <HandoffCard taskID={task.id} diff={diff} />
-              {diff.stat && <pre className="diff-stat">{diff.stat}</pre>}
-              {diff.diff && <DiffView diff={diff.diff} />}
-            </div>
-          )}
-        </section>
-      )}
-
-      <section className="detail-section" aria-labelledby="messages-title"><div className="subsection-heading"><h3 id="messages-title">{t("detail.conversation")}</h3><span className="muted-label">{t("detail.messageCount", { count: messages.length })}</span></div>
-        <div className="message-list">{messages.length === 0 ? <p className="state-message">{t("detail.noMessages")}</p> : messages.map((message) => <article className={`message message-${message.role}`} key={message.id}><div className="message-meta">{message.role} · <time dateTime={message.created_at} title={format.relativeTime(message.created_at)}>{format.dateTime(message.created_at)}</time></div><p>{message.body}</p></article>)}</div>
-        {!readOnly && latestAttempt && !terminalAttemptStates.has(latestAttempt.state) && <form className="continuation-form" onSubmit={submitContinuation}><label htmlFor="continuation-body">{t("detail.continueLabel")}<textarea id="continuation-body" rows={3} value={body} onChange={(event) => setBody(event.target.value)} placeholder={t("detail.continuePlaceholder")} /></label><button className="button button-primary" disabled={!canContinue || working}>{working ? t("common.sending") : t("detail.sendContinuation")}</button></form>}
-      </section>
-
-      <section className="detail-section" aria-labelledby="events-title"><div className="subsection-heading"><h3 id="events-title">{t("detail.events")}</h3><span className={streamClass}>{streamLabel}</span></div><ol className="event-list">{events.length === 0 ? <li className="state-message">{t("detail.noEvents")}</li> : events.slice().reverse().map((event) => <li key={event.id}><span className="event-dot" aria-hidden="true" /><span><strong className="mono">{event.type}</strong><small><time dateTime={event.created_at} title={format.relativeTime(event.created_at)}>{format.dateTime(event.created_at)}</time></small></span></li>)}</ol></section>
-
-      {!readOnly && <div className="guarded-actions"><button className="button button-quiet" disabled={working || terminalTaskStates.has(task.state)} onClick={() => void cancelCurrentAttempt()}>{t("common.cancel")}</button><button className="button button-quiet" disabled={working || !["FAILED", "BLOCKED", "CANCELLED"].includes(task.state)} onClick={() => void retryShownTask()}>{t("common.retry")}</button></div>}
-    </aside>
+      {core.phase === "loading" && <p className="region-text">{t("detail.loading")}</p>}
+      {core.phase === "error" && (notFound ? (
+        <div className="task-detail__missing">
+          <p>{t("detail.notFound.body")}</p>
+          <CopyableID value={taskID} label={t("detail.taskId")} />
+          {onShowList && <Button onClick={onShowList}>{t("console.backToList")}</Button>}
+        </div>
+      ) : (
+        <Notice tone="danger" live="assertive" title={t("detail.loadFailed")} code={errorCode(core.error)} actions={!(reloadOffered && needsPageReload(core.error)) && <RecoveryButton error={core.error} onRetry={detail.reload} />}>
+          <p>{t.message({ key: core.error.messageKey })}</p>
+          <CopyableID value={taskID} label={t("detail.taskId")} />
+        </Notice>
+      ))}
+      {core.phase === "ready" && <LoadedTask {...core.data} detail={detail} readOnly={readOnly} intakePaused={intakePaused} wide={wide} level={headingLevel === 1 ? 2 : 3} onCheckIntake={() => props.onModeChanged?.()} onToggled={redraw} />}
+    </article>
   );
 }
 
-// A continuation-state notice carries the raw state code; it is shown as
-// "label (CODE)" in the active language.
-function useLocalisedNotice() {
+// A change of the open task's state is announced; the first state is not.
+function useStateAnnouncement(state: string | undefined) {
   const { t } = useI18n();
-  return (notice: Message): Message => {
-    if (notice.key !== "detail.continuationState" || typeof notice.params?.state !== "string") return notice;
-    const code = notice.params.state;
-    const key = stateKey("continuation", code);
-    return { key: notice.key, params: { state: key ? `${t.message({ key })} (${code})` : code } };
-  };
+  const announce = useAnnounce();
+  const previous = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (state && previous.current && previous.current !== state) {
+      const key = stateKey("task", state);
+      announce({ key: "detail.announce.state", params: { state: key ? t.message({ key }) : state } });
+    }
+    previous.current = state ?? previous.current;
+  }, [state]);
 }
 
-// The worker's failure tokens: a translated label when the token is known,
-// and always the raw token, which operators search for.
-function AttemptFailure({ code, detail }: { code?: string; detail?: string }) {
-  const { t } = useI18n();
-  if (!code) return null;
-  const codeKey = failureCodeKey(code);
-  const parts = detail ? failureDetailMessages(detail) : undefined;
+interface LoadedTaskProps extends TaskCore {
+  detail: ReturnType<typeof useTaskDetail>;
+  readOnly: boolean;
+  intakePaused: boolean;
+  wide: boolean;
+  level: 2 | 3;
+  onCheckIntake(): void;
+  onToggled(): void;
+}
+
+function LoadedTask({ task, attempts, detail, readOnly, intakePaused, wide, level, onCheckIntake, onToggled }: LoadedTaskProps): JSX.Element {
+  const { t, format } = useI18n();
+  const { messages, events, continuation, parked } = detail;
+  const latestAttempt = latestOf(attempts);
+  const diff = detail.diff?.region.phase === "ready" ? detail.diff.region.data : undefined;
+  const verdict = taskVerdict(task, attempts, diff);
+
+  const canContinue = latestAttempt && latestAttempt.state !== "UNKNOWN" && !TERMINAL_ATTEMPT_STATES.has(latestAttempt.state);
+  // A refused text stays where it was typed, also when the refusal was caused
+  // by the end of the attempt.
+  const showForm = !readOnly && (canContinue || continuation.checking || (continuation.result?.tone === "danger" && continuation.draft !== ""));
+  const blocked: Message | undefined = intakePaused ? { key: "detail.action.paused" }
+    : continuation.checking || latestAttempt?.state === "RUNNING" ? undefined : { key: "detail.continueWait" };
+  const form = showForm
+    ? <ContinueForm draft={continuation.draft} onDraft={continuation.setDraft} checking={continuation.checking} lockedBy={continuation.lockedBy} sending={detail.busy === "continue"} busy={detail.busy !== undefined} blocked={blocked} result={continuation.result} onSend={continuation.send} onCheckIntake={intakePaused ? onCheckIntake : undefined} />
+    : !readOnly && <ResultSlot result={continuation.result} />;
+  const setAside = <ParkedContinuations requests={parked.requests} attempts={attempts} result={parked.result} busy={detail.busy !== undefined} blocked={intakePaused ? t("detail.action.paused") : undefined} onCheck={readOnly ? undefined : parked.check} />;
+
+  // "Live" is not said beside data that the last read could not confirm.
+  const contradicted = detail.stream === "live" && detail.core.phase === "ready" && detail.core.failed !== undefined;
+
+  const count = <T,>(region: Region<T[]>, text: (count: number) => string) => region.phase === "ready" ? text(region.data.length) : undefined;
+  const sections: Record<SectionID, { title: string; summary?: ReactNode; content: ReactNode } | undefined> = {
+    attempts: { title: t("detail.attempts"), summary: format.number(attempts.length), content: <AttemptList attempts={attempts} /> },
+    diff: detail.diff && { title: t("detail.custody.title"), summary: diff && <DiffTotals diff={diff.diff} />, content: <DiffSection state={detail.diff} onRetry={detail.reloadDiff} /> },
+    conversation: {
+      title: t("detail.conversation"),
+      summary: count(messages, (value) => t("detail.messageCount", { count: value })),
+      content: <Conversation region={messages} writable={!readOnly} parked={setAside} form={form} onRetry={detail.reloadMessages} />,
+    },
+    events: {
+      title: t("detail.events"),
+      summary: <span className="task-detail__summary">{!contradicted && <StreamChip stream={detail.stream} sessionExpired={detail.sessionExpired} />}{count(events, format.number)}</span>,
+      content: <EventTimeline region={events} stream={detail.stream} malformed={detail.malformedEvent} onReconnect={detail.reconnect} onRetry={detail.reloadEvents} />,
+    },
+    facts: { title: t("detail.facts"), content: <TaskFacts task={task} /> },
+  };
+  const shown = order[verdict.kind].filter((id) => sections[id]);
+
+  // Narrow pages open the first section only, and never the diff. The section
+  // that holds an unsettled instruction or its result is not hidden.
+  function isOpen(id: SectionID): boolean {
+    const chosen = toggles.get(task.id)?.[id];
+    if (chosen !== undefined) return chosen;
+    if (wide) return true;
+    if (id === shown[0] && id !== "diff") return true;
+    return id === "conversation" && (parked.requests.length > 0 || parked.result !== undefined || (!readOnly && (continuation.checking || continuation.result !== undefined)));
+  }
+
   return (
     <>
-      <small className="attempt-failure">{codeKey && <span>{t("detail.failure", { label: t.message({ key: codeKey }) })} </span>}<code className="mono">{code}</code></small>
-      {detail && <small className="attempt-failure">{parts && <span>{t("detail.failureDetail", { stage: t.message(parts.stage), cause: t.message(parts.cause) })} </span>}<code className="mono">{detail}</code></small>}
+      <TaskVerdict verdict={verdict} task={task} diff={diff} readOnly={readOnly} headingLevel={level}
+        latestEvent={events.phase === "ready" ? events.data[events.data.length - 1] : undefined}
+        actions={!readOnly && (
+          <TaskActions task={task} latestAttempt={latestAttempt} hasUnknown={verdict.kind === "unknown"} intakePaused={intakePaused} busy={detail.busy}
+            open={detail.open} cancellation={detail.cancellation} signals={detail.signals} result={detail.result}
+            onStart={detail.start} onRetry={detail.retry} onCancel={detail.cancel} onCheckAttempts={detail.reload} onCheckCancellation={detail.checkCancellation} onCheckIntake={onCheckIntake} />
+        )} />
+      <div className="task-detail__sections">
+        {shown.map((id) => (
+          <Section key={id} id={`task-${id}`} level={level} title={sections[id]!.title} summary={sections[id]!.summary} open={isOpen(id)} onToggle={(open) => {
+            toggles.set(task.id, { ...toggles.get(task.id), [id]: open });
+            onToggled();
+          }}>
+            {sections[id]!.content}
+          </Section>
+        ))}
+      </div>
+    </>
+  );
+}
+
+function DiffTotals({ diff }: { diff: string }): JSX.Element | null {
+  const { t, format } = useI18n();
+  const files = useMemo(() => parseUnifiedDiff(diff), [diff]);
+  if (files.length === 0) return null;
+  const additions = format.number(files.reduce((sum, file) => sum + file.additions, 0));
+  const deletions = format.number(files.reduce((sum, file) => sum + file.deletions, 0));
+  return <>{t("detail.diff.fileCount", { count: files.length })} {t("detail.diff.fileSummary", { additions, deletions })}</>;
+}
+
+function DiffSection({ state, onRetry }: { state: NonNullable<DiffRegion>; onRetry(): void }): JSX.Element {
+  const { t } = useI18n();
+  const { attempt, region } = state;
+  // An attempt without a stored diff is a fact, not a failure.
+  const missing = region.phase === "error" && region.error.errorClass === "not-found";
+  return (
+    <div className="custody">
+      <p className="region-text">{t("detail.custody.fromAttempt", { number: attempt.number })}</p>
+      {missing ? <p className="region-text">{t("detail.custody.unavailable")}</p> : (
+        <RegionState region={region} loading={t("detail.custody.loading")} errorTitle={t("detail.custody.loadFailed")} onRetry={onRetry} errorActions={<Button onClick={onRetry}>{t("common.tryAgain")}</Button>}>
+          {(diff) => <CustodyDiff diff={diff} />}
+        </RegionState>
+      )}
+    </div>
+  );
+}
+
+function CustodyDiff({ diff }: { diff: AttemptDiff }): JSX.Element {
+  const { t } = useI18n();
+  return (
+    <>
+      <div className="custody__facts mono">
+        {diff.custody_reference && <span>{t("detail.custody.reference", { ref: diff.custody_reference })}</span>}
+        {diff.branch && <span>{t("detail.custody.branch", { branch: diff.branch })}</span>}
+        <span>{t("detail.custody.commit", { sha: diff.commit_sha })}</span>
+        <span>{t("detail.custody.baseCommit", { sha: diff.base_commit })}</span>
+      </div>
+      {diff.truncated && <Notice tone="warning">{t("detail.custody.truncated")}</Notice>}
+      {diff.stat && <ScrollRegion axis="x" label={t("detail.custody.title")}><pre className="custody__stat" dir="ltr" translate="no">{diff.stat}</pre></ScrollRegion>}
+      {diff.diff && <DiffView diff={diff.diff} />}
     </>
   );
 }

@@ -1078,8 +1078,14 @@ func (s *Server) listEvents(writer http.ResponseWriter, request *http.Request) {
 	writeJSON(writer, http.StatusOK, response)
 }
 
+// streamEvents replays the task's events after the client's cursor and then
+// delivers new ones. The stream of a task that is terminal now ends once every
+// event that exists is written, also when the cursor is already past the
+// terminal event or there is nothing left to write. The stream of an active
+// task stays open, whatever terminal events its earlier attempts left behind.
 func (s *Server) streamEvents(writer http.ResponseWriter, request *http.Request) {
-	if _, err := s.requireVisibleTask(writer, request, request.PathValue("id"), true); err != nil {
+	task, err := s.requireVisibleTask(writer, request, request.PathValue("id"), true)
+	if err != nil {
 		return
 	}
 	writer.Header().Set("Content-Type", "text/event-stream")
@@ -1106,6 +1112,13 @@ func (s *Server) streamEvents(writer http.ResponseWriter, request *http.Request)
 	}
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
+	// Send the headers now: an idle stream writes nothing until the first
+	// heartbeat, and the client counts as connected only once it sees them.
+	flusher.Flush()
+	// ended is the task state read before the next listing. Both a retry and
+	// the end of a task commit an event with the new state, so an empty listing
+	// after a terminal state proves that nothing was missed and nothing resumed.
+	ended := isTerminalTaskState(task.State)
 	for {
 		events, err := s.store.ListTaskEventsAfter(request.Context(), request.PathValue("id"), after)
 		if errors.Is(err, store.ErrTaskEventCursorNotFound) {
@@ -1116,15 +1129,28 @@ func (s *Server) streamEvents(writer http.ResponseWriter, request *http.Request)
 			writeSSEError(writer, "list task events failed")
 			return
 		}
+		if ended && len(events) == 0 {
+			return
+		}
+		sawTerminal := false
 		for _, event := range events {
 			if err := writeSSEEvent(writer, eventResponse{ID: event.ID, Type: event.Type, CreatedAt: event.CreatedAt.Format(time.RFC3339Nano)}); err != nil {
 				return
 			}
 			lastPing = time.Now()
 			after = event.ID
-			if isTerminalEvent(event.Type) {
+			sawTerminal = sawTerminal || isTerminalEvent(event.Type)
+		}
+		// Read the state again only for a batch that may have changed it: an
+		// active task costs one read per batch that holds a terminal event.
+		if ended || sawTerminal {
+			task, err := s.store.GetTask(request.Context(), request.PathValue("id"))
+			if err != nil {
+				writeSSEError(writer, "load task state failed")
 				return
 			}
+			ended = isTerminalTaskState(task.State)
+			continue
 		}
 		if time.Since(lastPing) >= heartbeat {
 			if _, err := fmt.Fprint(writer, ": ping\n\n"); err != nil {
@@ -1160,11 +1186,21 @@ func writeSSEError(writer http.ResponseWriter, message string) {
 	log.Printf("event stream error: %s", message)
 }
 
+// isTerminalEvent reports whether the event can be the one that ended its task.
 func isTerminalEvent(eventType string) bool {
 	switch eventType {
-	case "task.succeeded", "task.failed", "task.blocked", "task.cancelled",
+	case "task.succeeded", "task.failed", "task.blocked", "task.cancelled", "task.legacy_closed",
 		"task.SUCCEEDED", "task.FAILED", "task.BLOCKED", "task.CANCELLED",
 		"attempt.COMPLETED", "attempt.PROVIDER_FAILED", "attempt.EXECUTION_FAILED", "attempt.VALIDATION_FAILED", "attempt.CANCELLED":
+		return true
+	default:
+		return false
+	}
+}
+
+func isTerminalTaskState(state domain.TaskState) bool {
+	switch state {
+	case domain.TaskSucceeded, domain.TaskFailed, domain.TaskBlocked, domain.TaskCancelled:
 		return true
 	default:
 		return false

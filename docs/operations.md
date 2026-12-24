@@ -253,8 +253,9 @@ Invoke-RestMethod -Method Post -Uri "$Controller/v1/tasks/$TaskID/messages" `
 
 `GET .../events?after=<event-id>` returns events after a cursor (`400` for an
 unknown cursor), and `GET .../events/stream` serves the same events as
-server-sent events, resuming from `?after=` or `Last-Event-ID`, and ending after
-a terminal task or attempt event (`internal/api/server.go:878-967`). Other
+server-sent events, resuming from `?after=` or `Last-Event-ID`. The stream of a
+task that has ended closes once every existing event is written; the stream of an
+active task stays open, also past the terminal events of earlier attempts. Other
 reads: `GET /v1/tasks/{id}/messages` and `GET /v1/tasks/{id}/attempts`.
 
 Appending a message records a durable user follow-up on the Task without

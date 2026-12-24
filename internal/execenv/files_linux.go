@@ -8,6 +8,8 @@ import (
 	"path"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // FilePolicy is an exact leaf policy, including group ownership. MaxBytes is
@@ -36,7 +38,8 @@ func OpenRoot(owner uint32) (*Tree, error) {
 }
 
 // NewTree takes ownership of root, including on failure. The hook remains
-// unexported and nil in production; tests use it between read and second fstat.
+// unexported and nil in production; tests use it between the first check (and
+// read, for files) and the final revalidation.
 func NewTree(root *os.File, owner uint32) (*Tree, error) {
 	if root == nil {
 		return nil, ErrFile
@@ -76,6 +79,16 @@ func same(a, b syscall.Stat_t) bool {
 type ancestry struct {
 	files []*os.File
 	stats []syscall.Stat_t
+	names []string // names[i] is the entry of files[i] that was opened next
+}
+
+// sameEntry reports whether name, resolved again below the retained parent without
+// following a link, is still the opened object. Timestamps cannot prove this: a
+// rename and a substitute within one kernel tick may leave every one unchanged.
+func sameEntry(parent *os.File, name string, opened syscall.Stat_t) bool {
+	var st unix.Stat_t
+	return unix.Fstatat(int(parent.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil &&
+		(st).Dev == (opened).Dev && st.Ino == opened.Ino
 }
 
 func (a *ancestry) close() {
@@ -87,6 +100,9 @@ func (a *ancestry) unchanged() bool {
 	for i, f := range a.files {
 		var st syscall.Stat_t
 		if syscall.Fstat(int(f.Fd()), &st) != nil || !same(a.stats[i], st) {
+			return false
+		}
+		if i > 0 && !sameEntry(a.files[i-1], a.names[i-1], a.stats[i]) {
 			return false
 		}
 	}
@@ -114,6 +130,7 @@ func (t *Tree) parent(p string) (*ancestry, string, error) {
 		if i == len(parts)-1 {
 			return a, parts[i], nil
 		}
+		a.names = append(a.names, parts[i])
 		fd, err = syscall.Openat(fd, parts[i], syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 		if err != nil {
 			a.close()
@@ -150,9 +167,9 @@ func (t *Tree) OpenFile(p string, policy FilePolicy) (*File, []byte, error) {
 		return nil, nil, ErrFile
 	}
 	defer a.close()
-	parent := int(a.files[len(a.files)-1].Fd())
+	parent := a.files[len(a.files)-1]
 	flags := syscall.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
-	fd, err := syscall.Openat(parent, leaf, flags, 0)
+	fd, err := syscall.Openat(int(parent.Fd()), leaf, flags, 0)
 	if err != nil {
 		return nil, nil, ErrFile
 	}
@@ -171,7 +188,7 @@ func (t *Tree) OpenFile(p string, policy FilePolicy) (*File, []byte, error) {
 	if t.afterRead != nil {
 		t.afterRead()
 	}
-	if err != nil || int64(len(data)) != st.Size || f.Revalidate() != nil || !a.unchanged() {
+	if err != nil || int64(len(data)) != st.Size || f.Revalidate() != nil || !sameEntry(parent, leaf, *st) || !a.unchanged() {
 		return nil, nil, ErrFile
 	}
 	success = true
@@ -186,13 +203,20 @@ func (t *Tree) CheckDirectory(p string, uid, gid, mode uint32) error {
 		return ErrFile
 	}
 	defer a.close()
-	fd, err := syscall.Openat(int(a.files[len(a.files)-1].Fd()), leaf, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	parent := a.files[len(a.files)-1]
+	fd, err := syscall.Openat(int(parent.Fd()), leaf, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return ErrFile
 	}
 	defer syscall.Close(fd)
 	var st syscall.Stat_t
-	if syscall.Fstat(fd, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR || st.Mode&07777 != mode || st.Uid != uid || st.Gid != gid || !a.unchanged() {
+	if syscall.Fstat(fd, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR || st.Mode&07777 != mode || st.Uid != uid || st.Gid != gid {
+		return ErrFile
+	}
+	if t.afterRead != nil {
+		t.afterRead()
+	}
+	if !sameEntry(parent, leaf, st) || !a.unchanged() {
 		return ErrFile
 	}
 	return nil

@@ -62,7 +62,7 @@ func (s *Store) CreateSession(ctx context.Context, session Session) error {
 		VALUES (?, ?, ?, 0, 0, ?)`, session.ID, session.PreferredBackend, boolInt(session.AutomaticFailover), formatSessionTime(session.UpdatedAt)); err != nil {
 		return fmt.Errorf("insert session routing policy: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return fmt.Errorf("commit session creation: %w", err)
 	}
 	return nil

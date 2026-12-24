@@ -51,3 +51,28 @@ export interface ApprovalRequest {
   reason?: string;
   decisions: string[];
 }
+
+export type TurnState =
+  | { kind: "idle" }
+  | { kind: "sending" }
+  | { kind: "active"; turnID: string; interrupt?: InterruptState }
+  // reloaded: the history was read successfully since the outcome became unknown.
+  | { kind: "unknown"; reloaded: boolean }
+  // A turn that ran before a page reload and may still run.
+  | { kind: "recovered"; turnID: string; reloaded: boolean; interrupt?: InterruptState };
+export type InterruptState = "requested" | "unconfirmed";
+
+// All that is stored of an approval: no command, directory, reason or path.
+export interface StoredApproval {
+  id: string;
+  kind: "command" | "fileChange";
+  decisions: string[];
+}
+export interface RecoveryRecord {
+  turnID: string;
+  approvals: StoredApproval[];
+}
+
+export type PendingApproval =
+  & ({ approval: ApprovalRequest; restored?: undefined } | { approval: StoredApproval; restored: true })
+  & { shownAt: number; answer?: { decision: string; state: "sending" | "unconfirmed" } };

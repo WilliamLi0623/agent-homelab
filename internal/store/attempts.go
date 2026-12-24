@@ -71,7 +71,7 @@ func (s *Store) ReconcileUnknownAttempt(ctx context.Context, taskID, attemptID s
 	if _, err := tx.ExecContext(ctx, "INSERT INTO task_events(id, task_id, attempt_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)", newStoreID("event"), taskID, attempt.ID, "attempt.reconciled", string(payload), now); err != nil {
 		return domain.Attempt{}, fmt.Errorf("record attempt reconciliation: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return domain.Attempt{}, fmt.Errorf("commit attempt reconciliation: %w", err)
 	}
 	return attempt, nil

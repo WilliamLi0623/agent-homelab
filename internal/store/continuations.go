@@ -22,6 +22,10 @@ const (
 	ContinuationUnknown   = "UNKNOWN"
 )
 
+// continuationPersistTimeout bounds the outcome write that follows a delivery
+// attempt. It exceeds the store's SQLite busy timeout (5 seconds).
+const continuationPersistTimeout = 10 * time.Second
+
 type TaskContinuation struct {
 	ID             string
 	TaskID         string
@@ -98,7 +102,7 @@ func (s *Store) StartContinuation(ctx context.Context, taskID, attemptID, idempo
 	if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(id, task_id, attempt_id, event_type, payload_json, created_at) VALUES (?, ?, ?, 'task.continuation_requested', ?, ?)`, newStoreID("event"), taskID, attemptID, payload, now.Format(time.RFC3339Nano)); err != nil {
 		return TaskContinuation{}, false, fmt.Errorf("record continuation event: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return TaskContinuation{}, false, fmt.Errorf("commit continuation: %w", err)
 	}
 	return continuation, true, nil
@@ -140,11 +144,21 @@ func (s *Store) UpdateContinuationState(ctx context.Context, id, state, errorSum
 	return nil
 }
 
+// persistContinuationOutcome records the outcome of a finished delivery
+// attempt independently of the caller's cancellation.
+func (s *Store) persistContinuationOutcome(ctx context.Context, id, state, errorSummary string) error {
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), continuationPersistTimeout)
+	defer cancel()
+	return s.UpdateContinuationState(persistCtx, id, state, errorSummary)
+}
+
 // DeliverContinuation persists a continuation before invoking the external
 // worker. It returns the existing record without invoking sender when the
 // idempotency key was already accepted. Any sender error other than a missing
 // execution handle is conservatively recorded as UNKNOWN because a request
-// may have reached the worker before the transport failed.
+// may have reached the worker before the transport failed. Once sender has
+// run, its outcome is recorded even if ctx was cancelled meanwhile; the
+// message is never sent again.
 func (s *Store) DeliverContinuation(ctx context.Context, taskID, attemptID, idempotencyKey, body string, sender func(context.Context, string, string) error) (TaskContinuation, bool, error) {
 	if sender == nil {
 		return TaskContinuation{}, false, ErrContinuationSenderUnavailable
@@ -157,20 +171,20 @@ func (s *Store) DeliverContinuation(ctx context.Context, taskID, attemptID, idem
 		if errors.Is(err, ErrExecutionHandleNotFound) {
 			continuation.State = ContinuationRejected
 			continuation.ErrorSummary = "execution handle not found"
-			if updateErr := s.UpdateContinuationState(ctx, continuation.ID, continuation.State, continuation.ErrorSummary); updateErr != nil {
+			if updateErr := s.persistContinuationOutcome(ctx, continuation.ID, continuation.State, continuation.ErrorSummary); updateErr != nil {
 				return continuation, created, fmt.Errorf("persist continuation rejection: %w", updateErr)
 			}
 			return continuation, created, err
 		}
 		continuation.State = ContinuationUnknown
 		continuation.ErrorSummary = "delivery outcome unknown"
-		if updateErr := s.UpdateContinuationState(ctx, continuation.ID, continuation.State, continuation.ErrorSummary); updateErr != nil {
+		if updateErr := s.persistContinuationOutcome(ctx, continuation.ID, continuation.State, continuation.ErrorSummary); updateErr != nil {
 			return continuation, created, fmt.Errorf("persist continuation uncertainty: %w", updateErr)
 		}
 		return continuation, created, fmt.Errorf("%w: %v", ErrContinuationDeliveryUnknown, err)
 	}
 	continuation.State = ContinuationDelivered
-	if err := s.UpdateContinuationState(ctx, continuation.ID, continuation.State, ""); err != nil {
+	if err := s.persistContinuationOutcome(ctx, continuation.ID, continuation.State, ""); err != nil {
 		return continuation, created, fmt.Errorf("persist continuation delivery: %w", err)
 	}
 	return continuation, created, nil

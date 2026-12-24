@@ -74,7 +74,7 @@ func (s *Store) EnsureAttemptExecutionSpec(ctx context.Context, spec AttemptExec
 	if _, err := tx.ExecContext(ctx, `INSERT INTO attempt_execution_specs(id, task_id, attempt_id, branch, validation_command_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`, spec.ID, spec.TaskID, spec.AttemptID, spec.Branch, string(commandJSON), spec.CreatedAt, spec.UpdatedAt); err != nil {
 		return AttemptExecutionSpec{}, false, fmt.Errorf("insert execution spec: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return AttemptExecutionSpec{}, false, fmt.Errorf("commit execution spec: %w", err)
 	}
 	return spec, true, nil

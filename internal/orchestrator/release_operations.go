@@ -130,19 +130,27 @@ func (o *ReleaseOperations) Drain(ctx context.Context, node capacity.Node) error
 // neverStartedCleanupPin returns the pin cleanup is bound to. A cancellation
 // advances the input revision, which the pinned cleanup otherwise reads as a
 // possibly started turn that needs a Pod identity. When the durable ledger
-// proves that no execution was ever admitted (the settled cancellation is the
-// one recorded on the input, it advanced revision 0 to 1, no turn exists, no
-// Job or Pod is pinned and the settled maintenance allows release), the pin is
-// presented at the revision the cancellation recorded as its predecessor, so
-// cleanup still demands complete platform absence evidence for the
-// deterministic Job and its Pods without inventing a Pod identity. Every other
-// input is returned unchanged and keeps the strict pin rules.
+// proves that no turn was ever admitted, the pin is presented at the revision
+// the cancellation recorded as its predecessor. The proof is complete only if
+// the settled cancellation is the one recorded on the input, it advanced
+// revision 0 to 1 (an admitted turn would have advanced it first, and the
+// cancellation fences every later one), no turn exists, no Pod is pinned, no
+// seal exists, no stop was submitted and the settled maintenance allows
+// release.
+//
+// The Job may have been created: it is then pinned by name and UID together,
+// and the pin keeps both. Cleanup deletes only that UID, with its spec digest
+// and route, and validates every listed Pod against the same Job owner, so a
+// Pod the Controller never pinned is removed without inventing an identity for
+// it. Without a Job pin, cleanup accepts only complete platform absence of the
+// deterministic Job and its Pods. Every other input is returned unchanged and
+// keeps the strict pin rules.
 func (o *ReleaseOperations) neverStartedCleanupPin(ctx context.Context, in store.ExecutionInput) (store.ExecutionInput, error) {
 	return neverStartedCleanupPinForStore(ctx, o.inputs, in), nil
 }
 
 func neverStartedCleanupPinForStore(ctx context.Context, inputs *store.Store, in store.ExecutionInput) store.ExecutionInput {
-	if inputs == nil || !in.CancelRequested || in.Revision != 1 || in.JobID != "" || in.Binding.JobUID != "" || in.PodName != "" || in.Binding.PodUID != "" || in.SealID != "" || in.Sealed != nil {
+	if inputs == nil || !in.CancelRequested || in.Revision != 1 || (in.JobID == "") != (in.Binding.JobUID == "") || in.PodName != "" || in.Binding.PodUID != "" || in.SealID != "" || in.Sealed != nil {
 		return in
 	}
 	m, err := inputs.GetExecutionMaintenance(ctx, in.Spec.TaskID, in.Spec.AttemptID)

@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import TaskDetail, { MAX_PENDING_CONTINUATIONS, pendingContinuationCount, pendingContinuationFor, resetPendingContinuations, savePendingContinuation } from "./TaskDetail";
-import App from "../App";
+import { parkReplacedContinuation, settleDeliveredContinuation } from "./continuationStore";
 import { FakeEventSource, installBrowserFakes, type FetchQueue } from "../test/harness";
 
 afterEach(() => {
@@ -10,7 +11,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   sessionStorage.clear();
-  window.history.replaceState(null, "", "/");
+  resetPendingContinuations();
 });
 
 const taskA = { id: "task-a", repository: "owner/a", base_ref: "main", objective: "Objective of task A", execution_class: "worker", state: "RECEIVED" };
@@ -30,6 +31,25 @@ function replyDetail(queue: FetchQueue, task: typeof taskA, attempts: unknown[])
   queue.reply("GET", `/ui/api/tasks/${task.id}/events`, { events: [] });
 }
 
+// A list beside the detail, as on the console: a click selects another task.
+function Selector({ tasks }: { tasks: (typeof taskA)[] }) {
+  const [selected, setSelected] = useState(tasks[0].id);
+  return (
+    <>
+      {tasks.map((task) => <button key={task.id} onClick={() => setSelected(task.id)}>{`Select ${task.id}`}</button>)}
+      <TaskDetail taskID={selected} onTaskChanged={() => undefined} />
+    </>
+  );
+}
+async function select(id: string) {
+  fireEvent.click(screen.getByRole("button", { name: `Select ${id}` }));
+  await flush();
+}
+function cancelAttempt(number: number) {
+  fireEvent.click(screen.getByRole("button", { name: `Cancel attempt ${number}…` }));
+  fireEvent.click(screen.getByRole("button", { name: `Yes, cancel attempt ${number}` }));
+}
+
 describe("task detail selection race (F2)", () => {
   it("ignores a late load for the previously selected task and acts only on the shown task", async () => {
     const queue = installBrowserFakes();
@@ -47,7 +67,7 @@ describe("task detail selection race (F2)", () => {
     expect(screen.getByRole("heading", { name: "Objective of task B" })).toBeTruthy();
     expect(screen.queryByText("Objective of task A")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    cancelAttempt(1);
     await flush();
     const cancellation = queue.requests.filter((request) => request.method === "POST");
     expect(cancellation).toHaveLength(1);
@@ -57,20 +77,15 @@ describe("task detail selection race (F2)", () => {
 
   it("keeps the selected task when the list selection changes during a slow load", async () => {
     const queue = installBrowserFakes();
-    render(<App />);
+    render(<Selector tasks={[taskA, taskB]} />);
     await flush();
-    queue.reply("GET", "/ui/api/status", { controller: "ok", tasks: 2, intake_paused: false, read_only: false });
-    // listTasks() reverses server order: newest (last item) is taskA, so initial load picks taskA.
-    queue.reply("GET", "/ui/api/tasks", { tasks: [taskB, taskA] });
-    await flush();
-    fireEvent.click(screen.getByRole("button", { name: /Objective of task B/ }));
-    await flush();
+    await select("task-b");
     replyDetail(queue, taskB, [attemptB]);
     await flush();
     replyDetail(queue, taskA, []);
     await flush();
     expect(screen.getByRole("heading", { name: "Objective of task B" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    cancelAttempt(1);
     await flush();
     const posts = queue.requests.filter((request) => request.method === "POST");
     expect(posts.map((request) => request.url)).toEqual(["/ui/api/tasks/task-b/cancellations"]);
@@ -96,10 +111,9 @@ describe("task detail selection race (F2)", () => {
     expect(newer).toHaveLength(2);
     newer[1].resolve(new Response(JSON.stringify({ task: { ...taskB, state: "VALIDATING" } }), { status: 200 }));
     queue.pending("GET", "/ui/api/tasks/task-b/attempts")[1].resolve(new Response(JSON.stringify({ attempts: [{ ...attemptB, state: "RUNNING" }] }), { status: 200 }));
-    queue.pending("GET", "/ui/api/tasks/task-b/messages")[1].resolve(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
-    queue.pending("GET", "/ui/api/tasks/task-b/events")[1].resolve(new Response(JSON.stringify({ events: [] }), { status: 200 }));
     await flush();
-    replyDetail(queue, { ...taskB, state: "RUNNING" }, [attemptB]);
+    queue.reply("GET", "/ui/api/tasks/task-b", { task: taskB });
+    queue.reply("GET", "/ui/api/tasks/task-b/attempts", { attempts: [attemptB] });
     await flush();
     expect(screen.getAllByText("Validating").length).toBeGreaterThan(0);
     expect(screen.getAllByText("VALIDATING").length).toBeGreaterThan(0);
@@ -149,7 +163,7 @@ describe("mutation notice (F13)", () => {
     await flush();
     replyDetail(queue, taskB, [attemptB]);
     await flush();
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    cancelAttempt(1);
     await flush();
     queue.reply("POST", "/ui/api/tasks/task-b/cancellations", { task: taskB, cancellation: { id: "cancel-1", task_id: "task-b", attempt_id: "attempt-b1", outcome: "CANCELLED", state: "REQUESTED", cleanup_state: "PENDING" } }, 202);
     await flush();
@@ -158,7 +172,8 @@ describe("mutation notice (F13)", () => {
     queue.reply("GET", "/ui/api/tasks/task-b/messages", { messages: [] });
     queue.reply("GET", "/ui/api/tasks/task-b/events", { events: [] });
     await flush();
-    expect(screen.getByRole("status").textContent).toContain("Attempt attempt-b1: cancellation is pending");
+    expect(screen.getByRole("status").textContent).toContain("Attempt 1: cancellation is pending");
+    expect(screen.getByRole("status").textContent).toContain("attempt-b1");
   });
 });
 
@@ -168,10 +183,7 @@ describe("continuation identity across re-selection (review P3)", () => {
     const taskC = { ...taskB, id: "task-c", objective: "Objective of task C" };
     const attemptC = { ...attemptB, id: "attempt-c1" };
     const taskD = { ...taskA, id: "task-d", objective: "Objective of task D" };
-    render(<App />);
-    await flush();
-    queue.reply("GET", "/ui/api/status", { controller: "ok", tasks: 2, intake_paused: false, read_only: false });
-    queue.reply("GET", "/ui/api/tasks", { tasks: [taskD, taskC] });
+    render(<Selector tasks={[taskC, taskD]} />);
     await flush();
     replyDetail(queue, taskC, [attemptC]);
     await flush();
@@ -180,18 +192,20 @@ describe("continuation identity across re-selection (review P3)", () => {
     await flush();
     queue.take("POST", "/ui/api/tasks/task-c/turns").reject(new TypeError("Failed to fetch"));
     await flush();
-
-    fireEvent.click(screen.getByRole("button", { name: /Objective of task D/ }));
-    await flush();
-    replyDetail(queue, taskD, []);
-    await flush();
-    fireEvent.click(screen.getByRole("button", { name: /Objective of task C/ }));
-    await flush();
     replyDetail(queue, taskC, [attemptC]);
     await flush();
 
-    expect((screen.getByLabelText("Continue this attempt") as HTMLTextAreaElement).value).toBe("please also run the tests");
-    fireEvent.click(screen.getByRole("button", { name: "Send continuation" }));
+    await select("task-d");
+    replyDetail(queue, taskD, []);
+    await flush();
+    await select("task-c");
+    replyDetail(queue, taskC, [attemptC]);
+    await flush();
+
+    const field = screen.getByLabelText("Continue this attempt") as HTMLTextAreaElement;
+    expect(field.value).toBe("please also run the tests");
+    expect(field.readOnly).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Check the same instruction" }));
     await flush();
     const turns = queue.requests.filter((request) => request.method === "POST" && request.url === "/ui/api/tasks/task-c/turns");
     expect(turns).toHaveLength(2);
@@ -206,10 +220,7 @@ describe("continuation delivered while another task is shown (review round 2)", 
     const taskE = { ...taskB, id: "task-e", objective: "Objective of task E" };
     const attemptE = { ...attemptB, id: "attempt-e1" };
     const taskF = { ...taskA, id: "task-f", objective: "Objective of task F" };
-    render(<App />);
-    await flush();
-    queue.reply("GET", "/ui/api/status", { controller: "ok", tasks: 2, intake_paused: false, read_only: false });
-    queue.reply("GET", "/ui/api/tasks", { tasks: [taskF, taskE] });
+    render(<Selector tasks={[taskE, taskF]} />);
     await flush();
     replyDetail(queue, taskE, [attemptE]);
     await flush();
@@ -217,15 +228,13 @@ describe("continuation delivered while another task is shown (review round 2)", 
     fireEvent.click(screen.getByRole("button", { name: "Send continuation" }));
     await flush();
 
-    fireEvent.click(screen.getByRole("button", { name: /Objective of task F/ }));
-    await flush();
+    await select("task-f");
     replyDetail(queue, taskF, []);
     await flush();
     queue.reply("POST", "/ui/api/tasks/task-e/turns", { id: "turn-1", task_id: "task-e", attempt_id: "attempt-e1", idempotency_key: "k", state: "DELIVERED" }, 202);
     await flush();
 
-    fireEvent.click(screen.getByRole("button", { name: /Objective of task E/ }));
-    await flush();
+    await select("task-e");
     replyDetail(queue, taskE, [attemptE]);
     await flush();
     expect((screen.getByLabelText("Continue this attempt") as HTMLTextAreaElement).value).toBe("");
@@ -250,5 +259,34 @@ describe("pending continuation store bound", () => {
     expect(pendingContinuationCount()).toBe(MAX_PENDING_CONTINUATIONS + 3);
     expect(pendingContinuationFor("keyed-0")?.intent).toBeDefined();
     expect(pendingContinuationFor("draft-only")).toBeUndefined();
+  });
+
+  it("never evicts a request that was set aside, and a later send never drops it", () => {
+    const attempts = [{ id: "a", number: 1 }, { id: "b", number: 2 }];
+    const intent = { taskID: "parked", attemptID: "a", body: "b", key: "k-parked" };
+    savePendingContinuation("parked", { draft: " b ", intent });
+    expect(parkReplacedContinuation("parked", attempts.slice(0, 1))).toBeUndefined();
+    expect(parkReplacedContinuation("parked", attempts.slice(1))).toBeUndefined();
+    expect(parkReplacedContinuation("parked", attempts)).toBe(intent);
+    expect(pendingContinuationFor("parked")).toEqual({ draft: "", parked: [intent] });
+    for (let i = 0; i < MAX_PENDING_CONTINUATIONS + 5; i++) savePendingContinuation(`draft-${i}`, { draft: `d${i}` });
+    expect(pendingContinuationCount()).toBe(MAX_PENDING_CONTINUATIONS);
+    expect(pendingContinuationFor("parked")?.parked?.[0]).toBe(intent);
+
+    const later = { taskID: "parked", attemptID: "b", body: "b", key: "k-later" };
+    savePendingContinuation("parked", { draft: "b", intent: later });
+    expect(pendingContinuationFor("parked")?.parked).toEqual([intent]);
+    // The same text for two attempts: each delivery ends only its own request.
+    settleDeliveredContinuation("parked", intent);
+    expect(pendingContinuationFor("parked")).toEqual({ draft: "b", intent: later });
+    settleDeliveredContinuation("parked", later);
+    expect(pendingContinuationFor("parked")).toBeUndefined();
+  });
+
+  it("keeps a draft that is not the text of the request that is set aside", () => {
+    const intent = { taskID: "differs", attemptID: "a", body: "sent", key: "k-differs" };
+    savePendingContinuation("differs", { draft: "something else", intent });
+    expect(parkReplacedContinuation("differs", [{ id: "a", number: 1 }, { id: "b", number: 2 }])).toBe(intent);
+    expect(pendingContinuationFor("differs")).toEqual({ draft: "something else", parked: [intent] });
   });
 });

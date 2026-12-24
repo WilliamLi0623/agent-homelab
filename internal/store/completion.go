@@ -86,7 +86,7 @@ func (s *Store) RecordAttemptCompletion(ctx context.Context, record CompletionRe
 	if _, err := tx.ExecContext(ctx, "INSERT INTO task_events(id, task_id, attempt_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)", newStoreID("event"), record.TaskID, record.AttemptID, "attempt.completed", string(payload), time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return CompletionRecord{}, fmt.Errorf("insert completion event: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTx(ctx, tx); err != nil {
 		return CompletionRecord{}, fmt.Errorf("commit attempt completion: %w", err)
 	}
 	return record, nil

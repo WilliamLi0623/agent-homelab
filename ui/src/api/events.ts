@@ -24,6 +24,9 @@ export interface TaskEventHandlers {
   onStatus?(status: StreamStatus): void;
 }
 
+const FIRST_DELAY_MS = 250;
+const LONGEST_DELAY_MS = 5_000;
+
 // A fixed code, translated by the view; no sentence is built here.
 export const MALFORMED_EVENT = "malformed_event";
 
@@ -34,6 +37,7 @@ const terminalEvents = new Set([
   "task.failed",
   "task.blocked",
   "task.cancelled",
+  "task.legacy_closed",
   "task.SUCCEEDED",
   "task.FAILED",
   "task.BLOCKED",
@@ -70,11 +74,17 @@ export const knownEventNames: readonly string[] = Array.from(
   ]),
 );
 
-export function subscribeToTaskEvents(taskID: string, handlers: TaskEventHandlers, factory: EventSourceFactory = (url) => new EventSource(url) as unknown as EventSourceLike): TaskEventSubscription {
-  let cursor = "";
+// A terminal event does not end the subscription by itself: a retried task's
+// history holds the terminal events of its earlier attempts. The Controller
+// closes the stream when the task is terminal, so a connection that ends right
+// after a terminal event is the normal end; any other end is reconnected.
+export function subscribeToTaskEvents(taskID: string, handlers: TaskEventHandlers, factory: EventSourceFactory = (url) => new EventSource(url) as unknown as EventSourceLike, after = ""): TaskEventSubscription {
+  let cursor = after;
+  let lastWasTerminal = false;
   let closed = false;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
-  let reconnectDelay = 250;
+  let reconnectDelay = FIRST_DELAY_MS;
+  let openedAt: number | undefined;
   let source: EventSourceLike | undefined;
 
   function handle(raw: EventPayload) {
@@ -94,12 +104,10 @@ export function subscribeToTaskEvents(taskID: string, handlers: TaskEventHandler
     const nextID = event.id || raw.lastEventId || "";
     if (nextID && nextID === cursor) return;
     if (nextID) cursor = nextID;
+    reconnectDelay = FIRST_DELAY_MS;
+    lastWasTerminal = terminalEvents.has(event.type);
     handlers.onEvent(event);
-    if (terminalEvents.has(event.type)) {
-      handlers.onTerminal?.(event);
-      handlers.onStatus?.("ended");
-      close();
-    }
+    if (lastWasTerminal) handlers.onTerminal?.(event);
   }
 
   function handleControllerError() {
@@ -115,16 +123,26 @@ export function subscribeToTaskEvents(taskID: string, handlers: TaskEventHandler
     source = factory(`/ui/api/tasks/${encodeURIComponent(taskID)}/events/stream${suffix}`);
     source.onopen = () => {
       if (closed) return;
-      reconnectDelay = 250;
+      openedAt = Date.now();
       handlers.onStatus?.("live");
     };
     source.onerror = () => {
       if (closed) return;
+      if (lastWasTerminal) {
+        close();
+        handlers.onStatus?.("ended");
+        return;
+      }
       source?.close();
+      // The Controller also closes the stream of a task that has ended behind
+      // some later event. Opening alone is therefore no reason to hurry: only an
+      // event, or a connection that lasted, starts the delay anew.
+      if (openedAt !== undefined && Date.now() - openedAt >= LONGEST_DELAY_MS) reconnectDelay = FIRST_DELAY_MS;
+      openedAt = undefined;
       handlers.onStatus?.("reconnecting");
       reconnectTimer = setTimeout(() => {
         reconnectTimer = undefined;
-        reconnectDelay = Math.min(reconnectDelay * 2, 5000);
+        reconnectDelay = Math.min(reconnectDelay * 2, LONGEST_DELAY_MS);
         connect();
       }, reconnectDelay);
     };

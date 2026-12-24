@@ -73,19 +73,34 @@ describe("state labels that must not look alike", () => {
   // In-progress versus done, and a count of all active states versus the
   // one RUNNING badge: each group must render as distinct labels.
   const groups: (keyof typeof en)[][] = [
-    ["session.connection.connected", "session.connection.connecting", "session.connection.reconnecting"],
-    ["console.summary.active", "state.task.RUNNING"],
+    ["session.connection.connected", "session.connection.connecting", "session.connection.reconnecting", "session.connection.disconnected"],
+    ["console.filter.state.active", "state.task.RUNNING"],
     ["session.entry.sending", "session.entry.complete", "session.entry.unknown"],
     ["state.attempt.STARTING", "state.attempt.RUNNING", "state.attempt.COMPLETED"],
     ["state.continuation.PENDING", "state.continuation.DELIVERED", "state.continuation.REJECTED", "state.continuation.UNKNOWN"],
     ["state.task.QUEUED", "state.task.DISPATCHED", "state.task.RUNNING", "state.task.SUCCEEDED", "state.task.BLOCKED", "state.task.FAILED"],
     ["detail.stream.connecting", "detail.stream.live", "detail.stream.reconnecting", "detail.stream.ended", "detail.stream.failed", "detail.stream.sessionExpired"],
+    ["detail.read.live", "detail.read.notLive", "detail.read.final"],
+    ["detail.cancel.pendingTitle", "detail.cancel.lostTitle"],
+    ["detail.continuation.delivered", "detail.continuation.pending", "detail.continuation.rejected", "detail.continuationUnknown"],
   ];
   it.each(SUPPORTED_LOCALES)("%s keeps each group distinct", (locale) => {
     const t = createTranslator(locale);
     for (const group of groups) {
       const labels = group.map((key) => t.message({ key }).replace(/…$/, ""));
       expect(new Set(labels).size, `${locale}: ${labels.join(" / ")}`).toBe(group.length);
+    }
+  });
+
+  // In a cancel dialog a bare "Cancel" is ambiguous, and in Japanese and Korean
+  // dialogs it means "close": the safe button avoids the word, the other one
+  // says what is cancelled.
+  it.each([["en", "cancel"], ["zh-CN", "取消"], ["zh-TW", "取消"], ["ja", "キャンセル"], ["ko", "취소"]] as const)("%s keeps the two cancel-dialog buttons apart", (locale, word) => {
+    const t = createTranslator(locale);
+    for (const key of ["detail.cancel.keep", "detail.cancel.keepCold"] as const) expect(t(key).toLowerCase(), key).not.toContain(word);
+    for (const label of [t("detail.cancel.confirm", { number: 2 }), t("detail.cancel.confirmCold")]) {
+      expect(label.toLowerCase()).toContain(word);
+      expect(label.length).toBeGreaterThan(word.length + 1);
     }
   });
 

@@ -526,9 +526,19 @@ func (s *Store) readKey(ctx context.Context, root, dir *os.File, spec workerprot
 		}
 		if hasPending {
 			data, e := readAt(dir, "receipt.json.pending", s.owner, workerprotocol.MaxMetadata)
-			if e != nil || !bytes.Equal(data, intent) {
+			if e != nil {
 				return Receipt{}, ErrCustody
 			}
+			if !bytes.Equal(data, intent) {
+				// A publication torn by ENOSPC or a crash. It never became a
+				// receipt, and the verified objects and intent above rebuild it.
+				if s.discardFile(dir, "receipt.json.pending", "receipt.json:discard_dir_synced") != nil {
+					return Receipt{}, ErrCustody
+				}
+				hasPending = false
+			}
+		}
+		if hasPending {
 			f, e := openFileAt(dir, "receipt.json.pending", s.owner, false)
 			if e != nil {
 				return Receipt{}, ErrCustody

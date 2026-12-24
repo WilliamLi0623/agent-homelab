@@ -1,0 +1,61 @@
+/* The diff view and the two hand-off cards. */
+
+/* The height of the bar that sticks above the open task: the task bar below
+   64em, the top bar from 64em. */
+.diff-view { --diff-sticky-top: 48px; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s3); }
+@media (min-width: 64em) {
+  .diff-view { --diff-sticky-top: 52px; }
+}
+.diff-text { max-inline-size: 100%; border: 1px solid var(--line); border-radius: var(--radius); padding: var(--s3); background: var(--well); }
+
+.diff-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s4); font-size: var(--text-ui); }
+.diff-toolbar__totals { display: inline-flex; flex-wrap: wrap; gap: 0 var(--s2); margin-inline-end: auto; }
+.diff-toolbar__wrap { display: inline-flex; align-items: center; gap: var(--s2); min-block-size: var(--target); cursor: pointer; }
+
+.diff-counts { display: inline-flex; flex: none; gap: var(--s2); font-family: var(--font-mono); font-size: var(--text-meta); font-variant-numeric: tabular-nums; }
+.diff-count-add { color: var(--diff-add-fg); }
+.diff-count-del { color: var(--diff-del-fg); }
+
+:is(.diff-jump, .handoff__more) summary { display: flex; align-items: center; gap: var(--s2); min-block-size: var(--target); font-size: var(--text-ui); font-weight: 600; cursor: pointer; list-style: none; }
+:is(.diff-jump, .handoff__more) summary::-webkit-details-marker { display: none; }
+:is(.diff-jump, .handoff__more) summary:hover { background: var(--well); }
+:is(.diff-jump, .handoff__more) details[open] > summary .icon, .handoff__more[open] > summary .icon { transform: rotate(90deg); }
+.diff-jump__list { display: grid; margin: 0; padding: 0; list-style: none; }
+.diff-jump__list a { display: flex; align-items: center; min-block-size: var(--target); padding-block: var(--s1); }
+.diff-jump__list .code { min-inline-size: 0; }
+
+/* No overflow here: it would stop the summary from sticking to the page. */
+.diff-file { min-inline-size: 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); overflow: visible; }
+.diff-file__summary { position: sticky; inset-block-start: var(--diff-sticky-top); z-index: 1; display: flex; align-items: center; gap: var(--s2); min-block-size: var(--target); border-radius: var(--radius); padding: var(--s2) var(--s3); background: var(--well); cursor: pointer; list-style: none; }
+.diff-file__summary::-webkit-details-marker { display: none; }
+.diff-file__summary .code { flex: 1; min-inline-size: 0; font-weight: 600; }
+.diff-file[open] .icon { transform: rotate(90deg); }
+
+/* One grid column at least as wide as the longest line, so that the colour of
+   a line reaches the end when the region scrolls. */
+.diff-lines { display: grid; grid-template-columns: minmax(100%, max-content); border-block-start: 1px solid var(--line); padding-block: var(--s2); }
+.diff-lines--wrap { grid-template-columns: minmax(0, 1fr); }
+.diff-line { display: block; padding-block: 0; padding-inline: var(--s3); background: transparent; color: var(--ink); font-family: var(--font-mono); font-size: var(--text-meta); line-height: 1.45; line-break: auto; word-break: normal; overflow-wrap: normal; white-space: pre; unicode-bidi: isolate; tab-size: 4; }
+.diff-line .code { overflow-wrap: inherit; }
+/* Continued text is indented past the + or - of its line. */
+.diff-lines--wrap .diff-line { padding-inline-start: calc(var(--s3) + 1ch); text-indent: -1ch; overflow-wrap: anywhere; white-space: pre-wrap; }
+.diff-add { background: var(--diff-add-bg); color: var(--diff-add-fg); }
+.diff-del { background: var(--diff-del-bg); color: var(--diff-del-fg); }
+.diff-hunk { background: var(--diff-hunk-bg); color: var(--diff-hunk-fg); }
+.diff-meta { color: var(--muted); }
+
+/* Part of the verdict card, so it has no box of its own. */
+.handoff { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s3); }
+.handoff__heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 var(--s3); }
+.handoff__hint { color: var(--muted); font-size: var(--text-ui); }
+.handoff__link { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--s2); font-size: var(--text-ui); }
+.handoff__link a { display: inline-flex; align-items: center; min-inline-size: 0; min-block-size: var(--target); }
+/* Short values keep their button beside them, also on a phone. */
+.handoff__value { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s3); }
+.handoff__value .command__row { display: flex; align-items: center; }
+.handoff__value .code { flex: 1; min-inline-size: 0; }
+
+/* Little height (400% zoom, a phone on its side): nothing sticks. */
+@media (max-height: 30em) {
+  .diff-file__summary { position: static; }
+}

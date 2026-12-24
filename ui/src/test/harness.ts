@@ -52,6 +52,9 @@ export class FetchQueue {
 export class FakeEventSource {
   static instances: FakeEventSource[] = [];
   onerror: (() => void) | null = null;
+  onopen: (() => void) | null = null;
+  // As in a browser: 0 connecting, 1 open, 2 closed.
+  readyState = 0;
   closed = false;
   private listeners = new Map<string, ((event: { data: string; lastEventId?: string }) => void)[]>();
   constructor(readonly url: string) {
@@ -62,10 +65,42 @@ export class FakeEventSource {
   }
   close() {
     this.closed = true;
+    this.readyState = 2;
+  }
+  open() {
+    this.readyState = 1;
+    this.onopen?.();
+  }
+  // A lost connection: the browser reconnects by itself (readyState 0), or has
+  // given up for good (readyState 2), as after an HTTP error.
+  fail(givenUp = false) {
+    this.readyState = givenUp ? 2 : 0;
+    this.onerror?.();
   }
   emit(type: string, data: unknown) {
     for (const listener of this.listeners.get(type) ?? []) listener({ data: JSON.stringify(data) });
   }
+}
+
+// jsdom has no matchMedia, and the UI then behaves as a wide page. This stub
+// answers every min-width query with `wide` and every other query with false;
+// set() changes the width and notifies the page (wrap it in act()). Undone by
+// vi.unstubAllGlobals().
+export function stubMatchMedia(wide: boolean): { set(wide: boolean): void } {
+  let current = wide;
+  const listeners = new Set<() => void>();
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    media: query,
+    get matches() { return query.includes("min-width") && current; },
+    addEventListener: (_type: string, listener: () => void) => { listeners.add(listener); },
+    removeEventListener: (_type: string, listener: () => void) => { listeners.delete(listener); },
+  }));
+  return {
+    set(next) {
+      current = next;
+      for (const listener of [...listeners]) listener();
+    },
+  };
 }
 
 export function installBrowserFakes(): FetchQueue {

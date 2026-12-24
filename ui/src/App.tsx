@@ -1,24 +1,44 @@
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ControllerError, createTask, getUIStatus, listTasks } from "./api/controller";
-import type { Task } from "./types";
+import "./styles.css";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import { createTask } from "./api/controller";
+import { stateKey } from "./components/labels";
 import TaskDetail from "./components/TaskDetail";
-import StateBadge from "./components/StateBadge";
-import { formatHash, parseHash, type TaskFilterState } from "./hash";
-import { I18nProvider, useI18n } from "./i18n/context";
-import LanguageSwitcher from "./i18n/LanguageSwitcher";
-import type { Message } from "./i18n/types";
+import { DETAIL_HEADING_ID } from "./contracts";
+import { I18nProvider, useI18n, usePageTitle } from "./i18n/context";
+import { AboutConsole } from "./tasks/AboutConsole";
+import { NewTaskView, type CreateResult, type TaskForm } from "./tasks/NewTaskView";
+import { StateChips } from "./tasks/StateChips";
+import { TaskBar } from "./tasks/TaskBar";
+import { TaskFilters } from "./tasks/TaskFilters";
+import { TaskList } from "./tasks/TaskList";
+import { TopBar } from "./tasks/TopBar";
+import { attentionAfter, groupSize, groupTasks, matchesFilters, retriedIDs } from "./tasks/triage";
+import { useAttemptPeek } from "./tasks/useAttemptPeek";
+import { skipTo, useNavigation } from "./tasks/useNavigation";
+import { useShortcuts } from "./tasks/useShortcuts";
+import { useTaskList } from "./tasks/useTaskList";
+import { useUIStatus } from "./tasks/useUIStatus";
+import type { Task } from "./types";
+import { AnnouncerProvider, useAnnounce } from "./ui/Announcer";
+import { asUIError, isUncertain, needsPageReload } from "./ui/errors";
+import { Freshness } from "./ui/Freshness";
+import { INITIAL_HEALTH, pageHealth, reduceHealth, type HealthEvent, type HealthState } from "./ui/health";
+import { HealthBar } from "./ui/HealthBar";
+import { safeLocal } from "./ui/storage";
+import { useWide } from "./ui/useMediaQuery";
+import { useNow } from "./ui/useNow";
+import { useRovingList } from "./ui/useRovingList";
+import "./console.css";
 
-const initialForm = { repository: "", base_ref: "main", objective: "" };
-const POLL_INTERVAL_MS = 15_000;
-const ACTIVE_STATES = new Set(["RECEIVED", "PLANNED", "WAITING_FOR_CAPACITY", "QUEUED", "DISPATCHED", "RUNNING", "VALIDATING", "PUBLISHING"]);
-const ATTENTION_STATES = new Set(["FAILED", "BLOCKED"]);
-const DONE_STATES = new Set(["SUCCEEDED", "CANCELLED"]);
+const initialForm: TaskForm = { repository: "", base_ref: "main", objective: "" };
+const SHORTCUTS_KEY = "homelab.ui.shortcuts";
+const HELD_KEY_MS = 150;
+const NO_TASKS: Task[] = [];
 
 function makeIdempotencyKey(): string {
   return `ui-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
-
-type TaskForm = typeof initialForm;
 
 export interface SubmissionIntent {
   readonly form: TaskForm;
@@ -34,283 +54,239 @@ export function submissionIntentFor(current: SubmissionIntent | undefined, form:
 }
 
 export default function App() {
-  return <I18nProvider titleKey="console.documentTitle"><TaskConsole /></I18nProvider>;
+  return <I18nProvider titleKey="console.documentTitle"><AnnouncerProvider><TaskConsole /></AnnouncerProvider></I18nProvider>;
 }
 
-function matchesStateGroup(state: string, group: TaskFilterState): boolean {
-  if (group === "active") return ACTIVE_STATES.has(state);
-  if (group === "attention") return ATTENTION_STATES.has(state);
-  if (group === "done") return DONE_STATES.has(state);
-  return true;
+// Without an open task there is no detail read left that could end its outage.
+function consoleHealth(state: HealthState, event: HealthEvent | "detail-closed"): HealthState {
+  return event === "detail-closed" ? { ...state, detail: INITIAL_HEALTH.detail } : reduceHealth(state, event);
 }
 
 function TaskConsole() {
-  const { t, format } = useI18n();
-  const initialHash = useRef(parseHash(typeof window !== "undefined" ? window.location.hash : "")).current;
-  const [tasks, setTasks] = useState<Task[]>([]);
-  const [selectedID, setSelectedID] = useState<string | undefined>(initialHash.task);
-  const [repoFilter, setRepoFilter] = useState(initialHash.repo ?? "");
-  const [stateFilter, setStateFilter] = useState<TaskFilterState>(initialHash.state ?? "all");
-  const [searchQuery, setSearchQuery] = useState(initialHash.q ?? "");
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<ControllerError>();
-  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const { t } = useI18n();
+  const announce = useAnnounce();
+  const wide = useWide();
+  const now = useNow();
+  const [health, onHealth] = useReducer(consoleHealth, INITIAL_HEALTH);
+  const { region, changedIDs, refresh: refreshList, upsert } = useTaskList(onHealth);
+  const status = useUIStatus(onHealth);
+  const refreshStatus = status.refresh;
+  const writable = status.mode === "writable";
+  const focusRow = useRef<(id: string) => boolean>(() => false);
+  const { route, filters, setFilters, pane, go, showList, preselect, current, hrefFor } = useNavigation({ wide, writable, focusRow });
+  const listShown = wide || pane === "list";
+
+  const [reported, setReported] = useState<Task>();
+  const [createdID, setCreatedID] = useState<string>();
+  const [refreshToken, setRefreshToken] = useState(0);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [olderOpen, setOlderOpen] = useState(false);
+  const [shortcutsOn, setShortcutsOn] = useState(() => safeLocal.get(SHORTCUTS_KEY) !== "off");
   const [form, setForm] = useState(initialForm);
-  const [creating, setCreating] = useState(false);
-  const [createdMessage, setCreatedMessage] = useState<Message>();
-  const [readOnly, setReadOnly] = useState<boolean | undefined>(undefined);
-  const [intakePaused, setIntakePaused] = useState(false);
-  const [toolchains, setToolchains] = useState<string[]>([]);
+  const [submitting, setSubmitting] = useState(false);
+  const [result, setResult] = useState<CreateResult & { reads: number }>();
   const submission = useRef<SubmissionIntent | undefined>(undefined);
-  const hasLoadedTasks = useRef(false);
-  const searchInputRef = useRef<HTMLInputElement>(null);
-  const taskRowRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const searchInput = useRef<HTMLInputElement>(null);
+  const listPane = useRef<HTMLElement>(null);
 
-  const loadTaskList = useCallback((initial = false) => {
-    return listTasks()
-      .then((next) => {
-        const ordered = next.slice().reverse();
-        hasLoadedTasks.current = true;
-        setTasks(ordered);
-        setSelectedID((current) => {
-          if (current && ordered.some((item) => item.id === current)) return current;
-          if (!initial && current) return current;
-          return ordered[0]?.id;
-        });
-      });
-  }, []);
+  // The list: filtered, grouped, and flattened in display order for the keys.
+  const listRead = region.phase === "ready";
+  const tasks = listRead ? region.data : NO_TASKS;
+  const { peeks, checked, learn } = useAttemptPeek({ tasks, enabled: listShown, skipID: route.task });
+  const repositories = useMemo(() => Array.from(new Set(tasks.map((task) => task.repository))).sort(), [tasks]);
+  const retried = useMemo(() => retriedIDs(tasks), [tasks]);
+  const matching = useMemo(() => tasks.filter((task) => matchesFilters(task, filters)), [tasks, filters]);
+  const groups = useMemo(() => groupTasks(matching, peeks, { now, selectedID: route.task, changedIDs, retried }), [matching, peeks, now, route.task, changedIDs, retried]);
+  const shownGroups = filters.state === "all" ? groups : groups.filter((group) => group.id === filters.state);
+  const rowIDs = shownGroups.flatMap((group) => [...group.tasks, ...(olderOpen ? group.older : [])]).map((task) => task.id);
+  const shownCount = shownGroups.reduce((sum, group) => sum + groupSize(group), 0);
+  const [attention, active, done] = groups.map(groupSize);
+  const counts = listRead ? { attention, active, done, all: matching.length } : undefined;
+  const narrowed = Boolean(filters.repo || filters.query.trim());
+  const nextIDs = attentionAfter(matching, groups, route.task);
+  const openRow = tasks.find((task) => task.id === route.task);
+  const openTask = openRow ?? (reported?.id === route.task ? reported : undefined);
+  const selectedHidden = openRow !== undefined && !shownGroups.some((group) => group.tasks.includes(openRow));
+  const page = pageHealth(health, now);
+  // One Reload button: in the bar, else in the list, else in the task view.
+  const barShown = page.asOf !== undefined && ["outage", "expired", "denied"].includes(page.kind);
+  const listNeedsReload = region.phase === "error" && needsPageReload(region.error);
 
+  const heldKey = useRef<{ id: string; timer: number } | undefined>(undefined);
+  const roving = useRovingList({ ids: rowIDs, selectedID: route.task, onMove: (id, repeat) => { if (wide) selectByKey(id, repeat); } });
+
+  const labelOf = (task: Task) => {
+    const key = stateKey("task", task.state);
+    return key ? t.message({ key }) : task.state;
+  };
+  usePageTitle(pane === "detail" && openTask ? { key: "console.documentTitle.task", params: { state: labelOf(openTask), objective: Array.from(openTask.objective).slice(0, 80).join("") } } : undefined);
+
+  function open(id: string, focus?: "detail") {
+    window.clearTimeout(heldKey.current?.timer);
+    heldKey.current = undefined;
+    go({ task: id }, focus);
+  }
+
+  function selectTask(id: string) {
+    if (!wide) return open(id, "detail");
+    const task = tasks.find((item) => item.id === id);
+    open(id);
+    if (task && id !== route.task) announce({ key: "console.row.selected", params: { objective: task.objective, state: labelOf(task) } });
+  }
+
+  // While a key is held down only the position moves; the task loads after it.
+  function selectByKey(id: string, repeat: boolean) {
+    window.clearTimeout(heldKey.current?.timer);
+    if (repeat) heldKey.current = { id, timer: window.setTimeout(() => selectTask(id), HELD_KEY_MS) };
+    else selectTask(id);
+  }
+  useLayoutEffect(() => { focusRow.current = roving.focus; }, [roving.focus]);
+  useEffect(() => () => window.clearTimeout(heldKey.current?.timer), []);
+
+  function openNew() {
+    void refreshStatus();
+    go({ task: route.task, view: "new" }, "new");
+  }
+
+  useShortcuts({
+    enabled: shortcutsOn && listShown,
+    onSearch() {
+      if (!filtersOpen) flushSync(() => setFiltersOpen(true));
+      searchInput.current?.focus();
+      searchInput.current?.select();
+    },
+    onStep(delta, repeat) {
+      const focused = document.activeElement?.closest<HTMLElement>("[data-row]")?.dataset.row;
+      const from = wide ? heldKey.current?.id ?? route.task : focused;
+      const index = rowIDs.indexOf(from ?? "");
+      const next = rowIDs[index < 0 ? 0 : Math.min(rowIDs.length - 1, Math.max(0, index + delta))];
+      if (next === undefined || next === from) return;
+      if (focused || !wide) roving.focus(next);
+      if (wide) selectByKey(next, repeat);
+    },
+  });
+
+  // A desktop page without a link opens the first row, once.
+  const settled = useRef(false);
   useEffect(() => {
-    let active = true;
-    getUIStatus()
-      .then((status) => {
-        if (!active) return;
-        setReadOnly(Boolean(status.read_only));
-        setIntakePaused(Boolean(status.intake_paused));
-        setToolchains(Array.isArray(status.toolchains) ? status.toolchains : []);
-      })
-      .catch(() => undefined);
-    loadTaskList(true)
-      .catch((cause: unknown) => {
-        if (active) setError(cause instanceof ControllerError ? cause : new ControllerError(0, "error.task.loadList"));
-      })
-      .finally(() => active && setLoading(false));
+    if (!listRead || settled.current) return;
+    settled.current = true;
+    if (wide && !route.task && rowIDs[0]) preselect(rowIDs[0]);
+  });
 
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "hidden") return;
-      void loadTaskList(false).catch(() => undefined);
-    }, POLL_INTERVAL_MS);
+  useLayoutEffect(() => {
+    if (wide) listPane.current?.querySelector('[aria-current="true"]')?.scrollIntoView?.({ block: "nearest" });
+  }, [wide, route.task]);
 
-    function handleVisibility() {
-      if (document.visibilityState === "visible") {
-        void loadTaskList(false).catch(() => undefined);
-      }
-    }
+  useEffect(() => { if (!route.task) onHealth("detail-closed"); }, [route.task]);
+  // "Task created" is news only until another task or the list is opened.
+  useEffect(() => { if (createdID !== route.task) setCreatedID(undefined); }, [createdID, route.task]);
 
-    function handleHashChange() {
-      const parsed = parseHash(window.location.hash);
-      setRepoFilter(parsed.repo ?? "");
-      setStateFilter(parsed.state ?? "all");
-      setSearchQuery(parsed.q ?? "");
-      if (parsed.task) setSelectedID(parsed.task);
-    }
-
-    document.addEventListener("visibilitychange", handleVisibility);
-    window.addEventListener("hashchange", handleHashChange);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", handleVisibility);
-      window.removeEventListener("hashchange", handleHashChange);
-    };
-  }, [loadTaskList]);
-
+  const filterKey = JSON.stringify([filters.repo, filters.query.trim()]);
+  const announcedFilter = useRef(filterKey);
   useEffect(() => {
-    if (!hasLoadedTasks.current && !selectedID && !repoFilter && stateFilter === "all" && !searchQuery) return;
-    const nextHash = formatHash({
-      task: selectedID,
-      repo: repoFilter || undefined,
-      state: stateFilter,
-      q: searchQuery || undefined,
-    });
-    if (window.location.hash !== nextHash) {
-      const target = nextHash || `${window.location.pathname}${window.location.search}`;
-      window.history.replaceState(null, "", target);
-    }
-  }, [selectedID, repoFilter, stateFilter, searchQuery]);
+    if (announcedFilter.current === filterKey || !listRead) return;
+    const timer = window.setTimeout(() => {
+      announcedFilter.current = filterKey;
+      announce({ key: "console.filter.matched", params: { count: shownCount } });
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [announce, filterKey, listRead, shownCount]);
 
-  async function submitTask(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setCreating(true);
-    setError(undefined);
-    setCreatedMessage(undefined);
+  const handleTaskChanged = useCallback((task: Task) => {
+    setReported(task);
+    upsert(task);
+  }, [upsert]);
+
+  // The button goes away with the empty result. The search field is closed on a
+  // phone, where the page heading takes focus instead.
+  function clearFilters() {
+    setFilters({ repo: "", state: "all", query: "" });
+    searchInput.current?.focus();
+    if (document.activeElement !== searchInput.current) document.getElementById("page-title")?.focus();
+  }
+
+  function refreshAll() {
+    void refreshList();
+    void refreshStatus();
+    setRefreshToken((token) => token + 1);
+  }
+
+  async function submitTask() {
+    if (submitting) return;
     const intent = submissionIntentFor(submission.current, form);
     submission.current = intent;
+    setSubmitting(true);
+    setResult(undefined);
     try {
       const task = await createTask({ ...intent.form, idempotency_key: intent.key });
       if (submission.current === intent) submission.current = undefined;
-      setTasks((current) => [task, ...current.filter((item) => item.id !== task.id)]);
-      setSelectedID(task.id);
-      setForm(initialForm);
-      setCreatedMessage({ key: "console.created" });
+      upsert(task, true);
+      setReported(task);
+      setCreatedID(task.id);
+      setForm((typed) => (submissionIntentFor(intent, typed) === intent ? initialForm : typed));
+      go({ task: task.id }, "detail");
     } catch (cause: unknown) {
-      if (!(cause instanceof ControllerError)) setError(new ControllerError(0, "error.task.unknownOutcome", "unavailable"));
-      else if (cause.errorClass === "unavailable") setError(new ControllerError(cause.status, "error.task.unknownOutcome", cause.errorClass));
-      else setError(cause);
+      const error = asUIError(cause, "error.task.unknownOutcome");
+      setResult({ error, form: intent.form, reads: status.reads });
+      // The mode, the pause or the sign-in is not what this page believes.
+      if (["intake-paused", "read-only"].includes(error.errorClass) || needsPageReload(error)) void refreshStatus();
+      // The outcome of a submission is never left on a form nobody sees.
+      if (current().pane !== "new") go({ task: current().route.task, view: "new" }, "new");
     } finally {
-      setCreating(false);
+      setSubmitting(false);
     }
   }
 
-  function updateTask(updated: Task) {
-    setTasks((current) => current.map((task) => task.id === updated.id ? updated : task));
-  }
-
-  function scrollToSection(id: string) {
-    setMobileNavOpen(false);
-    document.getElementById(id)?.scrollIntoView?.({ behavior: "smooth" });
-  }
-
-  const repositories = useMemo(
-    () => Array.from(new Set(tasks.map((task) => task.repository))).sort(),
-    [tasks],
-  );
-
-  const visibleTasks = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
-    return tasks.filter((task) => {
-      if (repoFilter && task.repository !== repoFilter) return false;
-      if (!matchesStateGroup(task.state, stateFilter)) return false;
-      if (query && !task.objective.toLowerCase().includes(query) && !task.repository.toLowerCase().includes(query) && !task.id.toLowerCase().includes(query) && !(task.idempotency_key?.toLowerCase().includes(query))) return false;
-      return true;
-    });
-  }, [tasks, repoFilter, stateFilter, searchQuery]);
-
-  const active = tasks.filter((task) => ["RUNNING", "DISPATCHED", "VALIDATING", "PUBLISHING"].includes(task.state)).length;
-  const attention = tasks.filter((task) => ["FAILED", "BLOCKED"].includes(task.state)).length;
-  const effectiveReadOnly = readOnly !== false;
-
-  useEffect(() => {
-    function isEditableTarget(target: EventTarget | null): boolean {
-      if (!(target instanceof HTMLElement)) return false;
-      const tag = target.tagName;
-      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
-    }
-
-    function handleKeyDown(event: KeyboardEvent) {
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
-      if (event.key === "Escape" && document.activeElement === searchInputRef.current) {
-        event.preventDefault();
-        if (searchQuery) setSearchQuery("");
-        else searchInputRef.current?.blur();
-        return;
-      }
-      if (isEditableTarget(event.target)) return;
-      if (event.key === "/") {
-        event.preventDefault();
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
-        return;
-      }
-      if ((event.key === "j" || event.key === "ArrowDown" || event.key === "k" || event.key === "ArrowUp") && visibleTasks.length > 0) {
-        event.preventDefault();
-        const delta = event.key === "j" || event.key === "ArrowDown" ? 1 : -1;
-        const currentIndex = visibleTasks.findIndex((task) => task.id === selectedID);
-        const nextIndex = currentIndex < 0 ? 0 : Math.min(visibleTasks.length - 1, Math.max(0, currentIndex + delta));
-        const nextTask = visibleTasks[nextIndex];
-        if (nextTask) {
-          setSelectedID(nextTask.id);
-          const button = taskRowRefs.current.get(nextTask.id);
-          button?.scrollIntoView?.({ block: "nearest" });
-        }
-      }
-    }
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [visibleTasks, selectedID, searchQuery]);
+  // A pause that a later status read did not confirm is over.
+  const shownResult = result && result.error.errorClass === "intake-paused" && status.reads > result.reads && !status.intakePaused ? undefined : result;
+  const changedField = result && isUncertain(result.error) ? (["repository", "base_ref", "objective"] as const).find((field) => form[field] !== result.form[field]) : undefined;
+  const chosen = narrowed || filters.state !== "all";
 
   return (
-    <div className="app-shell">
-      <a className="skip-link" href="#main-content">{t("common.skipToContent")}</a>
-      <header className="topbar">
-        <div className="brand"><span className="brand-mark" aria-hidden="true" /> <span>{t("console.brand")}</span></div>
-        <button type="button" className="menu-button" aria-expanded={mobileNavOpen} aria-controls="main-nav" onClick={() => setMobileNavOpen((open) => !open)}>{t("console.menu")}</button>
-        <nav id="main-nav" className={mobileNavOpen ? "main-nav is-open" : "main-nav"} aria-label={t("common.primaryNavigation")}>
-          <button type="button" className="nav-link" onClick={() => scrollToSection("tasks")}>{t("console.nav.tasks")}</button>
-          {readOnly === false && <button type="button" className="nav-link" onClick={() => scrollToSection("new-task")}>{t("console.newTask")}</button>}
-        </nav>
-        {intakePaused && <span className="intake-paused">{t("console.intakePaused")}</span>}
-        {toolchains.length > 0 && <span className="toolchains-badge mono" title={t("console.toolchains")}>{t("console.toolchainsList", { names: toolchains.join(", ") })}</span>}
-        <span className="connection-status" aria-label={t("console.connection.label")}>{effectiveReadOnly ? t("console.connection.readOnly") : t("console.connection.private")}</span>
-        <LanguageSwitcher />
-      </header>
-
-      <main id="main-content" className="main-content" tabIndex={-1}>
-        <section className="page-intro" aria-labelledby="page-title">
-          <div>
-            <p className="eyebrow">{t("console.intro.eyebrow")}</p>
-            <h1 id="page-title">{t("console.intro.title")}</h1>
-            <p className="intro-copy">{effectiveReadOnly ? t("console.intro.copyReadOnly") : t("console.intro.copy")}</p>
+    <div className="console">
+      <a className="skip-link" href="#main-content" onClick={(event) => skipTo(event, "main-content")}>{t("common.skipToContent")}</a>
+      {wide && pane === "detail" && <a className="skip-link" href={`#${DETAIL_HEADING_ID}`} onClick={(event) => skipTo(event, DETAIL_HEADING_ID)}>{t("console.skipToDetail")}</a>}
+      {listShown
+        ? <TopBar mode={status.mode} intakePaused={status.intakePaused} onNew={writable ? openNew : undefined} />
+        : <TaskBar onBack={showList} next={pane === "detail" ? { count: nextIDs.length, onNext: () => open(nextIDs[0], "detail") } : undefined} />}
+      <HealthBar health={page} page="console" onRetry={refreshAll} />
+      <main id="main-content" className="console-main" tabIndex={-1}>
+        <section ref={listPane} className="list-pane" aria-label={t("console.intro.title")} hidden={!listShown}>
+          <StateChips value={filters.state} counts={counts} onChange={(state) => setFilters({ state })} />
+          <TaskFilters query={filters.query} repo={filters.repo} repositories={repositories} collapsed={!filtersOpen} onCollapsed={(collapsed) => setFiltersOpen(!collapsed)} onChange={(next) => setFilters(next)} searchRef={searchInput} />
+          <div className="list-pane__facts">
+            <Freshness at={listRead ? region.loadedAt : undefined} failed={listRead && region.failed !== undefined} />
+            {chosen && listRead && <span>{t("console.list.count", { shown: shownCount, total: tasks.length })}</span>}
           </div>
-          {readOnly === false && <button type="button" className="button button-primary" onClick={() => scrollToSection("new-task")}>{t("console.newTask")}</button>}
+          {wide && chosen && selectedHidden && <p className="region-text">{t("console.list.selectedHidden")}</p>}
+          <TaskList
+            region={region} groups={shownGroups} narrowed={narrowed} filter={filters.state} empty={t(writable ? "console.list.empty" : "console.list.emptyReadOnly")}
+            selectedID={route.task} peeks={peeks} retried={retried} checked={checked} olderOpen={olderOpen} onOlder={setOlderOpen} roving={roving}
+            errorActions={barShown && listNeedsReload ? <></> : undefined}
+            onRetry={refreshAll} onClear={clearFilters}
+            onOpen={selectTask} hrefFor={hrefFor}
+          />
+          <AboutConsole mode={status.mode} toolchains={status.toolchains} shortcutsOn={shortcutsOn} onShortcuts={(on) => { setShortcutsOn(on); safeLocal.set(SHORTCUTS_KEY, on ? "on" : "off"); }} />
         </section>
-
-        {readOnly === true && <div className="notice notice-info" role="status">{t("console.readOnly.banner")}</div>}
-
-        {error && <div className="notice notice-error" role="alert"><strong>{t("console.error.heading")}</strong><span>{t.message({ key: error.messageKey })}</span>{error.status > 0 && <code className="notice-code">{`${error.status} ${error.errorClass}`}</code>}</div>}
-        {createdMessage && <div className="notice notice-success" role="status">{t.message(createdMessage)}</div>}
-
-        <section className="metric-row" aria-label={t("console.summary.label")}>
-          <div><span className="metric-label">{t("console.summary.visible")}</span><strong className="metric-value">{format.number(visibleTasks.length)}</strong></div>
-          <div><span className="metric-label">{t("console.summary.active")}</span><strong className="metric-value">{format.number(active)}</strong><span className="metric-hint">{t("console.summary.activeHint")}</span></div>
-          <div><span className="metric-label">{t("console.summary.attention")}</span><strong className="metric-value">{format.number(attention)}</strong><span className="metric-hint">{t("console.summary.attentionHint")}</span></div>
-        </section>
-
-        <section id="tasks" className="workspace-grid">
-          <div className="task-list-panel" aria-labelledby="task-list-title">
-            <div className="section-heading"><div><p className="eyebrow">{t("console.list.eyebrow")}</p><h2 id="task-list-title">{t("console.list.title")}</h2></div><span className="muted-label">{loading ? t("common.loading") : t("console.list.total", { count: visibleTasks.length })}</span></div>
-            <div className="task-filters" role="search" aria-label={t("console.filter.label")}>
-              <label className="task-filter">
-                <span>{t("console.filter.repository")}</span>
-                <select value={repoFilter} onChange={(event) => setRepoFilter(event.target.value)}>
-                  <option value="">{t("console.filter.allRepositories")}</option>
-                  {repositories.map((repo) => <option key={repo} value={repo}>{repo}</option>)}
-                </select>
-              </label>
-              <label className="task-filter">
-                <span>{t("console.filter.state")}</span>
-                <select value={stateFilter} onChange={(event) => setStateFilter(event.target.value as TaskFilterState)}>
-                  <option value="all">{t("console.filter.state.all")}</option>
-                  <option value="active">{t("console.filter.state.active")}</option>
-                  <option value="attention">{t("console.filter.state.attention")}</option>
-                  <option value="done">{t("console.filter.state.done")}</option>
-                </select>
-              </label>
-              <label className="task-filter task-filter--search">
-                <span>{t("console.filter.search")}</span>
-                <input ref={searchInputRef} type="search" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder={t("console.filter.searchPlaceholder")} />
-              </label>
-            </div>
-            {loading && <p className="state-message" role="status">{t("console.list.loading")}</p>}
-            {!loading && tasks.length === 0 && <p className="state-message">{effectiveReadOnly ? t("console.list.emptyReadOnly") : t("console.list.empty")}</p>}
-            {!loading && tasks.length > 0 && visibleTasks.length === 0 && <p className="state-message">{t("console.filter.noMatch")}</p>}
-            {!loading && visibleTasks.length > 0 && <ul className="task-list" role="list">{visibleTasks.map((task) => <li key={task.id}><button ref={(el) => { if (el) taskRowRefs.current.set(task.id, el); else taskRowRefs.current.delete(task.id); }} type="button" aria-current={task.id === selectedID ? "true" : undefined} className={task.id === selectedID ? "task-row is-selected" : "task-row"} onClick={() => setSelectedID(task.id)}><span className="task-row-main"><strong title={task.objective}>{task.objective}</strong><span>{task.repository} · {task.base_ref}</span></span><StateBadge kind="task" code={task.state} /></button></li>)}</ul>}
+        {/* The task stays mounted behind the form: its stream and draft survive. */}
+        <div className="detail-pane" hidden={pane === "new" || (!wide && pane === "list")}>
+          {route.task
+            ? <TaskDetail
+                key={route.task} taskID={route.task} readOnly={!writable} intakePaused={status.intakePaused} headingLevel={wide ? 2 : 1} seed={openTask} listState={openRow?.state} refreshToken={refreshToken}
+                initialNotice={createdID === route.task ? { key: "console.created" } : undefined}
+                onTaskChanged={handleTaskChanged} onAttemptsRead={learn} onHealth={onHealth} onModeChanged={refreshStatus} reloadOffered={barShown || (listShown && listNeedsReload)} onShowList={showList}
+              />
+            : <p className="region-text">{t(writable ? "console.detail.placeholder" : "console.detail.placeholderReadOnly")}</p>}
+        </div>
+        {pane === "new" && (
+          <div className="detail-pane">
+            <NewTaskView
+              headingLevel={wide ? 2 : 1} form={form} onForm={setForm} intakePaused={status.intakePaused} submitting={submitting} result={shownResult} changedAfterUnknown={changedField}
+              onSubmit={() => void submitTask()} onCheckIntake={() => void refreshStatus()} onClose={wide ? () => go({ task: route.task }, route.task ? "detail" : "list") : undefined}
+            />
           </div>
-
-          {selectedID ? <TaskDetail key={selectedID} taskID={selectedID} readOnly={effectiveReadOnly} onTaskChanged={updateTask} /> : <aside className="task-detail-panel"><p className="state-message">{effectiveReadOnly ? t("console.detail.placeholderReadOnly") : t("console.detail.placeholder")}</p></aside>}
-        </section>
-
-        {readOnly === false && <section id="new-task" className="new-task-section" aria-labelledby="new-task-title">
-          <div className="section-heading"><div><p className="eyebrow">{t("console.form.eyebrow")}</p><h2 id="new-task-title">{t("console.newTask")}</h2></div></div>
-          <form className="task-form" onSubmit={submitTask}>
-            <label htmlFor="repository">{t("console.form.repository")}<input id="repository" name="repository" required value={form.repository} onChange={(event) => setForm({ ...form, repository: event.target.value })} placeholder={t("console.form.repositoryPlaceholder")} /></label>
-            <label htmlFor="base-ref">{t("console.form.baseRef")}<input id="base-ref" name="base_ref" required value={form.base_ref} onChange={(event) => setForm({ ...form, base_ref: event.target.value })} /></label>
-            <label htmlFor="worker-role">{t("console.form.workerRole")}<output id="worker-role" aria-readonly="true">{t("console.form.workerRoleAutomatic")}</output></label>
-            <label className="field-wide" htmlFor="objective">{t("console.form.objective")}<textarea id="objective" name="objective" required rows={4} value={form.objective} onChange={(event) => setForm({ ...form, objective: event.target.value })} placeholder={t("console.form.objectivePlaceholder")} /></label>
-            <div className="form-actions"><button type="submit" className="button button-primary" disabled={creating}>{creating ? t("console.form.submitting") : t("console.form.submit")}</button><span className="helper-text">{t("console.form.helper")}</span></div>
-          </form>
-        </section>}
+        )}
       </main>
     </div>
   );

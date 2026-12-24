@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/controllercustody"
 	"github.com/WilliamLi0623/agent-homelab/internal/domain"
@@ -37,6 +38,9 @@ const (
 	defaultGitBaseURL   = "https://github.com"
 	defaultGitHubAPIURL = "https://api.github.com"
 	maxDiffPreviewBytes = 16 << 10
+
+	// maxPRTitleObjectiveBytes caps the objective text in a default PR title.
+	maxPRTitleObjectiveBytes = 72
 )
 
 type custodyReader interface {
@@ -460,8 +464,13 @@ func defaultPRTitle(task domain.Task) string {
 	if idx := strings.IndexAny(line, "\r\n"); idx >= 0 {
 		line = strings.TrimSpace(line[:idx])
 	}
-	if len(line) > 72 {
-		line = line[:72]
+	if len(line) > maxPRTitleObjectiveBytes {
+		// Back up to a rune boundary so a multi-byte character is never split.
+		cut := maxPRTitleObjectiveBytes
+		for cut > 0 && !utf8.RuneStart(line[cut]) {
+			cut--
+		}
+		line = line[:cut]
 	}
 	if line == "" {
 		return fmt.Sprintf("[codex] %s", task.ID)

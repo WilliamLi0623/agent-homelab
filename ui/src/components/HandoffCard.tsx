@@ -1,70 +1,40 @@
+import { useId } from "react";
+import type { HandoffCardProps } from "../contracts";
 import { useI18n } from "../i18n/context";
-import type { AttemptDiff } from "../types";
-import CopyButton from "./CopyButton";
-import { confirmCommand, dryRunCommand } from "./publishCommand";
-
-interface HandoffCardProps {
-  taskID: string;
-  diff: AttemptDiff;
-}
-
-function safeHTTPSURL(raw?: string): string | undefined {
-  if (!raw) return undefined;
-  try {
-    const u = new URL(raw);
-    return u.protocol === "https:" ? u.toString() : undefined;
-  } catch {
-    return undefined;
-  }
-}
+import { CodeText } from "../ui/CodeText";
+import { CommandBlock } from "../ui/CommandBlock";
+import { Icon } from "../ui/Icon";
+import { confirmCommand, dryRunCommand, safeHTTPSURL } from "./publishCommand";
+import "./diff.css";
 
 export default function HandoffCard({ taskID, diff }: HandoffCardProps) {
   const { t } = useI18n();
-  const dryRun = dryRunCommand(taskID);
-  const confirmCmd = confirmCommand(taskID);
+  const titleID = useId();
   const prURL = safeHTTPSURL(diff.pull_request_url);
+  const pushed = Boolean(diff.remote_state) && diff.remote_state !== "LOCAL";
 
   return (
-    <section className="handoff-card" aria-labelledby="handoff-title">
-      <div className="subsection-heading">
-        <h4 id="handoff-title">{t("detail.handoff.title")}</h4>
-        <span className="muted-label">{diff.remote_state && prURL ? diff.remote_state : t("detail.handoff.notPushed")}</span>
+    <section className="handoff" aria-labelledby={titleID}>
+      <div className="handoff__heading">
+        <h3 id={titleID}>{t("detail.handoff.title")}</h3>
+        {/* A pull request without a remote state is not called unpublished. */}
+        {pushed ? <CodeText value={diff.remote_state!} /> : !prURL && <span className="handoff__hint">{t("detail.handoff.notPushed")}</span>}
       </div>
-      <p className="helper-text">{t("detail.handoff.hint")}</p>
-      <div className="handoff-rows">
-        {prURL && (
-          <div className="handoff-row">
-            <span className="handoff-label">{t("detail.handoff.pullRequest")}</span>
-            <a className="handoff-command handoff-link mono" href={prURL} target="_blank" rel="noopener noreferrer">{prURL}</a>
-          </div>
-        )}
-        <div className="handoff-row">
-          <span className="handoff-label">{t("detail.handoff.taskId")}</span>
-          <code className="handoff-command mono">{taskID}</code>
-          <CopyButton value={taskID} label={t("detail.handoff.taskId")} />
+      {prURL && (
+        <p className="handoff__link">
+          <span>{t("detail.handoff.pullRequest")}</span>
+          <a href={prURL} target="_blank" rel="noopener noreferrer"><CodeText value={prURL} /></a>
+        </p>
+      )}
+      <CommandBlock label={t("detail.handoff.dryRun")} command={dryRunCommand(taskID)} copy note={t("detail.handoff.hint")} />
+      <CommandBlock label={t("detail.handoff.confirmNote")} command={confirmCommand(taskID)} copy={false} note={t("detail.handoff.confirmWhy")} />
+      <details className="handoff__more">
+        <summary><Icon name="chevron" />{t("detail.handoff.identifiers")}</summary>
+        <div className="handoff__value">
+          <CommandBlock label={t("detail.handoff.commit")} command={diff.commit_sha} copy />
+          {diff.branch && <CommandBlock label={t("detail.handoff.branch")} command={diff.branch} copy />}
         </div>
-        <div className="handoff-row">
-          <span className="handoff-label">{t("detail.handoff.commit")}</span>
-          <code className="handoff-command mono">{diff.commit_sha}</code>
-          <CopyButton value={diff.commit_sha} label={t("detail.handoff.commit")} />
-        </div>
-        {diff.branch && (
-          <div className="handoff-row">
-            <span className="handoff-label">{t("detail.handoff.branch")}</span>
-            <code className="handoff-command mono">{diff.branch}</code>
-            <CopyButton value={diff.branch} label={t("detail.handoff.branch")} />
-          </div>
-        )}
-        <div className="handoff-row">
-          <span className="handoff-label">{t("detail.handoff.dryRun")}</span>
-          <code className="handoff-command mono">{dryRun}</code>
-          <CopyButton value={dryRun} label={t("detail.handoff.dryRun")} />
-        </div>
-        <div className="handoff-row handoff-row--readonly">
-          <span className="handoff-label">{t("detail.handoff.confirmNote")}</span>
-          <code className="handoff-command mono">{confirmCmd}</code>
-        </div>
-      </div>
+      </details>
     </section>
   );
 }

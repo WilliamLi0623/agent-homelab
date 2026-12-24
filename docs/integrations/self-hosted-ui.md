@@ -1,6 +1,6 @@
 # Self-hosted task UI
 
-> **Live read-only console baseline (2026-12-19):** On the maintainer homelab, `codex-task-ui-bff` runs with `TASK_UI_READ_ONLY=true` (`403 read_only_mode` on mutating routes) behind Cloudflare Access, serving `ui/dist` with zero third-party UI runtime dependencies and strict CSP (`style-src 'self'`). Current features (PRs #274, #281) include multi-repo/state/search filtering, `#task=` hash deep-linking, 5-locale UI (`en`, `zh-CN`, `zh-TW`, `ja`, `ko`), keyboard navigation (`/` search, `j`/`k`/Arrow selection, `Esc`), sticky desktop split-pane, file-collapsible diff with file-jump chips and Expand/Collapse All, published PR links, read-only `RetryHandoffCard` (suppressed on `UNKNOWN`), single `/diff` fetch and zero SSE on terminal tasks, and `Permissions-Policy` / `Cross-Origin-Opener-Policy` / `Cache-Control` response headers.
+> **Live read-only console baseline (2026-12-19):** On the maintainer homelab, `codex-task-ui-bff` runs with `TASK_UI_READ_ONLY=true` (`403 read_only_mode` on mutating routes) behind Cloudflare Access, serving `ui/dist` with zero third-party UI runtime dependencies and strict CSP (`style-src 'self'`). Current features (PRs #274, #281) include multi-repo/state/search filtering, `#task=` hash deep-linking, 5-locale UI (`en`, `zh-CN`, `zh-TW`, `ja`, `ko`), keyboard navigation, desktop split-pane (both described under [The task console](#the-task-console)), file-collapsible diff with file-jump chips and Expand/Collapse All, published PR links, read-only `RetryHandoffCard` (suppressed on `UNKNOWN`), single `/diff` fetch and zero SSE on terminal tasks, and `Permissions-Policy` / `Cross-Origin-Opener-Policy` / `Cache-Control` response headers.
 
 > **Status: frozen Controller UI integration.** Superseded by the
 > [D40 architecture](../architecture.md) and [current state](../CURRENT_STATE.md).
@@ -36,9 +36,11 @@ forwards exactly these Controller routes (`cmd/task-ui-bff/main.go:134-165`):
 Dispatch, completion, recovery and every `/internal/v1` route are not
 forwarded. The BFF limits request bodies to 1 MiB, replaces an upstream
 non-2xx body with a generic message (the status code is kept), forwards
-`Last-Event-ID` and the query string, and refuses the wildcard listen addresses
-`0.0.0.0`, `::` and `*` (a specific non-wildcard address is accepted, so keep it
-on a private interface; `validatePrivateAddress`, `cmd/task-ui-bff/main.go:88-98`).
+`Last-Event-ID` and the query string, and refuses every spelling of a wildcard
+listen address: an empty host, `0.0.0.0`, `::`, `*` and any other form that
+parses to an unspecified address
+(a specific non-wildcard address is accepted, so keep it on a private
+interface; `validatePrivateAddress` in `cmd/task-ui-bff/main.go`).
 
 ## Build and local development
 
@@ -233,20 +235,71 @@ sets no listen address: loopback comes from the BFF default `127.0.0.1:8081`.
 It is ordered after `codex-controller-v3.service`, which this repository does not
 define.
 
+## The task console
+
+The page has a list and one task. From 64em (1024 px at the default text size)
+they stand side by side; below that the page shows one of them, and the
+browser's Back returns from a task to the list. The URL hash holds the whole
+location, so a link can be shared:
+
+| Key | Meaning |
+| --- | --- |
+| `task` | the open task; an ID the console cannot read is reported, never replaced by another task |
+| `repo`, `state`, `q` | the filters; `state` is `attention`, `active` or `done` |
+| `view=new` | the new-task form; ignored unless the console is writable |
+
+**Groups.** Needs attention holds `FAILED` and `BLOCKED` tasks and any task with
+an attempt in `UNKNOWN`. A failed or blocked task counts as Finished once a task
+with its derived `-retry-N` idempotency key exists in the same repository.
+Failures created more than 7 days ago are folded, not removed. The rules are in
+`ui/src/tasks/triage.ts`.
+
+**What the list cannot know.** `GET /tasks` has no attempt state or failure
+code. The console therefore reads `GET /tasks/{id}/attempts` for the newest 12
+failed or blocked and the newest 12 running tasks, two at a time, and a running
+task again after a minute at the earliest. The line under the group says how many
+running tasks were checked: an unchecked one may have an unknown attempt.
+
+**Polling.** The list is read every 15 s and when the tab becomes visible, not
+while it is hidden. `/status` (mode, intake pause, toolchains) is retried with
+the list until it answers, then read once a minute. Until it has answered
+`read_only: false` the console shows no control that changes anything. A failed
+read keeps the data on screen and says how old it is; an expired Access session
+is reported within one poll, with a button that reloads the page.
+
+**Keyboard.** `/` searches; `j` and `k` move through the list, as do the arrow
+keys, Home and End while focus is in it; Esc clears the search. The
+single-character keys can be switched off under "About this console". That
+setting is kept in the browser's local storage. Drafts are not stored: a
+page load discards them.
+
+**Creating a task.** The result appears above the submit button. After a lost
+reply the console says that the task may exist; submitting the same text again
+reuses its idempotency key, and changed text is a new request.
+
 ## Live updates and safety
 
 The UI subscribes to the Controller event stream through the BFF. After a
 disconnect it reopens the stream with the last seen event ID as an `?after=`
 cursor (it does not rely on the browser's `Last-Event-ID`), drops an event whose
-ID equals the previous one, backs off from 250 ms doubling to 5 s, and closes on
-a terminal event (`ui/src/api/events.ts:28-74`). Event history remains
+ID equals the previous one, and backs off from 250 ms doubling to 5 s
+(`ui/src/api/events.ts`). A terminal event alone does not close the stream,
+because the history of a retried task holds the terminal events of its earlier
+attempts. The Controller ends the stream of a terminal task, and the page closes
+it when a read of the task shows that the task has ended
+(`ui/src/components/useTaskDetail.ts`). A connection that ends right after a
+terminal event is not reopened by itself: the task is read again, and the stream
+is opened again only if that read shows an active task. Event history remains
 authoritative in the Controller store.
 
 Continuation requests send an idempotency key generated per submit
-(`ui/src/App.tsx:12-14`, `ui/src/components/TaskDetail.tsx:99-110`) and the UI
-does not resubmit on its own. The returned continuation state is shown as plain
-text; this pass found no UI code that renders an `UNKNOWN` delivery specially,
-and the UI does not keep the key after the submit.
+(`ui/src/components/continuationStore.ts`) and the UI does not resubmit on its
+own. After an uncertain reply it keeps the text and its key in memory and offers
+to check the same instruction, which repeats the identical request. The form
+stays locked until the Controller's answer settles the request, and only while
+the attempt of that request is the latest one: once a later attempt exists the
+request is set aside with its own check button, and the form writes to the latest
+attempt. A page load discards all of it.
 
 Task events cannot show whether a continuation was delivered. `GET .../events`
 and the event stream carry only an event ID, type and time
@@ -261,8 +314,8 @@ original `attempt_id`, `body` and `idempotency_key`: a stored request returns it
 existing record and state (`202`) without calling the worker again, and a
 different `body` under the same key is a `409`
 (`internal/store/continuations.go:56-73,148-154`,
-`internal/api/server.go:796-798`). That needs the original key, which the UI does
-not retain, so use a client that logged it. Never use a new key to "retry": it
+`internal/api/server.go:796-798`). That needs the original key, which the UI
+retains only until the page is reloaded; after that, use a client that logged it. Never use a new key to "retry": it
 appends another message and sends again.
 
 There is no continuation settlement view or route. The attempt and release

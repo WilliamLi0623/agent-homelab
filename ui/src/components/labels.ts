@@ -47,6 +47,56 @@ export function stateCodes(kind: StateKind): string[] {
   return Object.keys(stateKeys[kind]);
 }
 
+// How a state looks: colour, border and icon follow the tone. Unknown is its
+// own tone, never a failure and never a success. A code without an entry is
+// pending: nothing is claimed about it.
+export type StateTone = "success" | "warning" | "danger" | "active" | "unknown" | "pending";
+
+const stateTones: Readonly<Record<StateKind, Readonly<Record<string, StateTone>>>> = {
+  task: {
+    DISPATCHED: "active",
+    RUNNING: "active",
+    VALIDATING: "active",
+    PUBLISHING: "active",
+    SUCCEEDED: "success",
+    FAILED: "danger",
+    BLOCKED: "warning",
+  },
+  attempt: {
+    STARTING: "active",
+    RUNNING: "active",
+    COMPLETED: "success",
+    PROVIDER_FAILED: "danger",
+    EXECUTION_FAILED: "danger",
+    VALIDATION_FAILED: "danger",
+    UNKNOWN: "unknown",
+  },
+  continuation: {
+    DELIVERED: "success",
+    REJECTED: "danger",
+    UNKNOWN: "unknown",
+  },
+};
+
+export function stateTone(kind: StateKind, code: string): StateTone {
+  return Object.hasOwn(stateTones[kind], code) ? stateTones[kind][code] : "pending";
+}
+
+export const TERMINAL_TASK_STATES: ReadonlySet<string> = new Set(["SUCCEEDED", "FAILED", "BLOCKED", "CANCELLED"]);
+export const TERMINAL_ATTEMPT_STATES: ReadonlySet<string> = new Set(["COMPLETED", "PROVIDER_FAILED", "EXECUTION_FAILED", "VALIDATION_FAILED", "CANCELLED"]);
+export const ACTIVE_TASK_STATES: ReadonlySet<string> = new Set(["RECEIVED", "PLANNED", "WAITING_FOR_CAPACITY", "QUEUED", "DISPATCHED", "RUNNING", "VALIDATING", "PUBLISHING"]);
+
+const roleKeys: Readonly<Record<string, MessageKey>> = {
+  user: "detail.role.user",
+  assistant: "detail.role.assistant",
+  system: "detail.role.system",
+};
+
+// The author of a task message. An unlisted role is shown raw.
+export function roleKey(role: string): MessageKey | undefined {
+  return Object.hasOwn(roleKeys, role) ? roleKeys[role] : undefined;
+}
+
 const failureCodeKeys: Readonly<Record<string, MessageKey>> = {
   setup_failed: "failure.code.setup_failed",
   execution_failed: "failure.code.execution_failed",
