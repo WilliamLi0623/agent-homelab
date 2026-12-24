@@ -52,6 +52,11 @@ func ParseApprovalRequest(request ServerRequest) (ApprovalRequest, error) {
 	}
 	switch request.Method {
 	case "item/commandExecution/requestApproval":
+		// availableDecisions is marked experimental upstream and is absent from the
+		// schema generated without --experimental, but the App Server also sends it to
+		// a client that did not opt in (observed with codex-cli 0.177.4); for such a
+		// client it strips additionalPermissions. Without the field a command approval
+		// is treated as unsupported.
 		var params struct {
 			Command            *string           `json:"command"`
 			CWD                *string           `json:"cwd"`
