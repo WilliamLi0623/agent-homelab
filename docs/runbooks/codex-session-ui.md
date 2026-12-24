@@ -79,8 +79,9 @@ is entered into the page.
   repeated, not changed. After a 409 do not assume that the answer was applied.
   Every command card offers Decline, which lets the turn go on, even when the App
   Server does not list that answer; the other answers appear only when it does. A
-  command that asks for additional permissions gets no card: the service rejects
-  it and the page says so. To be told of such permissions the service declares
+  command that asks for additional permissions or for access to a network host,
+  and a file change that asks for a write grant for the whole session, get no
+  card: the service rejects them and the page says so. To be told of such permissions the service declares
   the `experimentalApi` capability to the App Server.
 - **Reload.** For recovery in the same tab, `sessionStorage` holds the id of the
   running turn and, per pending request, its id, its kind and the offered

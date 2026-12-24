@@ -55,6 +55,33 @@ func TestFileChangeResponseAllowsOnlyDecisionsForThisRequest(t *testing.T) {
 	}
 }
 
+func TestFileChangeForASessionWideWriteGrantIsUnsupported(t *testing.T) {
+	for name, test := range map[string]struct {
+		grant     string
+		supported bool
+	}{
+		"absent":        {"", true},
+		"null":          {`,"grantRoot":null`, true},
+		"a directory":   {`,"grantRoot":"/src/project"`, false},
+		"empty":         {`,"grantRoot":""`, false},
+		"unknown shape": {`,"grantRoot":{"path":"/"}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			const method = "item/fileChange/requestApproval"
+			params := json.RawMessage(`{"threadId":"t","turnId":"u","itemId":"i"` + test.grant + `}`)
+			approval, err := ParseApprovalRequest(ServerRequest{ID: json.RawMessage("1"), Method: method, Params: params})
+			if test.supported != (err == nil) || (err != nil && !errors.Is(err, ErrUnsupportedApproval)) {
+				t.Fatalf("approval=%+v error=%v, want supported=%t", approval, err, test.supported)
+			}
+			for _, decision := range []string{"accept", "decline", "cancel"} {
+				if _, err := BuildApprovalResponse(method, params, decision); test.supported != (err == nil) {
+					t.Fatalf("answer %q error=%v, want allowed=%t", decision, err, test.supported)
+				}
+			}
+		})
+	}
+}
+
 func TestBuildApprovalResponseFailsClosedForPermissionGrantRequests(t *testing.T) {
 	if _, err := BuildApprovalResponse("item/permissions/requestApproval", json.RawMessage(`{"additionalPermissions":{"network":{"enabled":true}}}`), "accept"); err == nil {
 		t.Fatal("permission grants need a separately designed explicit scope and profile UI")
@@ -88,6 +115,9 @@ func TestCommandApprovalDecisionsAreTheSameWhenParsedAndAnswered(t *testing.T) {
 		{"null permissions", `"availableDecisions":["accept"],"additionalPermissions":null`, []string{"accept", "decline"}},
 		{"network permission", `"availableDecisions":["accept","cancel"],"additionalPermissions":{"network":{"enabled":true},"fileSystem":null}`, nil},
 		{"empty permissions", `"availableDecisions":["accept","cancel"],"additionalPermissions":{}`, nil},
+		{"no network context", `"availableDecisions":["accept"],"networkApprovalContext":null`, []string{"accept", "decline"}},
+		{"network context", `"availableDecisions":["accept","cancel"],"networkApprovalContext":{"host":"example.invalid","protocol":"https"}`, nil},
+		{"network context of an unknown shape", `"availableDecisions":["accept","cancel"],"networkApprovalContext":""`, nil},
 		{"permissions of an unknown shape", `"availableDecisions":["accept","cancel"],"additionalPermissions":false`, nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {

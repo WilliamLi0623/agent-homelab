@@ -39,20 +39,22 @@ type ApprovalRequest struct {
 // additionalPermissions only to one that declared experimentalApi, as Initialize
 // does; from any other client it hides the field without a trace.
 type commandApprovalParams struct {
-	Command               *string           `json:"command"`
-	CWD                   *string           `json:"cwd"`
-	Kind                  string            `json:"kind"`
-	AvailableDecisions    []json.RawMessage `json:"availableDecisions"`
-	AdditionalPermissions json.RawMessage   `json:"additionalPermissions"`
+	Command                *string           `json:"command"`
+	CWD                    *string           `json:"cwd"`
+	Kind                   string            `json:"kind"`
+	AvailableDecisions     []json.RawMessage `json:"availableDecisions"`
+	AdditionalPermissions  json.RawMessage   `json:"additionalPermissions"`
+	NetworkApprovalContext json.RawMessage   `json:"networkApprovalContext"`
 }
 
 // decisions is the one rule for what a command approval may be answered with; none
 // means that the request is unsupported. accept and cancel must be listed by the
 // server. decline refuses the command and lets the turn go on; the server accepts
 // it without listing it, so it is offered with any of the three. A request for
-// additional permissions is unsupported, because the card cannot show them.
+// additional permissions or for access to a network host is unsupported, because
+// the card cannot show what it would grant.
 func (p commandApprovalParams) decisions() []string {
-	if len(p.AdditionalPermissions) != 0 && string(p.AdditionalPermissions) != "null" {
+	if isSet(p.AdditionalPermissions) || isSet(p.NetworkApprovalContext) {
 		return nil
 	}
 	var listed []string
@@ -72,6 +74,26 @@ func (p commandApprovalParams) decisions() []string {
 		}
 	}
 	return decisions
+}
+
+// fileChangeDecisions is the same rule for a file change, which lists no decisions.
+// With grantRoot it asks for writes below a directory for the rest of the session,
+// which the card does not say.
+func fileChangeDecisions(params json.RawMessage) ([]string, error) {
+	var request struct {
+		GrantRoot json.RawMessage `json:"grantRoot"`
+	}
+	if err := json.Unmarshal(params, &request); err != nil {
+		return nil, fmt.Errorf("decode file change approval: %w", err)
+	}
+	if isSet(request.GrantRoot) {
+		return nil, nil
+	}
+	return []string{"accept", "decline", "cancel"}, nil
+}
+
+func isSet(value json.RawMessage) bool {
+	return len(value) != 0 && string(value) != "null"
 }
 
 func ParseApprovalRequest(request ServerRequest) (ApprovalRequest, error) {
@@ -114,7 +136,14 @@ func ParseApprovalRequest(request ServerRequest) (ApprovalRequest, error) {
 			return approval, ErrUnsupportedApproval
 		}
 	case "item/fileChange/requestApproval":
-		approval.Decisions = []string{"accept", "decline", "cancel"}
+		decisions, err := fileChangeDecisions(request.Params)
+		if err != nil {
+			return ApprovalRequest{}, err
+		}
+		if len(decisions) == 0 {
+			return approval, ErrUnsupportedApproval
+		}
+		approval.Decisions = decisions
 	case "item/permissions/requestApproval":
 		return approval, ErrUnsupportedApproval
 	default:
@@ -136,7 +165,11 @@ func BuildApprovalResponse(method string, params json.RawMessage, decision strin
 		}
 		allowed = slices.Contains(request.decisions(), decision)
 	case "item/fileChange/requestApproval":
-		allowed = true
+		decisions, err := fileChangeDecisions(params)
+		if err != nil {
+			return nil, err
+		}
+		allowed = slices.Contains(decisions, decision)
 	default:
 		return nil, ErrUnsupportedApproval
 	}
