@@ -467,6 +467,139 @@ class HomelabKanbanBridgeTests(unittest.TestCase):
             self.assertIn("a-2", comments[1])
             self.assertEqual(cards, 2)
 
+    def test_retry_card_of_an_earlier_attempt_does_not_hide_the_manual_hint(self):
+        first = {"id": "a-1", "model_profile": "worker", "state": "EXECUTION_FAILED"}
+        # An attempt that never left CREATED makes the retry card helper refuse.
+        second = {"id": "a-2", "model_profile": "worker", "state": "CREATED"}
+        for seen_active in (True, False):
+            with self.subTest(seen_active=seen_active), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                init_db(root / "kanban.db")
+                insert_card(root / "kanban.db", "card-1", idem="k-1")
+                sent = []
+                failed = FakeMCP([_task("t-1", "FAILED", "k-1")], {"t-1": [first]})
+                cancelled = FakeMCP([_task("t-1", "CANCELLED", "k-1")], {"t-1": [first, second]})
+                old_card = self._run(root, failed, sent)["retry_cards_created"][0]
+                if seen_active:
+                    self._run(root, FakeMCP([_task("t-1", "RUNNING", "k-1")], {}), sent)
+                    saved = json.loads((root / "state.json").read_text(encoding="utf-8"))
+                    self.assertEqual(saved["retry_cards"], {})
+                rep = self._run(root, cancelled, sent, send_fn=lambda _msg: False)
+                self.assertEqual(rep["notify_failures"], ["t-1"])
+                self.assertIn("retry card refused", rep["errors"][0]["error"])
+                self._run(root, cancelled, sent)
+                self.assertEqual(len(sent), 2)
+                self.assertIn(old_card, sent[0])
+                self.assertIn("a-2", sent[1])
+                self.assertIn("homelab-create-retry-card.py", sent[1])
+
+    def test_retry_card_of_an_earlier_attempt_is_not_shown_as_the_new_one(self):
+        first = {"id": "a-1", "model_profile": "worker", "state": "EXECUTION_FAILED"}
+        second = {"id": "a-2", "model_profile": "worker", "state": "EXECUTION_FAILED"}
+        running = FakeMCP([_task("t-1", "RUNNING", "k-1")], {})
+        for state, seen_active, first_send in (
+            ("FAILED", True, True),
+            ("CANCELLED", False, True),
+            ("FAILED", True, False),
+        ):
+            with self.subTest(state=state, first_send=first_send), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                init_db(root / "kanban.db")
+                insert_card(root / "kanban.db", "card-1", idem="k-1")
+                sent = []
+                old_card = self._run(root, FakeMCP([_task("t-1", "FAILED", "k-1")], {"t-1": [first]}), sent)[
+                    "retry_cards_created"
+                ][0]
+                conn = sqlite3.connect(str(root / "kanban.db"))
+                # The objective is free text and must not vouch for the card.
+                conn.execute(
+                    "UPDATE tasks SET status = 'done', body = body || '- prior_attempt_id: `a-2`' WHERE id = ?",
+                    (old_card,),
+                )
+                conn.commit()
+                conn.close()
+                if seen_active:
+                    self._run(root, running, sent)
+                again = FakeMCP([_task("t-1", state, "k-1")], {"t-1": [first, second]})
+                rep = self._run(root, again, sent, send_fn=lambda msg: sent.append(msg) or first_send)
+                self.assertEqual(rep["retry_cards_created"], [])
+                self.assertEqual([e["task_id"] for e in rep["errors"]], ["t-1"])
+                self.assertIn(old_card, rep["errors"][0]["error"])
+                self.assertIn("a-2", sent[1])
+                self.assertNotIn("已建重试卡", sent[1])
+                self.assertIn(f"<code>{old_card}</code> (done) 占用", sent[1])
+                saved = json.loads((root / "state.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved["retry_cards"], {})
+                rep = self._run(root, again, sent)
+                self.assertEqual(rep["errors"], [])
+                self.assertEqual(len(sent), 2 if first_send else 3)
+                if not first_send:
+                    # The holder is not kept in the state file; the hint says the helper may refuse.
+                    self.assertNotIn("已建重试卡", sent[2])
+                    self.assertIn("重试键已被占用", sent[2])
+
+    def test_retry_card_of_the_current_attempt_survives_a_failed_send(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_db(root / "kanban.db")
+            insert_card(root / "kanban.db", "card-1", idem="k-1")
+            attempts = {"t-1": [{"id": "a-1", "model_profile": "worker", "state": "EXECUTION_FAILED"}]}
+            mcp = FakeMCP([_task("t-1", "FAILED", "k-1")], attempts)
+            sent = []
+            rep = self._run(root, mcp, sent, send_fn=lambda _msg: False)
+            self.assertEqual(rep["notify_failures"], ["t-1"])
+            self.assertEqual(len(rep["retry_cards_created"]), 1)
+            saved = json.loads((root / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["retry_cards"], {"t-1": rep["retry_cards_created"][0]})
+            self.assertEqual(self._run(root, mcp, sent)["notified"], ["t-1"])
+            self.assertEqual(len(sent), 1)
+            self.assertNotIn("homelab-create-retry-card.py", sent[0])
+
+    def test_dry_run_changes_neither_state_nor_kanban_and_sends_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_db(root / "kanban.db")
+            insert_card(root / "kanban.db", "card-2", idem="k-2")
+            recorded = {"t-1": "FAILED"}
+            old = {"version": 1, "notified_states": recorded, "kanban_synced": recorded, "retry_cards": {"t-1": "retry-x"}}
+            (root / "state.json").write_text(json.dumps(old), encoding="utf-8")
+            files = [root / "state.json", root / "kanban.db"]
+            before = [f.read_bytes() for f in files]
+            failed = {"t-2": [{"id": "a-1", "model_profile": "worker", "state": "EXECUTION_FAILED"}]}
+            active, settled = _task("t-1", "RUNNING", "k-1"), _task("t-2", "FAILED", "k-2")
+            sent = []
+            for tasks in ([active], [settled], [active, settled]):
+                with self.subTest(tasks=[t["id"] for t in tasks]):
+                    rep = self._run(root, FakeMCP(tasks, failed), sent, dry_run=True)
+                    self.assertEqual(rep["notified"], ["t-2"] if settled in tasks else [])
+                    self.assertEqual(rep["errors"], [])
+                    self.assertEqual([f.read_bytes() for f in files], before)
+            self.assertEqual(sent, [])
+
+    def test_known_limit_same_outcome_of_an_unseen_attempt_is_not_reported(self):
+        """Pins a limit, not a wish: list_tasks has no field that changes with an attempt."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_db(root / "kanban.db")
+            insert_card(root / "kanban.db", "card-1", idem="k-1")
+            sent = []
+            attempts = [{"id": "a-1", "model_profile": "worker", "state": "EXECUTION_FAILED"}]
+            mcp = FakeMCP([_task("t-1", "FAILED", "k-1")], {"t-1": attempts})
+            self._run(root, mcp, sent)
+            # Attempt a-2 starts and fails between two polls: the listing is unchanged.
+            attempts.append({"id": "a-2", "model_profile": "worker", "state": "EXECUTION_FAILED"})
+            with mock.patch.object(mcp, "list_task_attempts", wraps=mcp.list_task_attempts) as listed:
+                rep = self._run(root, mcp, sent)
+            self.assertEqual((rep["notified"], rep["kanban_synced"], rep["errors"]), ([], [], []))
+            self.assertEqual(len(sent), 1)
+            # A settled task costs no request of its own on each poll.
+            listed.assert_not_called()
+            # A different outcome is visible in the listing and is reported.
+            attempts.append({"id": "a-3", "model_profile": "worker", "state": "COMPLETED"})
+            mcp.tasks = [_task("t-1", "SUCCEEDED", "k-1")]
+            self.assertEqual(self._run(root, mcp, sent)["notified"], ["t-1"])
+            self.assertIn("a-3", sent[1])
+
     def test_old_format_state_suppresses_all_historical_entries(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

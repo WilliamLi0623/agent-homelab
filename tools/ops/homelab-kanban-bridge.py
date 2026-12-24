@@ -324,6 +324,15 @@ def find_linked_kanban_card(conn: sqlite3.Connection, task: dict[str, Any]) -> s
     return None
 
 
+def _names_prior_attempt(card_body: str, attempt_id: str) -> bool:
+    # Only the first match counts: the objective further down is free text.
+    prefix = "- prior_attempt_id: "
+    for line in card_body.splitlines():
+        if line.startswith(prefix):
+            return line == f"{prefix}`{attempt_id}`"
+    return False
+
+
 def _build_kanban_comment(
     task: dict[str, Any],
     effective_state: str,
@@ -352,7 +361,7 @@ def _build_kanban_comment(
     elif effective_state == "UNKNOWN":
         lines.append("- next_step: D40 hold — DO NOT replay blindly; reconcile Controller release/outcome first")
     else:
-        lines.append("- next_step: review failure reason; linked D40 retry card will be created if within budget")
+        lines.append("- next_step: review failure reason; a linked D40 retry card is created unless this task already has one")
     return "\n".join(lines)
 
 
@@ -373,6 +382,7 @@ def sync_kanban_card(
         "retry_card_id": None,
         "retry_status": None,
         "retry_error": None,
+        "retry_key_holder": None,
     }
     if not kanban_db.exists():
         return result
@@ -473,12 +483,21 @@ def sync_kanban_card(
                 dup_conn = sqlite3.connect(str(kanban_db), timeout=10.0)
                 try:
                     row = dup_conn.execute(
-                        "SELECT id, status FROM tasks WHERE idempotency_key = ? LIMIT 1",
+                        "SELECT id, status, body FROM tasks WHERE idempotency_key = ? LIMIT 1",
                         (card["idempotency_key"],),
                     ).fetchone()
-                    if row is not None:
+                    if row is not None and _names_prior_attempt(str(row[2] or ""), card["prior_attempt_id"]):
                         result["retry_card_id"] = str(row[0])
                         result["retry_status"] = str(row[1])
+                    elif row is not None:
+                        # The retry key comes from the task, so a task gets one retry
+                        # card. A card made for an earlier attempt still holds the key.
+                        result["retry_key_holder"] = str(row[0])
+                        result["retry_status"] = str(row[1])
+                        result["retry_error"] = (
+                            f"no retry card for attempt {card['prior_attempt_id']}: "
+                            f"card {row[0]} ({row[1]}) of another attempt holds the retry key"
+                        )
                 finally:
                     dup_conn.close()
             else:
@@ -542,8 +561,15 @@ def format_telegram_message(
         lines.append(f"下一步：<code>{esc(f'codex-publish --task {task_id} --confirm --draft')}</code>")
     elif effective_state == "UNKNOWN":
         lines.append("下一步：禁止盲目重放，请先在 Controller 对账 release/reconcile。")
+    elif sync_info.get("retry_key_holder"):
+        holder = f"<code>{esc(str(sync_info['retry_key_holder']))}</code> ({esc(str(sync_info.get('retry_status')))})"
+        lines.append(f"下一步：本次执行未建重试卡，重试键已被其他执行的重试卡 {holder} 占用，请人工处理该卡。")
     elif not sync_info.get("retry_card_id"):
-        lines.append("下一步：使用 <code>homelab-create-retry-card.py</code> 创建 D40 重试卡。")
+        # Also the later message after a failed send, when a key holder is no longer known.
+        lines.append(
+            "下一步：使用 <code>homelab-create-retry-card.py</code> 创建 D40 重试卡；"
+            "若提示 duplicate idempotency_key，则重试键已被占用，请人工处理所示卡片。"
+        )
 
     msg = "\n".join(lines)
     if len(msg) > TELEGRAM_MAX_LEN:
@@ -630,8 +656,13 @@ def run_once(
         raw_state = str(task.get("state", "")).strip().upper()
         if tid and raw_state in ACTIVE_TASK_STATES:
             # A new attempt is running: its outcome must be reported even if it
-            # ends in the state already recorded for the previous attempt.
-            seen_before = [state[key].pop(tid, None) for key in ("notified_states", "kanban_synced")]
+            # ends in the state already recorded for the previous attempt, and
+            # that attempt's retry card is not the new one's.
+            # Known limit: list_tasks returns nothing that changes with every
+            # attempt, so an attempt that starts and ends between two polls (or
+            # while the bridge is stopped) in the recorded state is not noticed.
+            # Finding it would take one attempts request per settled task per poll.
+            seen_before = [state[key].pop(tid, None) for key in ("notified_states", "kanban_synced", "retry_cards")]
             if any(seen_before) and not dry_run:
                 _checkpoint_state(state_file, state)
             continue
@@ -667,6 +698,9 @@ def run_once(
                 )
                 if not dry_run:
                     state["kanban_synced"][tid] = effective_state
+                    # Replaced, not kept: a card of an earlier attempt would hide
+                    # the hint to create one by hand when the message is sent later.
+                    state["retry_cards"].pop(tid, None)
                     if sync_info.get("retry_card_id"):
                         state["retry_cards"][tid] = str(sync_info["retry_card_id"])
                     _checkpoint_state(state_file, state)
