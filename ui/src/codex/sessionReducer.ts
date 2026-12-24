@@ -30,6 +30,12 @@ export interface SessionFeed {
   turn: TurnState;
   // Whether the history read under way began after the turn became uncertain.
   readCounts: boolean;
+  // The local message that a turn in the state "unknown" is about. Older ones
+  // may still be shown as unknown after an unlock.
+  unknownEntry?: string;
+  // The turn that was known when the last message was sent. It cannot be the
+  // turn of that message, even when its start is reported again.
+  turnBeforeSend?: string;
   // The turn the recovery record is about. It outlives an unlock, because only
   // the end of the turn or a newer turn settles it.
   recordTurn?: string;
@@ -142,9 +148,14 @@ function withDelta(feed: SessionFeed, notice: Extract<SessionNotice, { type: "as
 }
 
 // A session has one turn at a time: a new one ends the approvals of the last.
+// It also answers a send that waits for its reply or whose outcome was unknown,
+// so that message is its own. After an unlock it may as well be the late start
+// of the earlier message, and then no message is settled by it.
 function turnStarted(feed: SessionFeed, turnID: string): SessionFeed {
   const sameTurn = feed.recordTurn === turnID;
   const approvals = feed.approvals.filter((pending) => pending.restored ? sameTurn : pending.approval.turnId === turnID);
+  const answersSend = !feed.mayBeStuck && turnID !== feed.turnBeforeSend;
+  const uncertain = feed.turn.kind === "unknown" ? feed.unknownEntry : undefined;
   return {
     ...feed,
     turn: feed.turn.kind === "active" && feed.turn.turnID === turnID ? feed.turn : { kind: "active", turnID },
@@ -152,7 +163,7 @@ function turnStarted(feed: SessionFeed, turnID: string): SessionFeed {
     approvals,
     ...(approvals.length < feed.approvals.length && withNotice(feed, { key: "session.approval.turnEnded" })),
     mayBeStuck: false,
-    entries: feed.entries.map((entry) => entry.state === "sending" ? { ...entry, turnID, state: "sent" as const } : entry),
+    entries: feed.entries.map((entry) => answersSend && (entry.state === "sending" || entry.id === uncertain) ? { ...entry, turnID, state: "sent" as const } : entry),
     activity: withActivity(feed, { id: `start-${turnID}`, label: { key: "session.activity.turnStarted" } }),
   };
 }
@@ -245,7 +256,7 @@ function reduceFeed(feed: SessionFeed, action: FeedAction): SessionFeed {
     case "history/failed": return { ...feed, history: "failed", historyError: action.error, readCounts: false };
     case "draft": return { ...feed, draft: action.text };
     case "send/started": return {
-      ...feed, draft: "", refused: undefined, turn: { kind: "sending" }, readCounts: false,
+      ...feed, draft: "", refused: undefined, turn: { kind: "sending" }, turnBeforeSend: feed.recordTurn, readCounts: false,
       entries: [...feed.entries, { id: action.localID, role: "user" as const, body: action.text, state: "sending" as const }].slice(-MAX_ENTRIES),
     };
     case "send/accepted": {
@@ -268,9 +279,12 @@ function reduceFeed(feed: SessionFeed, action: FeedAction): SessionFeed {
       refused: action.messageKey,
     };
     case "send/unknown":
-      // turn/started came first: the outcome is known after all.
-      if (feed.turn.kind !== "sending") return feed;
-      return { ...feed, turn: { kind: "unknown", reloaded: false }, readCounts: false, entries: updateEntry(feed, action.localID, { state: "unknown" }) };
+      // A turn started first. The outcome is known if the message got that turn.
+      if (feed.turn.kind !== "sending") {
+        const waiting = feed.entries.some(({ id, state }) => id === action.localID && state === "sending");
+        return waiting ? { ...feed, entries: updateEntry(feed, action.localID, { state: "unknown" }) } : feed;
+      }
+      return { ...feed, turn: { kind: "unknown", reloaded: false }, unknownEntry: action.localID, readCounts: false, entries: updateEntry(feed, action.localID, { state: "unknown" }) };
     case "unlock":
       if ((feed.turn.kind !== "unknown" && feed.turn.kind !== "recovered") || !feed.turn.reloaded) return feed;
       return { ...feed, turn: { kind: "idle" }, mayBeStuck: feed.turn.kind === "unknown" };

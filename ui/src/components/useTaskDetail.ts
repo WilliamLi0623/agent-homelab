@@ -8,7 +8,7 @@ import { useAnnounce } from "../ui/Announcer";
 import { asUIError, errorCode, isUncertain, type UIErrorLike } from "../ui/errors";
 import type { Region } from "../ui/region";
 import {
-  continuationIntentFor, dropParkedContinuation, isParked, isUnconfirmed, markAnswered, parkReplacedContinuation, pendingContinuationFor, savePendingContinuation, settleDeliveredContinuation,
+  closeRequest, continuationIntentFor, dropParkedContinuation, isParked, isUnconfirmed, markSettled, openRequest, parkReplacedContinuation, pendingContinuationFor, savePendingContinuation, settleDeliveredContinuation,
   subscribeToContinuations, type ContinuationIntent,
 } from "./continuationStore";
 import { TERMINAL_TASK_STATES } from "./labels";
@@ -119,6 +119,8 @@ export function useTaskDetail(props: Props) {
   // Set only while the stream is open or reconnecting.
   const subscription = useRef<{ close(): void } | undefined>(undefined);
   const streamFailed = useRef(false);
+  // The operator asked for a stream that no event read has confirmed yet.
+  const reopening = useRef(false);
   // The final event for which an active-looking task was already read again.
   const recheckedFinalEventID = useRef<string | undefined>(undefined);
   // The stream was closed on a terminal task whose final event is not yet seen.
@@ -260,6 +262,14 @@ export function useTaskDetail(props: Props) {
         // Events that the stream added while a full list was on its way stay.
         showEvents(after ? mergeEvents(eventList.current, list) : mergeEvents(list, eventList.current.slice(knownBefore)));
         eventsLoaded.current = true;
+        // The stream was reopened after a cursor that is refused, so it fails or
+        // has failed for that reason. The new list has a cursor to open it with.
+        if (full && reopening.current) {
+          subscription.current?.close();
+          subscription.current = undefined;
+          streamFailed.current = false;
+        }
+        reopening.current = false;
         setMalformedEvent(false);
         clearTimeout(eventsTimer.current);
         eventsTimer.current = undefined;
@@ -268,6 +278,9 @@ export function useTaskDetail(props: Props) {
       if (!mounted.current || generation <= generations.current.events.shown) return;
       const error = asUIError(cause, "error.controller.unavailable");
       if (after && error.status === 400) return void readEvents(true);
+      // No word about the cursor: a later failure of the stream is then not
+      // known to come from it, and waits for the operator.
+      if (after && generation === generations.current.events.next) reopening.current = false;
       setEvents((current) => failure(current, error));
       reportSection(error);
       // The stream of an active task waits for this list.
@@ -422,8 +435,13 @@ export function useTaskDetail(props: Props) {
     }, undefined, cursor());
   }
 
-  function reconnect() {
+  function allowStream() {
     streamFailed.current = false;
+    reopening.current = true;
+  }
+
+  function reconnect() {
+    allowStream();
     if (shownCore.current) followStream(shownCore.current.task);
     catchUp();
   }
@@ -515,14 +533,18 @@ export function useTaskDetail(props: Props) {
 
   function refused(error: UIErrorLike): ActionResult {
     if (error.errorClass === "intake-paused" || error.errorClass === "read-only") handlers.current.onModeChanged?.();
-    if (error.errorClass === "conflict") catchUp();
+    // No read settles a lost retry or start while another request is under way.
+    if (error.errorClass === "conflict" || readOpenRequest(taskID)) catchUp();
     return refusal(error);
   }
 
-  function waitForReadBack(request: OpenRequest) {
+  // `retryable` as for readBack: only then does a read that starts now decide.
+  function waitForReadBack(request: OpenRequest, retryable: boolean) {
     clearTimeout(readBackTimer.current);
     const wait = request.failedAt + READ_BACK_MS - Date.now();
     if (wait > 0) readBackTimer.current = setTimeout(() => void readCore(), wait);
+    // The read that has just returned had started too early.
+    else if (retryable) void readCore();
   }
 
   // Every read of the task also settles what is still open: a lost retry or
@@ -532,10 +554,11 @@ export function useTaskDetail(props: Props) {
     if (busyAction.current) return;
     const ended = TERMINAL_TASK_STATES.has(task.state);
     const request = readOpenRequest(taskID);
-    const answer = request && readBack(request, attempts, startedAt, RETRYABLE_TASK_STATES.has(task.state) || (!ended && attempts.length === 0));
+    const retryable = RETRYABLE_TASK_STATES.has(task.state) || (!ended && attempts.length === 0);
+    const answer = request && readBack(request, attempts, startedAt, retryable);
     if (request && answer?.kind === "wait") {
       setOpen(request);
-      waitForReadBack(request);
+      waitForReadBack(request, retryable);
     } else {
       if (request) clearOpenRequest(taskID);
       setOpen(undefined);
@@ -548,8 +571,18 @@ export function useTaskDetail(props: Props) {
       setCancellation(undefined);
       if (task.state !== "CANCELLED") setResult({ tone: "info", message: { key: "detail.cancel.endedOtherwise", params: { state: task.state } }, code: record.attemptID });
     } else {
-      setCancellation(record);
+      setCancellation(record && nameAttempt(record, attempts));
     }
+  }
+
+  // A cancellation sent before an attempt existed can be accepted for the first
+  // one, whose number only a later read tells.
+  function nameAttempt(record: CancelRecord, attempts: readonly TaskAttempt[]): CancelRecord {
+    const attempt = attempts.find((item) => item.id === record.attemptID);
+    if (!attempt || record.attemptNumber !== undefined) return record;
+    const named = { ...record, attemptNumber: attempt.number };
+    writeCancelRecord(taskID, named);
+    return named;
   }
 
   // These two requests carry no idempotency key. The hold is stored before the
@@ -567,7 +600,7 @@ export function useTaskDetail(props: Props) {
       finish();
       if (!mounted.current) return;
       setResult({ tone: "info", message: kind === "retry" ? { key: "detail.retryCreated" } : { key: "detail.attemptCreated", params: { number: reply.attempt.number } } });
-      streamFailed.current = false;
+      allowStream();
       showMutation(reply.task, reply.attempt);
       catchUp();
     } catch (cause: unknown) {
@@ -583,7 +616,7 @@ export function useTaskDetail(props: Props) {
       if (!mounted.current) return;
       setOpen(lost);
       signal("open");
-      waitForReadBack(lost);
+      waitForReadBack(lost, true);
       catchUp();
     }
   }
@@ -595,7 +628,7 @@ export function useTaskDetail(props: Props) {
     setResult(undefined);
     try {
       const reply = await cancelTask(intent.taskID, intent.expectedAttemptID, intent.idempotencyKey);
-      if (reply.pending) writeCancelRecord(taskID, { ...record, state: "pending" });
+      if (reply.pending) writeCancelRecord(taskID, { ...record, attemptID: reply.cancellation.attempt_id ?? record.attemptID, state: "pending" });
       else clearCancelRecord(taskID);
       finish();
       if (!mounted.current) return;
@@ -660,18 +693,19 @@ export function useTaskDetail(props: Props) {
     const attempt = latestOf(shownCore.current?.attempts ?? []);
     const entry = pendingContinuationFor(taskID);
     const body = entry?.draft.trim() ?? "";
-    if (isUnconfirmed(entry?.intent)) void requestContinuation(entry.intent, "continue", true);
-    else if (attempt && body) void requestContinuation(continuationIntentFor(entry?.intent, taskID, attempt.id, body), "continue", false);
+    if (isUnconfirmed(entry?.intent)) void requestContinuation(entry.intent, "continue");
+    else if (attempt && body) void requestContinuation(continuationIntentFor(entry?.intent, taskID, attempt.id, body), "continue");
   }
 
   function checkParked(intent: ContinuationIntent) {
-    if (isParked(intent)) void requestContinuation(intent, "check", true);
+    if (isParked(intent)) void requestContinuation(intent, "check");
   }
 
   // Sends one request for this very intent. A repetition of an unconfirmed one
   // is how the Controller's record of it is read.
-  async function requestContinuation(intent: ContinuationIntent, action: "continue" | "check", repeated: boolean) {
+  async function requestContinuation(intent: ContinuationIntent, action: "continue" | "check") {
     if (!begin(action)) return;
+    const request = openRequest(intent);
     if (action === "continue") savePendingContinuation(taskID, { intent });
     (action === "continue" ? setContinuationResult : setParkedResult)(undefined);
     const number = attemptNumber(intent);
@@ -685,11 +719,13 @@ export function useTaskDetail(props: Props) {
     // A later attempt may have appeared while the request was under way.
     const aside = action === "check" || isParked(intent);
     const stored = aside ? isParked(intent) : pendingContinuationFor(taskID)?.intent === intent;
-    const settled = reply.error ? settlesRequest(reply.error, repeated || aside) : reply.state === "REJECTED" || (reply.state === "PENDING" && !aside);
+    // PENDING is no end: that delivery can still become any other state.
+    if (reply.error && !isUncertain(reply.error)) closeRequest(intent, request);
+    const settled = reply.error ? settlesRequest(reply.error, aside || isUnconfirmed(intent)) : reply.state === "REJECTED";
     if (reply.state === "DELIVERED") settleDeliveredContinuation(taskID, intent);
     // A refusal that nobody sees leaves the request to the next check.
     else if (settled && aside && mounted.current) dropParkedContinuation(intent);
-    if (!aside && (settled || reply.state === "DELIVERED")) markAnswered(intent);
+    if (!aside && (settled || reply.state === "DELIVERED")) markSettled(intent);
     // Gone from the store: the same request, sent by an earlier panel, was
     // answered as delivered meanwhile. A lesser answer adds nothing to that.
     if (!mounted.current || (!stored && reply.state !== "DELIVERED")) return;

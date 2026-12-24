@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useReducer, useRef, useState, type MouseEvent } from "react";
 import { createSession, SessionUIError } from "./api";
 import { ApprovalDock, decisionLabel } from "./ApprovalDock";
 import { Composer, type ComposerHandle } from "./Composer";
@@ -24,13 +24,6 @@ import { Notice } from "../ui/Notice";
 import { paneHistory } from "../ui/paneHistory";
 import { RegionState } from "../ui/RegionState";
 import { useWide } from "../ui/useMediaQuery";
-
-// Errors are kept as messages (keys), so they follow a language change.
-export function errorText(error: unknown, outcomeMayBeUnknown = false): Message {
-  if (outcomeMayBeUnknown && error instanceof SessionUIError && error.status >= 500) return { key: "error.session.unknownOutcome" };
-  if (error instanceof SessionUIError) return { key: error.messageKey };
-  return { key: "error.session.generic" };
-}
 
 export default function SessionApp() {
   return <I18nProvider titleKey="session.documentTitle"><AnnouncerProvider><SessionPage /></AnnouncerProvider></I18nProvider>;
@@ -60,6 +53,7 @@ function SessionPage() {
   const waitingCount = waiting.reduce((sum, [, item]) => sum + item.approvals.length, 0);
   usePageTitle(waitingCount ? { key: "session.documentTitle.approval", params: { count: waitingCount } } : undefined);
 
+  const main = useRef<HTMLElement>(null);
   const sidebar = useRef<HTMLElement>(null);
   const workspace = useRef<HTMLElement>(null);
   const composer = useRef<ComposerHandle>(null);
@@ -82,6 +76,12 @@ function SessionPage() {
   function openSession(id: string, heading = false) {
     if (baseline && !baseline.has(id)) setBaseline(new Set([...baseline, id]));
     go({ session: id }, heading);
+  }
+  // While a pane loads or its list failed it has no heading.
+  function skipToContent(event: MouseEvent) {
+    event.preventDefault();
+    const shownPane = pane !== "list" || wide ? workspace : sidebar;
+    (shownPane.current?.querySelector<HTMLElement>("[data-pane-heading], h1") ?? main.current)?.focus();
   }
   const openNew = () => go({ ...route, view: "new" }, true);
   function toList() {
@@ -186,14 +186,14 @@ function SessionPage() {
 
   return (
     <div className="session-app">
-      <a className="skip-link" href="#main-content" onClick={(event) => { event.preventDefault(); (pane !== "list" || wide ? workspace : sidebar).current?.querySelector<HTMLElement>("[data-pane-heading], h1")?.focus(); }}>{t("common.skipToContent")}</a>
+      <a className="skip-link" href="#main-content" onClick={skipToContent}>{t("common.skipToContent")}</a>
       {wide && <header className="session-topbar">
         <span className="session-brand"><span className="brand-mark" aria-hidden="true" />{t("session.brand")}</span>
         <span className="session-topbar__scope">{t("session.localOnly")}</span>
         <LanguageSwitcher />
       </header>}
       <HealthBar health={health} page="sessions" onRetry={refresh} />
-      <main id="main-content" className="session-layout">
+      <main ref={main} id="main-content" className="session-layout" tabIndex={-1}>
         <aside ref={sidebar} className="session-sidebar" aria-label={t("session.sidebar.label")} hidden={!wide && pane !== "list"}>
           <SessionList region={sessions} feeds={state.feeds} followed={feeds.followed} selectedID={pane === "session" ? route.session : undefined} markedNew={markedNew} wide={wide} tools={!wide && <LanguageSwitcher />} onOpen={openSession} onNew={openNew} onRetry={refresh} />
           {!wide && elsewhereBar}

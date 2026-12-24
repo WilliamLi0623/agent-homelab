@@ -130,7 +130,7 @@ describe("task event subscription", () => {
     expect(statuses).toEqual(["connecting", "failed"]);
   });
 
-  it("resets reconnect delay on open and tracks stream status transitions", () => {
+  it("resets the reconnect delay after a connection that lasted and tracks stream status transitions", () => {
     vi.useFakeTimers();
     const first = new FakeSource("/ui/api/tasks/task-1/events/stream");
     const second = new FakeSource("/ui/api/tasks/task-1/events/stream?after=event-1");
@@ -147,10 +147,38 @@ describe("task event subscription", () => {
     expect(second.url).toBe("/ui/api/tasks/task-1/events/stream?after=event-1");
 
     second.onopen?.();
+    vi.advanceTimersByTime(5_000);
     second.onerror?.();
-    // Backoff reset to 250ms because second opened cleanly.
+    // Back to 250 ms, because the second connection lasted.
     vi.advanceTimersByTime(250);
     expect(factory).toHaveBeenCalledTimes(3);
     expect(statuses).toEqual(["connecting", "live", "reconnecting", "connecting", "live", "reconnecting", "connecting"]);
+  });
+
+  it("backs off when every connection opens and is closed at once without an event", () => {
+    vi.useFakeTimers();
+    const factory = vi.fn((url: string) => new FakeSource(url));
+    subscribeToTaskEvents("task-1", { onEvent: vi.fn() }, factory);
+    for (const delay of [250, 500, 1_000, 2_000, 4_000, 5_000, 5_000]) {
+      const count = factory.mock.calls.length;
+      const source = factory.mock.results[count - 1].value as FakeSource;
+      source.onopen?.();
+      source.onerror?.();
+      vi.advanceTimersByTime(delay - 1);
+      expect(factory).toHaveBeenCalledTimes(count);
+      vi.advanceTimersByTime(1);
+      expect(factory).toHaveBeenCalledTimes(count + 1);
+    }
+  });
+
+  it("ends without reconnecting when the connection closes after a legacy closure", () => {
+    vi.useFakeTimers();
+    const source = new FakeSource("stream");
+    const factory = vi.fn(() => source);
+    subscribeToTaskEvents("task-1", { onEvent: vi.fn() }, factory);
+    source.emit("task.legacy_closed", JSON.stringify({ id: "e1", type: "task.legacy_closed", created_at: "now" }));
+    source.onerror?.();
+    vi.advanceTimersByTime(10_000);
+    expect(factory).toHaveBeenCalledTimes(1);
   });
 });

@@ -318,7 +318,6 @@ export const zhCN = {
   "error.session.notFound": "此本地会话已不可用。",
   "error.session.conflict": "该批准请求已不再待处理，或不受支持。",
   "error.session.unavailable": "本地 Codex 会话服务不可用。",
-  "error.session.unknownOutcome": "请求结果可能未知。请求未被重试；再次发送前请先检查此会话。",
   "error.session.generic": "无法完成本地会话请求。",
   "error.session.stream": "会话流报告了错误：{detail}",
   "error.session.invalidCwd": "工作目录必须是现有文件夹的完整路径。",

@@ -24,6 +24,9 @@ export interface TaskEventHandlers {
   onStatus?(status: StreamStatus): void;
 }
 
+const FIRST_DELAY_MS = 250;
+const LONGEST_DELAY_MS = 5_000;
+
 // A fixed code, translated by the view; no sentence is built here.
 export const MALFORMED_EVENT = "malformed_event";
 
@@ -34,6 +37,7 @@ const terminalEvents = new Set([
   "task.failed",
   "task.blocked",
   "task.cancelled",
+  "task.legacy_closed",
   "task.SUCCEEDED",
   "task.FAILED",
   "task.BLOCKED",
@@ -79,7 +83,8 @@ export function subscribeToTaskEvents(taskID: string, handlers: TaskEventHandler
   let lastWasTerminal = false;
   let closed = false;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
-  let reconnectDelay = 250;
+  let reconnectDelay = FIRST_DELAY_MS;
+  let openedAt: number | undefined;
   let source: EventSourceLike | undefined;
 
   function handle(raw: EventPayload) {
@@ -99,6 +104,7 @@ export function subscribeToTaskEvents(taskID: string, handlers: TaskEventHandler
     const nextID = event.id || raw.lastEventId || "";
     if (nextID && nextID === cursor) return;
     if (nextID) cursor = nextID;
+    reconnectDelay = FIRST_DELAY_MS;
     lastWasTerminal = terminalEvents.has(event.type);
     handlers.onEvent(event);
     if (lastWasTerminal) handlers.onTerminal?.(event);
@@ -117,7 +123,7 @@ export function subscribeToTaskEvents(taskID: string, handlers: TaskEventHandler
     source = factory(`/ui/api/tasks/${encodeURIComponent(taskID)}/events/stream${suffix}`);
     source.onopen = () => {
       if (closed) return;
-      reconnectDelay = 250;
+      openedAt = Date.now();
       handlers.onStatus?.("live");
     };
     source.onerror = () => {
@@ -128,10 +134,15 @@ export function subscribeToTaskEvents(taskID: string, handlers: TaskEventHandler
         return;
       }
       source?.close();
+      // The Controller also closes the stream of a task that has ended behind
+      // some later event. Opening alone is therefore no reason to hurry: only an
+      // event, or a connection that lasted, starts the delay anew.
+      if (openedAt !== undefined && Date.now() - openedAt >= LONGEST_DELAY_MS) reconnectDelay = FIRST_DELAY_MS;
+      openedAt = undefined;
       handlers.onStatus?.("reconnecting");
       reconnectTimer = setTimeout(() => {
         reconnectTimer = undefined;
-        reconnectDelay = Math.min(reconnectDelay * 2, 5000);
+        reconnectDelay = Math.min(reconnectDelay * 2, LONGEST_DELAY_MS);
         connect();
       }, reconnectDelay);
     };

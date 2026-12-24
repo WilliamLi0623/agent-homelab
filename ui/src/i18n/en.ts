@@ -340,7 +340,6 @@ export const en = {
   "error.session.notFound": "This local session is no longer available.",
   "error.session.conflict": "That approval is no longer pending or is not supported.",
   "error.session.unavailable": "The local Codex session service is unavailable.",
-  "error.session.unknownOutcome": "The request outcome may be unknown. It was not retried; check this session before sending it again.",
   "error.session.generic": "The local session request could not be completed.",
   "error.session.stream": "The session stream reported an error: {detail}",
   "error.session.invalidCwd": "The working directory must be the full path of an existing folder.",

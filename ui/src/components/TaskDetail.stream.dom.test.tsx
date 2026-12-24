@@ -250,6 +250,106 @@ describe("live stream of a retried task", () => {
     expect(sources().map((source) => source.url)[1]).toBe(`${path}/events/stream?after=e2`);
   });
 
+  it.each(["before", "after"])("reconnects with one click when the old cursor is refused, also when the stream says so %s the list", async (order) => {
+    await show("RUNNING", [attempt(1, "RUNNING")], [event("e1", "task.received")]);
+    act(() => sources()[0].emit("controller.error", event("", "controller.error")));
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    await flush();
+    const refuse = () => act(() => { if (!sources()[1].closed) sources()[1].emit("controller.error", event("", "controller.error")); });
+    if (order === "before") refuse();
+    queue.reply("GET", `${path}/events?after=e1`, { error: "event cursor not found" }, 400);
+    await flush();
+    await replyCore("RUNNING", [attempt(1, "RUNNING")]);
+    queue.reply("GET", `${path}/events`, { events: [event("f1", "task.received")] });
+    await flush();
+    if (order === "after") refuse();
+    expect(sources().at(-1)!.url).toBe(`${path}/events/stream?after=f1`);
+    expect(sources().filter((source) => !source.closed)).toHaveLength(1);
+    expect(badge()).not.toContain("failed");
+    // A failure of the new stream still waits for the operator.
+    act(() => sources().at(-1)!.emit("controller.error", event("", "controller.error")));
+    await advance(60_000);
+    expect(sources()).toHaveLength(3);
+    expect(badge()).toContain("failed");
+  });
+
+  describe("a full event list that replaces a refused cursor", () => {
+    const panel = (refreshToken: number) => <TaskDetail taskID={base.id} refreshToken={refreshToken} onTaskChanged={() => undefined} />;
+    const fail = () => act(() => sources().at(-1)!.emit("controller.error", event("", "controller.error")));
+
+    async function showFailed() {
+      const view = render(panel(1));
+      await flush();
+      await replyDetail("RUNNING", [attempt(1, "RUNNING")], [event("e1", "task.received")]);
+      fail();
+      return view;
+    }
+    async function refuseCursor(after: string) {
+      queue.reply("GET", `${path}/events?after=${after}`, { error: "event cursor not found" }, 400);
+      await flush();
+      queue.reply("GET", `${path}/messages`, { messages: [] });
+      await replyCore("RUNNING", [attempt(1, "RUNNING")]);
+      queue.reply("GET", `${path}/events`, { events: [event("f1", "task.received")] });
+      await flush();
+    }
+
+    it("leaves a failed stream closed when nobody asked for a new one", async () => {
+      const view = await showFailed();
+      view.rerender(panel(2));
+      await flush();
+      await refuseCursor("e1");
+      expect(sources()).toHaveLength(1);
+      expect(badge()).toContain("failed");
+    });
+
+    // The read that follows Reconnect ends what the click asked for; the new
+    // stream fails later, for a reason of its own.
+    it.each([["succeeded", 200, { events: [] }], ["failed", 503, { error: "down" }]])("leaves a stream closed that failed after the read of Reconnect had %s", async (_name, status, body) => {
+      const view = await showFailed();
+      fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+      await flush();
+      queue.reply("GET", `${path}/events?after=e1`, body, status);
+      queue.reply("GET", `${path}/messages`, { messages: [] });
+      await replyCore("RUNNING", [attempt(1, "RUNNING")]);
+      act(() => sources()[1].open());
+      fail();
+      view.rerender(panel(2));
+      await flush();
+      await refuseCursor("e1");
+      expect(sources()).toHaveLength(2);
+      expect(badge()).toContain("failed");
+    });
+
+    it("still reopens the stream when only the first download of that list fails", async () => {
+      const view = await showFailed();
+      fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+      await flush();
+      fail();
+      queue.reply("GET", `${path}/events?after=e1`, { error: "event cursor not found" }, 400);
+      queue.reply("GET", `${path}/messages`, { messages: [] });
+      await replyCore("RUNNING", [attempt(1, "RUNNING")]);
+      queue.reply("GET", `${path}/events`, { error: "down" }, 503);
+      await flush();
+      view.rerender(panel(2));
+      await flush();
+      await refuseCursor("e1");
+      expect(sources().at(-1)!.url).toBe(`${path}/events/stream?after=f1`);
+    });
+
+    it("reopens the stream of a confirmed retry", async () => {
+      await show("FAILED", [attempt(1, "EXECUTION_FAILED")], failedHistory);
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      await flush();
+      queue.reply("POST", `${path}/retry`, { task: { ...base, state: "PLANNED" } }, 201);
+      await flush();
+      expect(sources().map((source) => source.url)).toEqual([`${path}/events/stream?after=e2`]);
+      fail();
+      await refuseCursor("e2");
+      expect(sources().at(-1)!.url).toBe(`${path}/events/stream?after=f1`);
+      expect(sources().at(-1)!.closed).toBe(false);
+    });
+  });
+
   it("reports an expired session while the stream keeps reconnecting", async () => {
     await show("RUNNING", [attempt(1, "RUNNING")], [event("e1", "task.received")]);
     for (let i = 0; i < 3; i++) {
@@ -390,6 +490,21 @@ describe("what is read when", () => {
     await advance(16_000);
     turn("visible");
     expect(requested(before)).toHaveLength(4);
+    visibility.mockRestore();
+  });
+
+  // Unlike the list poll, which only a visible page needs: an open task is
+  // followed in a hidden tab too (its stream stays open and the title shows its
+  // state), and a sign-in from another tab must end the "expired" state.
+  it.each([["a hidden tab", 503, "down"], ["an expired sign-in", 401, "access_session_required"]])("repeats a failed read of an active task with %s", async (_name, status, error) => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue(status === 503 ? "hidden" : "visible");
+    render(<TaskDetail taskID={base.id} onTaskChanged={() => undefined} />);
+    await flush();
+    queue.reply("GET", path, { error }, status);
+    await flush();
+    const before = queue.requests.length;
+    await advance(5_000);
+    expect(requested(before)).toContain("GET ");
     visibility.mockRestore();
   });
 

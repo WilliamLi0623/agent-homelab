@@ -113,6 +113,21 @@ describe("a narrow page", () => {
     expect(document.activeElement).toBe(row("c"));
   });
 
+  it.each([["", ""], ["#state=attention", "attention"]])("goes back to the list when the page was entered through a plain anchor (filter %s)", async (hash, filter) => {
+    await open({ hash: "#main-content" });
+    if (filter) fireEvent.click(document.querySelector<HTMLElement>(`[data-state="${filter}"]`) ?? screen.getByRole("button", { name: /^Needs attention/ }));
+    await flush();
+    fireEvent.click(row("b"));
+    await flush();
+    act(() => window.history.back());
+    await waitFor(() => expect(listPane().hidden).toBe(false));
+    expect(window.location.hash).toBe(hash);
+    expect(document.activeElement).toBe(row("b"));
+    act(() => window.history.forward());
+    await waitFor(() => expect(listPane().hidden).toBe(true));
+    expect(heading()?.textContent).toBe("Objective b");
+  });
+
   it("stays on the site when a deep link goes back, and focuses the list heading", async () => {
     await open({ hash: "#task=b&repo=owner%2Falpha" });
     const entries = window.history.length;

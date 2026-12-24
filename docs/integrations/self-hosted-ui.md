@@ -282,8 +282,14 @@ reuses its idempotency key, and changed text is a new request.
 The UI subscribes to the Controller event stream through the BFF. After a
 disconnect it reopens the stream with the last seen event ID as an `?after=`
 cursor (it does not rely on the browser's `Last-Event-ID`), drops an event whose
-ID equals the previous one, backs off from 250 ms doubling to 5 s, and closes on
-a terminal event (`ui/src/api/events.ts:28-74`). Event history remains
+ID equals the previous one, and backs off from 250 ms doubling to 5 s
+(`ui/src/api/events.ts`). A terminal event alone does not close the stream,
+because the history of a retried task holds the terminal events of its earlier
+attempts. The Controller ends the stream of a terminal task, and the page closes
+it when a read of the task shows that the task has ended
+(`ui/src/components/useTaskDetail.ts`). A connection that ends right after a
+terminal event is not reopened by itself: the task is read again, and the stream
+is opened again only if that read shows an active task. Event history remains
 authoritative in the Controller store.
 
 Continuation requests send an idempotency key generated per submit

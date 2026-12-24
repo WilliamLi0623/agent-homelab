@@ -76,6 +76,36 @@ describe("page location", () => {
     expect(window.location.hash).toBe("#session=missing");
   });
 
+  it.each([
+    ["the page loads", true, undefined],
+    ["the list failed to load", true, 503],
+    ["a linked session loads on a narrow page", false, undefined],
+  ])("skips to the main element while %s and no pane has a heading", async (_name, wide, status) => {
+    stubMatchMedia(wide);
+    window.history.replaceState(null, "", "#session=thread-a");
+    render(<SessionApp />);
+    if (status) queue.reply("GET", "/api/sessions", {}, status);
+    await flush();
+    const link = screen.getByRole("link", { name: "Skip to main content" });
+    link.focus();
+    fireEvent.click(link);
+    expect(document.activeElement).toBe(screen.getByRole("main"));
+    expect(window.location.hash).toBe("#session=thread-a");
+  });
+
+  it("skips to the heading of the pane when it has one", async () => {
+    await show();
+    fireEvent.click(screen.getByRole("link", { name: "Skip to main content" }));
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "thread-a" }));
+  });
+
+  it("skips to the heading of the list on a narrow page that shows it", async () => {
+    stubMatchMedia(false);
+    await show();
+    fireEvent.click(screen.getByRole("link", { name: "Skip to main content" }));
+    expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1 }));
+  });
+
   it("shows one pane on a narrow page, and returns to the row that was opened", async () => {
     stubMatchMedia(false);
     await show();
@@ -191,6 +221,40 @@ describe("approvals", () => {
     await wait(600);
     fireEvent.click(button("Dismiss"));
     expect(screen.queryByText(/do not assume it was applied/)).toBeNull();
+  });
+
+  it("says once that the session is gone when an answer gets 404", async () => {
+    await show();
+    ask("thread-a");
+    await wait(6_000);
+    button("Decline").focus();
+    fireEvent.click(button("Decline"));
+    queue.reply("POST", "/api/approvals", {}, 404);
+    await flush();
+    const gone = "This local session is no longer available.";
+    expect(screen.getAllByText(gone, { selector: ".notice__text" })).toHaveLength(1);
+    expect(live("polite")).toEqual([gone]);
+    expect(screen.queryByText(COMMAND)).toBeNull();
+    expect(document.activeElement).toBe(composer());
+  });
+
+  it.each([
+    [400, "The request could not be completed."],
+    [401, "The local session UI authorization expired. Reload this page."],
+    [403, "The local session UI authorization expired. Reload this page."],
+    [413, "The request is too large to send."],
+  ])("lets a first answer that got %i be given again, and says so once", async (status, text) => {
+    await show();
+    ask("thread-a");
+    await wait(600);
+    fireEvent.click(button("Allow once"));
+    queue.reply("POST", "/api/approvals", {}, status);
+    await flush();
+    expect([...document.querySelectorAll(".notice__text")].map((node) => node.textContent)).toEqual([text]);
+    expect(screen.getByText(COMMAND)).toBeTruthy();
+    await wait(600);
+    fireEvent.click(button("Decline"));
+    expect(posts("/api/approvals").map(({ body }) => JSON.parse(body!).decision)).toEqual(["accept", "decline"]);
   });
 
   it("announces a notice that comes from the stream, once, and names no approval beside it", async () => {
@@ -650,6 +714,22 @@ describe("composer", () => {
     expect(posts("/api/sessions/thread-a/turns")).toHaveLength(2);
   });
 
+  it("sends no empty text from the question about an unknown route, and asks again", async () => {
+    await show([summary("thread-a", { mode: "" })]);
+    type(composer(), "hello");
+    fireEvent.click(button("Send"));
+    type(composer(), "  ");
+    fireEvent.click(button("Send on the unknown route"));
+    expect(posts("/api/sessions/thread-a/turns")).toHaveLength(0);
+    expect(document.activeElement).toBe(composer());
+    // Nothing was sent, so the route is not accepted either.
+    type(composer(), "hello again");
+    fireEvent.click(button("Send"));
+    expect(posts("/api/sessions/thread-a/turns")).toHaveLength(0);
+    fireEvent.click(button("Send on the unknown route"));
+    expect(posts("/api/sessions/thread-a/turns").map(({ body }) => JSON.parse(body!).text)).toEqual(["hello again"]);
+  });
+
   it("keeps the text of a session that is gone, without a way to send it", async () => {
     await show();
     type(composer(), "keep me");
@@ -718,6 +798,44 @@ describe("conversation", () => {
     await flush();
     expect(button("Interrupt")).toBeTruthy();
     expect(log.scrollTop).toBe(100);
+  });
+
+  it("offers newer messages for new text only, not for a new state of a message", async () => {
+    await show();
+    const log = screen.getByRole("log");
+    Object.defineProperty(log, "scrollHeight", { configurable: true, value: 1_000 });
+    Object.defineProperty(log, "clientHeight", { configurable: true, value: 200 });
+    const newer = () => screen.queryByRole("button", { name: "Newer messages" });
+    type(composer(), "hello");
+    fireEvent.click(button("Send"));
+    await flush();
+    log.scrollTop = 100;
+    fireEvent.scroll(log);
+    queue.reply("POST", "/api/sessions/thread-a/turns", { turn_id: "turn-1" }, 202);
+    await flush();
+    expect(newer()).toBeNull();
+    emit("thread-a", { type: "turn/completed", status: "completed" });
+    // The read replaces the local message by the same one from the server.
+    queue.reply("GET", "/api/sessions/thread-a/history", { messages: [{ id: "h1", role: "user", text: "hello" }], truncated: false });
+    await flush();
+    expect(within(log).getAllByText("hello")).toHaveLength(1);
+    expect(newer()).toBeNull();
+    emit("thread-a", { type: "assistant_delta", item_id: "i", delta: "one" });
+    expect(newer()).toBeTruthy();
+  });
+
+  it("does not offer newer messages when a refused message leaves", async () => {
+    await show();
+    const log = screen.getByRole("log");
+    Object.defineProperty(log, "scrollHeight", { configurable: true, value: 1_000 });
+    Object.defineProperty(log, "clientHeight", { configurable: true, value: 200 });
+    type(composer(), "hello");
+    fireEvent.click(button("Send"));
+    log.scrollTop = 100;
+    fireEvent.scroll(log);
+    queue.reply("POST", "/api/sessions/thread-a/turns", {}, 413);
+    await flush();
+    expect(screen.queryByRole("button", { name: "Newer messages" })).toBeNull();
   });
 
   it("says why a second tab is not live, and tries again by itself", async () => {

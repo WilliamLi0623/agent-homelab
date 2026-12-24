@@ -127,8 +127,8 @@ export function TaskActions({ task, latestAttempt, hasUnknown, intakePaused, bus
   const canRetry = !open && RETRYABLE_TASK_STATES.has(task.state);
   const canStart = !open && !ended && !latestAttempt;
   // A cancellation that is still open for the same attempt is checked, never
-  // sent a second time.
-  const canCancel = !ended && !(cancellation && cancellation.attemptID === latestAttempt?.id);
+  // sent a second time. The Controller can name an attempt before a read does.
+  const canCancel = !ended && !(cancellation && (!latestAttempt || cancellation.attemptID === latestAttempt.id));
   const paused = intakePaused ? t("detail.action.paused") : undefined;
   const isBusy = busy !== undefined;
 

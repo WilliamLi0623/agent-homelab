@@ -105,17 +105,30 @@ export function settleDeliveredContinuation(taskID: string, intent: Continuation
   savePendingContinuation(taskID, { intent: undefined, draft: entry.draft.trim() === intent.body ? "" : entry.draft });
 }
 
-// Intents the Controller answered (accepted, delivered or refused). Every other
-// intent in the store is unconfirmed: its text must not change before the same
-// request has been checked. Kept apart from the intent, which never changes.
-const answered = new WeakSet<ContinuationIntent>();
-export function markAnswered(intent: ContinuationIntent) {
-  answered.add(intent);
+// The requests that left for an intent and have no settling answer yet. An
+// intent is confirmed only while there is none: its text must not change before
+// the same request has been checked, whatever an earlier reply said. Kept apart
+// from the intent, which never changes.
+const openRequests = new WeakMap<ContinuationIntent, Set<symbol>>();
+
+// Call before the request leaves. Returns what closeRequest needs.
+export function openRequest(intent: ContinuationIntent): symbol {
+  const request = Symbol();
+  openRequests.set(intent, (openRequests.get(intent) ?? new Set()).add(request));
+  return request;
+}
+// For a refusal, which says nothing about the other requests of the intent.
+export function closeRequest(intent: ContinuationIntent, request: symbol) {
+  openRequests.get(intent)?.delete(request);
+}
+// For a final answer about the intent.
+export function markSettled(intent: ContinuationIntent) {
+  openRequests.set(intent, new Set());
   const entry = pendingContinuations.get(intent.taskID);
   if (entry?.intent !== intent) return;
   pendingContinuations.set(intent.taskID, { ...entry });
   notify();
 }
 export function isUnconfirmed(intent: ContinuationIntent | undefined): intent is ContinuationIntent {
-  return intent !== undefined && !answered.has(intent);
+  return intent !== undefined && openRequests.get(intent)?.size !== 0;
 }

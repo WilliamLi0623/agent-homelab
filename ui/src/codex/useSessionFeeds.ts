@@ -217,8 +217,9 @@ export function useSessionFeeds({ state, dispatch, selectedID, sessions, probe }
       const error = asError(cause);
       if (error.status === 409) dispatch({ type: "approval/conflict", id, approvalID });
       // A refusal of the second try says nothing about the first one.
-      else if (REFUSED.has(error.status) && !answer) dispatch({ type: "approval/refused", id, approvalID, messageKey: error.messageKey });
-      else dispatch({ type: "approval/unconfirmed", id, approvalID });
+      else if (answer || !REFUSED.has(error.status)) dispatch({ type: "approval/unconfirmed", id, approvalID });
+      // After a 404 the session is gone, and report() says so.
+      else if (error.status !== 404) dispatch({ type: "approval/refused", id, approvalID, messageKey: error.messageKey });
       report(id, error);
     } finally {
       answering.current.delete(key);

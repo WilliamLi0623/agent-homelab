@@ -319,7 +319,6 @@ export const ja = {
   "error.session.notFound": "このローカルセッションは利用できなくなりました。",
   "error.session.conflict": "その承認リクエストは保留中ではないか、サポートされていません。",
   "error.session.unavailable": "ローカルの Codex セッションサービスを利用できません。",
-  "error.session.unknownOutcome": "リクエストの結果が不明な可能性があります。再試行はしていません。再送信する前にこのセッションを確認してください。",
   "error.session.generic": "ローカルセッションのリクエストを完了できませんでした。",
   "error.session.stream": "セッションストリームがエラーを報告しました：{detail}",
   "error.session.invalidCwd": "作業ディレクトリには、既存フォルダーの完全なパスを指定してください。",

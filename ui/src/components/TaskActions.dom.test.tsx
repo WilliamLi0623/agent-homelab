@@ -168,6 +168,55 @@ describe("cancel", () => {
     await click("Yes, cancel the task");
     expect(JSON.parse(posts()[0].body!)).not.toHaveProperty("expected_attempt_id");
   });
+
+  it("follows a cold request to the attempt the Controller accepted it for", async () => {
+    const first = await show("QUEUED", []);
+    await click("Cancel task…");
+    await click("Yes, cancel the task");
+    queue.reply("POST", `${path}/cancellations`, cancelReply("RUNNING", "REQUESTED", "PENDING"), 202);
+    await flush();
+    // The attempt is not in the list yet.
+    noButton(/^Cancel /);
+    await answer("RUNNING", [attempt(1, "RUNNING")]);
+    const shown = () => {
+      expect(notices()).toEqual([expect.stringContaining("Attempt 1: cancellation is pending")]);
+      noButton(/^Cancel attempt/);
+      button("Check the cancellation");
+    };
+    shown();
+    first.unmount();
+    await show("RUNNING", [attempt(1, "RUNNING")]);
+    shown();
+    await click("Check the cancellation");
+    const [sent, check] = posts().map((request) => JSON.parse(request.body!));
+    expect(check).toEqual({ expected_attempt_id: "attempt-1", idempotency_key: sent.idempotency_key });
+  });
+
+  it("offers to cancel the new attempt beside the open cancellation of a replaced one", async () => {
+    const view = await show("RUNNING", [attempt(1, "RUNNING")], { refreshToken: 0 });
+    await click("Cancel attempt 1…");
+    await click("Yes, cancel attempt 1");
+    queue.reply("POST", `${path}/cancellations`, cancelReply("RUNNING", "REQUESTED", "PENDING"), 202);
+    await flush();
+    await answer("RUNNING", [attempt(1, "RUNNING")]);
+    noButton(/^Cancel attempt/);
+    view.rerender(panel({ refreshToken: 1 }));
+    await flush();
+    await answer("RUNNING", [attempt(1, "EXECUTION_FAILED"), attempt(2, "RUNNING")]);
+    button("Check the cancellation");
+    button("Cancel attempt 2…");
+  });
+
+  // Nothing says which attempt, if any, the lost request was accepted for.
+  it("offers to cancel attempt 1 beside a lost cancellation that named no attempt", async () => {
+    await show("QUEUED", []);
+    await click("Cancel task…");
+    await click("Yes, cancel the task");
+    await lose("/cancellations");
+    await answer("RUNNING", [attempt(1, "RUNNING")]);
+    button("Check the cancellation");
+    button("Cancel attempt 1…");
+  });
 });
 
 describe("retry and start without a reply", () => {
@@ -239,6 +288,55 @@ describe("retry and start without a reply", () => {
     await answer("RECEIVED", []);
     button("Start attempt");
     expect(posts()).toHaveLength(1);
+  });
+
+  // A page load just before the 30 seconds are over: no timer is waiting, and
+  // the read that is under way started too early to prove anything.
+  async function reloadJustBeforeTheReadBack(state: string) {
+    const first = await show("FAILED", failed);
+    await click("Retry");
+    await lose("/retry");
+    await answer("FAILED", failed);
+    first.unmount();
+    await advance(29_900);
+    render(panel());
+    await flush();
+    await advance(200);
+    await answer(state, failed);
+  }
+
+  it("reads again at once when a read that started too early returns after the 30 seconds", async () => {
+    await reloadJustBeforeTheReadBack("FAILED");
+    noButton("Retry");
+    expect(queue.pending("GET", path)).toHaveLength(1);
+    await answer("FAILED", failed);
+    expect(notices()).toEqual([expect.stringMatching(/^warning: Read back at .*: no new attempt exists/)]);
+    button("Retry");
+    expect(posts()).toHaveLength(1);
+  });
+
+  it("does not read without end while the task could not take such a request", async () => {
+    await reloadJustBeforeTheReadBack("RUNNING");
+    await advance(60_000);
+    expect(queue.pending("GET", path)).toHaveLength(0);
+    button("Check again");
+  });
+
+  it("reads back after a refused cancellation that kept the due read from counting", async () => {
+    await show("RECEIVED", []);
+    await click("Start attempt");
+    await lose("/attempts");
+    await answer("RECEIVED", []);
+    await advance(29_000);
+    await click("Cancel task…");
+    await click("Yes, cancel the task");
+    await advance(1_000);
+    await answer("RECEIVED", []);
+    noButton("Start attempt");
+    queue.reply("POST", `${path}/cancellations`, { error: "rate_limited" }, 429);
+    await flush();
+    await answer("RECEIVED", []);
+    button("Start attempt");
   });
 
   it("holds a request that was still on its way when the page was left", async () => {
@@ -341,7 +439,7 @@ describe("continue", () => {
 
   it.each([
     ["DELIVERED", 200, "success: Delivered to attempt 1.", "", false],
-    ["PENDING", 202, "pending: Accepted for attempt 1, not delivered yet.", "go on", false],
+    ["PENDING", 202, "pending: Accepted for attempt 1, not delivered yet.", "go on", true],
     ["REJECTED", 200, "danger: Refused: attempt 1 did not receive this instruction", "go on", false],
     ["UNKNOWN", 202, "unknown: No confirmation: attempt 1 ", "go on", true],
     ["PARKED", 202, "pending: Attempt 1Continuation status: PARKED.", "go on", true],
@@ -371,6 +469,28 @@ describe("continue", () => {
     expect(screen.queryByLabelText("Continue this attempt")).toBeNull();
     expect(notices()).toEqual([expect.stringContaining("success: Delivered to attempt 1.")]);
     expect(pendingContinuationFor(base.id)).toBeUndefined();
+  });
+
+  it.each([
+    ["DELIVERED", "success: Delivered to attempt 1.", ""],
+    ["REJECTED", "danger: Refused: attempt 1", "go on"],
+  ])("keeps an accepted instruction until a check answers %s, also after the attempt has ended", async (state, notice, draft) => {
+    await show("RUNNING", running);
+    type("go on");
+    await click("Send continuation");
+    queue.reply("POST", `${path}/turns`, turn("PENDING"), 202);
+    await flush();
+    await answer("FAILED", [attempt(1, "EXECUTION_FAILED")]);
+    expect(notices()).toEqual([expect.stringContaining("pending: Accepted for attempt 1, not delivered yet.")]);
+    expect(field().readOnly).toBe(true);
+    noButton("Send continuation");
+    await click("Check the same instruction");
+    expect(posts()[1].body).toBe(posts()[0].body);
+    queue.reply("POST", `${path}/turns`, turn(state), 202);
+    await flush();
+    expect(notices()).toEqual([expect.stringContaining(notice)]);
+    noButton("Check the same instruction");
+    expect(pendingContinuationFor(base.id)?.draft ?? "").toBe(draft);
   });
 
   it("shows a result once: the end of the attempt neither scrolls to it nor speaks it again", async () => {
@@ -724,11 +844,77 @@ describe("an unconfirmed instruction of a replaced attempt", () => {
     expect(turns()[3].body).toBe(turns()[1].body);
   });
 
-  it.each([["PENDING"], ["REJECTED"]])("is not made of a request that was answered %s", async (state) => {
+  it.each([
+    ["rate_limited", 429, "lost"],
+    ["rate_limited", 429, "UNKNOWN"],
+    ["intake_paused", 503, "lost"],
+    ["intake_paused", 503, "UNKNOWN"],
+    ["access_session_required", 401, "lost"],
+    ["conflict", 409, "lost"],
+  ])("is made of a request that was refused with %s (%s) and sent again, when the second answer is %s", async (error, status, second) => {
+    const view = await show("RUNNING", running, { refreshToken: 0 });
+    type("go on");
+    await click("Send continuation");
+    queue.reply("POST", `${path}/turns`, { error }, status);
+    await flush();
+    await answer("RUNNING", running);
+    expect(field().readOnly).toBe(false);
+    await click("Send continuation");
+    if (second === "lost") await lose("/turns");
+    else queue.reply("POST", `${path}/turns`, turn(second), 202);
+    await flush();
+    await answer("RUNNING", running);
+    expect(field().readOnly).toBe(true);
+    noButton("Send continuation");
+    // The next refusal is no longer the first answer.
+    await click("Check the same instruction");
+    queue.reply("POST", `${path}/turns`, { error: "rate_limited" }, 429);
+    await flush();
+    expect(field().readOnly).toBe(true);
+    view.rerender(panel({ refreshToken: 1 }));
+    await flush();
+    await answer("RUNNING", replaced);
+    expect(block()!.textContent).toContain("go on");
+    await click(check());
+    expect(turns()).toHaveLength(4);
+    expect(new Set(turns().map((request) => request.body)).size).toBe(1);
+  });
+
+  it("is not settled by a late refusal of one request while another one was lost", async () => {
+    const first = await show("RUNNING", running);
+    type("go on");
+    await click("Send continuation");
+    const [sent] = queue.pending("POST", `${path}/turns`);
+    first.unmount();
+    await show("RUNNING", running);
+    await click("Check the same instruction");
+    queue.pending("POST", `${path}/turns`)[1].reject(new TypeError("offline"));
+    await flush();
+    sent.resolve(new Response(JSON.stringify({ error: "rate_limited" }), { status: 429 }));
+    await flush();
+    expect(field().readOnly).toBe(true);
+    await answer("RUNNING", replaced);
+    expect(block()).toBeTruthy();
+  });
+
+  it("is made of a request that was accepted but not delivered", async () => {
     await show("RUNNING", running);
     type("go on");
     await click("Send continuation");
-    queue.reply("POST", `${path}/turns`, turn(state));
+    queue.reply("POST", `${path}/turns`, turn("PENDING"), 202);
+    await flush();
+    await answer("RUNNING", replaced);
+    expect(block()!.textContent).toContain("go on");
+    expect(field().value).toBe("");
+    await click(check());
+    expect(turns()[1].body).toBe(turns()[0].body);
+  });
+
+  it("is not made of a request that was answered REJECTED", async () => {
+    await show("RUNNING", running);
+    type("go on");
+    await click("Send continuation");
+    queue.reply("POST", `${path}/turns`, turn("REJECTED"));
     await flush();
     await answer("RUNNING", running);
     await cancelAndRetry();
@@ -857,7 +1043,10 @@ describe("an unconfirmed instruction of a replaced attempt", () => {
     expect(pendingContinuationFor(base.id)).toBeUndefined();
   });
 
-  it.each([["PENDING"], ["REJECTED"]])("no longer locks the form after a late %s for a panel that has gone", async (state) => {
+  it.each([
+    ["PENDING", true, "Check the same instruction"],
+    ["REJECTED", false, "Send continuation"],
+  ])("after a late %s for a panel that has gone, holds the form: %s", async (state, held, submit) => {
     const first = await show("RUNNING", running);
     type("go on");
     await click("Send continuation");
@@ -866,9 +1055,9 @@ describe("an unconfirmed instruction of a replaced attempt", () => {
     expect(field().readOnly).toBe(true);
     queue.reply("POST", `${path}/turns`, turn(state));
     await flush();
-    expect(field().readOnly).toBe(false);
+    expect(field().readOnly).toBe(held);
     expect(field().value).toBe("go on");
-    button("Send continuation");
+    button(submit);
   });
 
   it("says that a late delivery removed the block, and keeps the focus and the open section", async () => {

@@ -319,7 +319,6 @@ export const zhTW = {
   "error.session.notFound": "此本機工作階段已無法使用。",
   "error.session.conflict": "該核准要求已不再待處理，或不受支援。",
   "error.session.unavailable": "本機 Codex 工作階段服務無法使用。",
-  "error.session.unknownOutcome": "要求的結果可能不明。系統未重試；再次傳送前請先檢查此工作階段。",
   "error.session.generic": "無法完成本機工作階段要求。",
   "error.session.stream": "工作階段串流回報錯誤：{detail}",
   "error.session.invalidCwd": "工作目錄必須是現有資料夾的完整路徑。",

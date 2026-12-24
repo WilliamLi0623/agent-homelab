@@ -319,7 +319,6 @@ export const ko = {
   "error.session.notFound": "이 로컬 세션은 더 이상 사용할 수 없습니다.",
   "error.session.conflict": "해당 승인 요청은 더 이상 대기 중이 아니거나 지원되지 않습니다.",
   "error.session.unavailable": "로컬 Codex 세션 서비스를 사용할 수 없습니다.",
-  "error.session.unknownOutcome": "요청 결과를 알 수 없을 수 있습니다. 자동으로 다시 시도하지 않았습니다. 다시 보내기 전에 이 세션을 확인하세요.",
   "error.session.generic": "로컬 세션 요청을 완료할 수 없습니다.",
   "error.session.stream": "세션 스트림에서 오류를 보고했습니다: {detail}",
   "error.session.invalidCwd": "작업 디렉터리는 기존 폴더의 전체 경로여야 합니다.",

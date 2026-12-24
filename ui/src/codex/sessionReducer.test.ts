@@ -49,6 +49,66 @@ describe("drafts and sends", () => {
     expect(run(start("a"), send, turn("turn/started", "t1"), { type: "send/unknown", id: "a", localID: "l1" }).feeds.a).toMatchObject({ turn: { kind: "active" }, entries: [{ state: "sent" }] });
   });
 
+  it("gives the unknown message to the turn that starts, and shows it once", () => {
+    const state = run(start("a"), send, { type: "send/unknown", id: "a", localID: "l1" }, turn("turn/started", "t1"));
+    expect(state.feeds.a.entries).toEqual([{ id: "l1", role: "user", body: "hello", turnID: "t1", state: "sent" }]);
+    const ended = run(state, turn("turn/completed", "t1"));
+    expect(ended.feeds.a.entries[0].state).toBe("complete");
+    // The first history read that succeeds.
+    expect(run(ended, loading, loaded(["h1", "user", "hello"])).feeds.a.entries.map(({ id }) => id)).toEqual(["h1"]);
+  });
+
+  const again = { ...send, localID: "l2", text: "again" };
+  const unknown = (localID: string): SessionAction => ({ type: "send/unknown", id: "a", localID });
+  // The user unlocked after the first message, which is still unknown.
+  const unlocked = () => run(start("a"), send, unknown("l1"), loading, loaded(), { type: "unlock", id: "a" });
+
+  it("gives a turn to neither of two unknown messages it may belong to", () => {
+    // The late start of the first one: the service refused the second.
+    const state = run(unlocked(), again, unknown("l2"), turn("turn/started", "t1"));
+    expect(state.feeds.a.turn).toEqual({ kind: "active", turnID: "t1" });
+    for (const { entries } of [state.feeds.a, run(state, turn("turn/completed", "t1")).feeds.a]) {
+      expect(entries.map(({ id, state: shown, turnID }) => [id, shown, turnID])).toEqual([["l1", "unknown", undefined], ["l2", "unknown", undefined]]);
+    }
+  });
+
+  it("lets the reply settle a message sent after an unlock, not a turn that starts before it", () => {
+    const late = run(unlocked(), again, turn("turn/started", "t1"));
+    expect(late.feeds.a).toMatchObject({ turn: { kind: "active", turnID: "t1" }, entries: [{ id: "l1", state: "unknown" }, { id: "l2", state: "sending" }] });
+    const lost = run(late, unknown("l2"), turn("turn/completed", "t1")).feeds.a;
+    expect(lost.turn.kind).toBe("idle");
+    expect(lost.entries).toMatchObject([{ id: "l1", state: "unknown" }, { id: "l2", state: "unknown" }]);
+    const accepted: SessionAction = { type: "send/accepted", id: "a", localID: "l2", turnID: "t1" };
+    expect(run(late, accepted).feeds.a.entries[1]).toMatchObject({ state: "sent", turnID: "t1" });
+    expect(run(late, turn("turn/completed", "t1"), accepted).feeds.a).toMatchObject({ turn: { kind: "idle" }, entries: [{ state: "unknown" }, { state: "complete" }] });
+  });
+
+  it("gives no turn to an unknown message after an unlock", () => {
+    const state = run(unlocked(), turn("turn/started", "t8"), turn("turn/completed", "t8"));
+    expect(state.feeds.a.entries).toEqual([{ id: "l1", role: "user", body: "hello", state: "unknown" }]);
+    // The first turn has cleared the doubt about the service, not about the message.
+    expect(run(state, turn("turn/started", "t9"), turn("turn/completed", "t9")).feeds.a.entries).toEqual(state.feeds.a.entries);
+  });
+
+  it("leaves an earlier unknown message alone when a later one starts its turn", () => {
+    const state = run(unlocked(), again, { type: "send/accepted", id: "a", localID: "l2", turnID: "t2" }, turn("turn/completed", "t2"), { ...send, localID: "l3", text: "third" }, unknown("l3"));
+    expect(run(state, turn("turn/started", "t3")).feeds.a.entries).toMatchObject([{ id: "l1", state: "unknown" }, { id: "l2", state: "complete" }, { id: "l3", state: "sent", turnID: "t3" }]);
+    // Also when a history read has already replaced the later one.
+    const { entries } = run(state, loading, loaded(["h3", "user", "third"]), turn("turn/started", "t3")).feeds.a;
+    expect(entries.find(({ id }) => id === "l1")).toMatchObject({ state: "unknown" });
+    expect(entries.some(({ id }) => id === "l3")).toBe(false);
+  });
+
+  it("gives a message no turn that was known before it was sent", () => {
+    const recovered = run(INITIAL_SESSIONS, listed(["a"], { a: { turnID: "t0", approvals: [] } }), loading, loaded(), { type: "unlock", id: "a" }, send);
+    expect(run(recovered, unknown("l1"), turn("turn/started", "t0")).feeds.a.entries).toMatchObject([{ state: "unknown" }]);
+    expect(run(recovered, turn("turn/started", "t0"), unknown("l1")).feeds.a.entries).toMatchObject([{ state: "unknown" }]);
+  });
+
+  it("gives the unknown message its turn also when an approval of that turn came first", () => {
+    expect(run(start("a"), send, unknown("l1"), approval("r1"), turn("turn/started", "t1")).feeds.a.entries).toMatchObject([{ state: "sent", turnID: "t1" }]);
+  });
+
   it("does not revive a turn that ended before its reply arrived", () => {
     const { a } = run(start("a"), send, turn("turn/started", "t1"), turn("turn/completed", "t1"), { type: "send/accepted", id: "a", localID: "l1", turnID: "t1" }).feeds;
     expect(a.turn.kind).toBe("idle");

@@ -69,6 +69,9 @@ export function useNavigation({ wide, writable, focusRow }: { wide: boolean; wri
     if (!now.wide && now.pane === "list") {
       // A new history entry, so that the phone's Back returns to the list.
       opened.current = { row: next.view ? undefined : next.task, top: document.documentElement.scrollTop };
+      // The entry to come back to must hold the list's state: going back to a
+      // plain anchor would show the task again.
+      if (!isStateHash(window.location.hash)) paneHistory.replace(hashOf({}, now.filters));
       paneHistory.open(hash);
     } else paneHistory.replace(hash);
     goal.current = focus && { pane: focus };

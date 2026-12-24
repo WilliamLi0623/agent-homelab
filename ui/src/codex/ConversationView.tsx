@@ -31,6 +31,12 @@ const Entry = memo(function Entry({ entry }: { entry: ConversationEntry }) {
   );
 });
 
+// A new state or id of a message, or a last message that left, is nothing to
+// read.
+function hasNewText(before: ConversationEntry[], entries: ConversationEntry[]): boolean {
+  return entries.some(({ role, body }, index) => before[index]?.role !== role || before[index].body !== body);
+}
+
 interface ConversationViewProps {
   entries: ConversationEntry[];
   history: SessionFeed["history"];
@@ -70,10 +76,10 @@ export function ConversationView({ entries, history, historyError, truncated, on
   const shown = useRef(entries);
   useLayoutEffect(() => {
     if (shown.current === entries) return;
-    const first = shown.current.length === 0;
+    const before = shown.current;
     shown.current = entries;
-    if (!released && (atEnd.current || first)) toEnd();
-    else setBehind(true);
+    if (!released && (atEnd.current || before.length === 0)) toEnd();
+    else if (hasNewText(before, entries)) setBehind(true);
   }, [entries, released]);
   // The approval dock or a keyboard takes height away.
   useEffect(() => {

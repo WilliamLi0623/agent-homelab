@@ -59,17 +59,27 @@ export function Composer({ session, draft, turn, approvalWaiting, gone, refused,
     else if (settled) announce({ key: outcome });
   }, [announce, asksRoute, draft, gone, outcome, session.id, turn.kind]);
 
+  function hasText(): boolean {
+    if (draft.trim()) return true;
+    text.current?.focus();
+    return false;
+  }
+
   function attempt() {
-    if (gone || turn.kind !== "idle") return;
-    if (!draft.trim()) {
-      text.current?.focus();
-      return;
-    }
+    if (gone || turn.kind !== "idle" || !hasText()) return;
     if (routeUnknown) {
       setAsking(session.id);
       return;
     }
     onSend();
+  }
+
+  // The text may have been emptied while the question was open.
+  function sendAnyway() {
+    if (!hasText()) return;
+    onAcceptRoute();
+    onSend();
+    text.current?.focus();
   }
 
   function handleSubmit(event: FormEvent) {
@@ -104,7 +114,7 @@ export function Composer({ session, draft, turn, approvalWaiting, gone, refused,
       </Field>
       {turn.kind === "unknown" && <Notice ref={result} tone="unknown" title={t("session.composer.unknownTitle")} actions={checks} />}
       {turn.kind === "recovered" && <Notice tone="unknown" actions={checks}>{t("session.composer.recovered")}</Notice>}
-      {asksRoute && <Notice ref={result} tone="unknown" title={t("session.route.unknownTitle")} actions={<Button onClick={() => { onAcceptRoute(); onSend(); text.current?.focus(); }}>{t("session.route.sendAnyway")}</Button>} />}
+      {asksRoute && <Notice ref={result} tone="unknown" title={t("session.route.unknownTitle")} actions={<Button onClick={sendAnyway}>{t("session.route.sendAnyway")}</Button>} />}
       {refused && turn.kind === "idle" && !asksRoute && <Notice ref={result} tone="danger" title={t("session.composer.refused")}>{t.message({ key: refused })}</Notice>}
       {mayBeStuck && !gone && <p className="turn-composer__stuck">{t("session.composer.stuck")}</p>}
       {!gone && (
