@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"strings"
 	"testing"
@@ -461,6 +462,37 @@ func TestSessionManagerSurfacesUnexpectedAppServerDisconnectWithoutDroppingSessi
 	}
 }
 
+func TestSessionManagerDropsUnknownEventsBeforeManagedSessionQueue(t *testing.T) {
+	client, serverConn := newFakeAppServerClient(t)
+	manager, err := NewSessionManager(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.Close)
+	thread := AppServerThread{ID: "thread-1", ModelProvider: "openai", Model: "gpt-6.3-astra", ReasoningEffort: stringPointer("medium"), ThreadSource: stringPointer(sessionUIServiceName)}
+	session, err := manager.RegisterThread(thread, RoutePin{Mode: "normal", Provider: "openai", Model: "gpt-6.3-astra", Effort: "medium"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < sessionNoticeBuffer; i++ {
+		if _, err := fmt.Fprintf(serverConn, "{\"method\":\"experimental/unknown\",\"params\":{\"threadId\":\"thread-1\",\"sequence\":%d}}\n", i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := serverConn.Write([]byte(`{"method":"item/agentMessage/delta","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"item-1","delta":"hello"}}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case notice := <-session.Notices:
+		if notice.Event == nil || notice.Event.Method != "item/agentMessage/delta" {
+			t.Fatalf("valid delta notice=%+v", notice)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for valid delta after unknown events")
+	}
+}
+
 func TestSessionManagerQueueOverflowReservesTerminalErrorNotice(t *testing.T) {
 	client, _ := newFakeAppServerClient(t)
 	manager, err := NewSessionManager(client)
@@ -550,13 +582,6 @@ func TestSessionManagerOutlivesUnknownExperimentalMessages(t *testing.T) {
 	send(`{"method":"experimental/connection/list","params":[1,2]}`)
 	send(`{"method":"experimental/connection/bare"}`)
 	send(`{"method":"experimental/thread/changed","params":{"threadId":"thread-1","value":1}}`)
-	notice := next()
-	if notice.Event == nil || notice.Event.Method != "experimental/thread/changed" {
-		t.Fatalf("notice=%+v", notice)
-	}
-	if visible, ok := publicSessionNotice("thread-1", notice); ok {
-		t.Fatalf("unknown notification reached the page: %v", visible)
-	}
 
 	for _, request := range []struct {
 		message string
@@ -594,7 +619,7 @@ func TestSessionManagerOutlivesUnknownExperimentalMessages(t *testing.T) {
 	}
 
 	send(`{"id":6,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"item-2","command":"git status","availableDecisions":["accept","cancel"]}}`)
-	notice = next()
+	notice := next()
 	if notice.Approval == nil || !notice.Supported {
 		t.Fatalf("approval after unknown messages=%+v", notice)
 	}

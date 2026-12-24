@@ -331,6 +331,9 @@ func (m *SessionManager) dispatch() {
 }
 
 func (m *SessionManager) forwardEvent(event Event) {
+	if !isPublicSessionEvent(event.Method) {
+		return
+	}
 	threadID := eventThreadID(event.Params)
 	if threadID == "" {
 		return
@@ -454,6 +457,15 @@ func enqueueSessionFailure(session *ManagedSession, message string) {
 		case session.Notices <- notice:
 		default:
 		}
+	}
+}
+
+func isPublicSessionEvent(method string) bool {
+	switch method {
+	case "item/agentMessage/delta", "turn/started", "turn/completed":
+		return true
+	default:
+		return false
 	}
 }
 
