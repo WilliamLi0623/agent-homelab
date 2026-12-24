@@ -184,6 +184,144 @@ func TestEventStreamEndsAfterWholeHistoryOfTerminalTask(t *testing.T) {
 	}
 }
 
+// streamAfter is openTaskStream resuming after the given event.
+func streamAfter(t *testing.T, db *store.Store, taskID, after string) *bufio.Reader {
+	t.Helper()
+	return openTaskStream(t, db, "/v1/tasks/"+taskID+"/events/stream?after="+after)
+}
+
+// A release, a reconciliation or a user message can append events after the
+// task ended. The stream delivers them and ends, wherever the client resumes.
+func TestEventStreamEndsWhenTerminalTaskHasLaterEvents(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db, path := newSSETestStore(t)
+	taskID, _, activeID := newRetriedTask(t, db, path)
+	if _, err := db.CancelTask(ctx, taskID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendAttemptEvent(ctx, activeID, "release.reconciled", "late release"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AppendUserMessage(ctx, taskID, "late message"); err != nil {
+		t.Fatal(err)
+	}
+	events, err := db.ListTaskEvents(ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	types := make([]string, 0, len(events))
+	for _, event := range events {
+		types = append(types, event.Type)
+	}
+	terminal := slices.Index(types, "task.cancelled")
+	if terminal != len(types)-3 {
+		t.Fatalf("events = %v, want task.cancelled followed by two events", types)
+	}
+	for _, test := range []struct {
+		name string
+		next int // index of the first event the client has not seen
+	}{
+		{"whole history", 0},
+		{"terminal event unseen", terminal},
+		{"terminal event seen", terminal + 1},
+		{"every event seen", len(types)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			after := ""
+			if test.next > 0 {
+				after = events[test.next-1].ID
+			}
+			if got := readEventTypes(t, streamAfter(t, db, taskID, after), ""); !slices.Equal(got, types[test.next:]) {
+				t.Fatalf("streamed events = %v, want %v", got, types[test.next:])
+			}
+		})
+	}
+}
+
+// A retried task is active: a client that resumes on either side of the old
+// terminal event keeps its stream until the new attempt ends the task.
+func TestEventStreamOfRetriedTaskStaysOpenFromAnyCursor(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, last := range []string{"attempt.EXECUTION_FAILED", "task.FAILED", "attempt.created"} {
+		t.Run(last, func(t *testing.T) {
+			t.Parallel()
+			db, path := newSSETestStore(t)
+			taskID, _, activeID := newRetriedTask(t, db, path)
+			events, err := db.ListTaskEvents(ctx, taskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after := ""
+			for _, event := range events {
+				if event.Type == last {
+					after = event.ID
+				}
+			}
+			stream := streamAfter(t, db, taskID, after)
+			for range 2 {
+				if err := db.AppendAttemptEvent(ctx, activeID, "codex.event", "turn/started"); err != nil {
+					t.Fatal(err)
+				}
+				readEventTypes(t, stream, "codex.event")
+			}
+			if _, err := db.CancelTask(ctx, taskID); err != nil {
+				t.Fatal(err)
+			}
+			if got := readEventTypes(t, stream, ""); !slices.Equal(got, []string{"task.cancelled"}) {
+				t.Fatalf("final events = %v, want only task.cancelled", got)
+			}
+		})
+	}
+}
+
+// One commit can end the task and append further events, so a live stream can
+// receive the terminal event in the middle of a batch. task.legacy_closed is
+// the only event of a task that a legacy settlement cancels.
+func TestLiveEventStreamEndsWhenBatchHoldsTerminalEvent(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, batch := range [][]string{
+		{"task.cancelled", "release.reconciled", "task.message_received"},
+		{"task.legacy_closed"},
+	} {
+		t.Run(batch[0], func(t *testing.T) {
+			t.Parallel()
+			db, path := newSSETestStore(t)
+			taskID, _, _ := newRetriedTask(t, db, path)
+			stream := openTaskStream(t, db, "/v1/tasks/"+taskID+"/events/stream")
+			readEventTypes(t, stream, "task.retry_requested")
+			readEventTypes(t, stream, "attempt.created")
+
+			raw, err := sql.Open("sqlite", path+"?_pragma=busy_timeout%3d5000&_txlock=immediate")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			tx, err := raw.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback() }()
+			if _, err := tx.Exec("UPDATE tasks SET state = 'CANCELLED' WHERE id = ?", taskID); err != nil {
+				t.Fatal(err)
+			}
+			for _, eventType := range batch {
+				if _, err := tx.Exec("INSERT INTO task_events(id, task_id, event_type, payload_json, created_at) VALUES (?, ?, ?, '{}', ?)", "ev-"+eventType, taskID, eventType, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if got := readEventTypes(t, stream, ""); !slices.Equal(got, batch) {
+				t.Fatalf("final events = %v, want %v", got, batch)
+			}
+		})
+	}
+}
+
 // firstFlushRecorder notes how much body had been written at the first flush.
 type firstFlushRecorder struct {
 	*httptest.ResponseRecorder
@@ -247,5 +385,135 @@ func TestEventStreamFlushesHeadersOnIdleReconnect(t *testing.T) {
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "text/event-stream" {
 		t.Fatalf("stream = %d %q", response.StatusCode, response.Header.Get("Content-Type"))
+	}
+}
+
+// hookRecorder calls the test from inside the handler, so that a commit falls
+// at an exact point of the stream loop instead of racing with it.
+type hookRecorder struct {
+	*httptest.ResponseRecorder
+	onFlush func()
+	onWrite func(body string)
+}
+
+func (r *hookRecorder) Flush() {
+	r.ResponseRecorder.Flush()
+	if r.onFlush != nil {
+		r.onFlush()
+	}
+}
+
+func (r *hookRecorder) Write(data []byte) (int, error) {
+	n, err := r.ResponseRecorder.Write(data)
+	if r.onWrite != nil {
+		r.onWrite(r.Body.String())
+	}
+	return n, err
+}
+
+// serveTaskStream runs the handler until it ends the stream by itself or ctx is
+// done, and returns the body. Its short heartbeat makes an idle poll visible.
+func serveTaskStream(ctx context.Context, server *Server, taskID, after string, recorder *hookRecorder) string {
+	server.sseHeartbeat = 10 * time.Millisecond
+	recorder.ResponseRecorder = httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/v1/tasks/"+taskID+"/events/stream?after="+after, nil)
+	server.ServeHTTP(recorder, request.WithContext(ctx))
+	return recorder.Body.String()
+}
+
+func newestEventID(t *testing.T, db *store.Store, taskID string) string {
+	t.Helper()
+	events, err := db.ListTaskEvents(context.Background(), taskID)
+	if err != nil || len(events) == 0 {
+		t.Fatalf("events = %v, %v", events, err)
+	}
+	return events[len(events)-1].ID
+}
+
+// Two heartbeats prove that the stream outlived empty listings before the next
+// event was appended.
+func TestEventStreamOfActiveTaskStaysOpenWhileIdle(t *testing.T) {
+	t.Parallel()
+	db, path := newSSETestStore(t)
+	taskID, _, activeID := newRetriedTask(t, db, path)
+	ctx, cancel := context.WithTimeout(context.Background(), sseTestTimeout)
+	defer cancel()
+	appended, cancelled := false, false
+	body := serveTaskStream(ctx, NewServer(db), taskID, newestEventID(t, db, taskID), &hookRecorder{onWrite: func(body string) {
+		if !appended && strings.Count(body, ": ping\n") == 2 {
+			appended = true
+			if err := db.AppendAttemptEvent(ctx, activeID, "codex.event", "turn/started"); err != nil {
+				t.Error(err)
+			}
+		}
+		if !cancelled && strings.Contains(body, "event: codex.event\n") {
+			cancelled = true
+			if _, err := db.CancelTask(ctx, taskID); err != nil {
+				t.Error(err)
+			}
+		}
+	}})
+	if ctx.Err() != nil || !cancelled || !strings.Contains(body, "event: task.cancelled\n") {
+		t.Fatalf("stream (context error %v) = %q, want two heartbeats, codex.event, task.cancelled and the end", ctx.Err(), body)
+	}
+}
+
+// The retry commits after the handler read the task as terminal and before its
+// first listing, which then holds no terminal event.
+func TestEventStreamStaysOpenWhenTaskIsRetriedAfterTerminalRead(t *testing.T) {
+	t.Parallel()
+	server := newTestServer(t)
+	taskID := createTestTask(t, server)
+	if _, err := server.store.CancelTask(context.Background(), taskID); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sseTestTimeout)
+	defer cancel()
+	retried, idle := false, false
+	body := serveTaskStream(ctx, server, taskID, newestEventID(t, server.store, taskID), &hookRecorder{
+		onFlush: func() {
+			if retried {
+				return
+			}
+			retried = true
+			if _, _, err := server.store.RetryTask(ctx, taskID); err != nil {
+				t.Error(err)
+			}
+		},
+		onWrite: func(body string) {
+			if strings.Count(body, ": ping\n") == 2 {
+				idle = true
+				cancel() // the client leaves; the server must not have ended first
+			}
+		},
+	})
+	if !idle || !strings.Contains(body, "event: attempt.created\n") {
+		t.Fatalf("stream = %q, want the retry's events and an open idle stream", body)
+	}
+}
+
+// An event committed while the replay of a terminal task is being written is
+// not in the current listing, so the stream lists again before it ends.
+func TestEventStreamOfTerminalTaskDeliversEventCommittedDuringReplay(t *testing.T) {
+	t.Parallel()
+	server := newTestServer(t)
+	taskID := createTestTask(t, server)
+	if _, err := server.store.CancelTask(context.Background(), taskID); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sseTestTimeout)
+	defer cancel()
+	appended := false
+	body := serveTaskStream(ctx, server, taskID, "", &hookRecorder{onWrite: func(string) {
+		if appended {
+			return
+		}
+		appended = true
+		if _, err := server.store.AppendUserMessage(ctx, taskID, "late message"); err != nil {
+			t.Error(err)
+		}
+	}})
+	if ctx.Err() != nil || strings.Count(body, "event: task.message_received\n") != 1 {
+		t.Fatalf("stream (context error %v) = %q, want the late message once and the end", ctx.Err(), body)
 	}
 }

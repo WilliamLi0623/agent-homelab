@@ -225,3 +225,30 @@ func TestPoolDiscardsConnectionAfterCancelledStatement(t *testing.T) {
 		})
 	}
 }
+
+// Ping runs a statement too, so its context follows the same rule.
+func TestPoolDiscardsConnectionAfterCancelledPing(t *testing.T) {
+	s, path := openPoolStore(t)
+	markConnection(t, s)
+	if err := s.db.PingContext(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !connectionMarked(t, s) {
+		t.Fatal("a completed ping reopened the SQLite connection")
+	}
+	conn, err := s.db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// The outcome is a race between the statement and the interrupt.
+	_ = conn.PingContext(ctx)
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if connectionMarked(t, s) {
+		t.Fatal("connection of a cancelled ping was pooled")
+	}
+	requireCleanWriter(t, s, path)
+}

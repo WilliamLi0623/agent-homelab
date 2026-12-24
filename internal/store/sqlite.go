@@ -114,6 +114,11 @@ func (c *poolConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.T
 	return c.sqliteConn.BeginTx(ctx, opts)
 }
 
+func (c *poolConn) Ping(ctx context.Context) error {
+	defer c.observe(ctx)
+	return c.sqliteConn.Ping(ctx)
+}
+
 // PrepareContext gives up reuse: a prepared statement runs with contexts this
 // wrapper does not see. The store itself prepares no statements.
 func (c *poolConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
