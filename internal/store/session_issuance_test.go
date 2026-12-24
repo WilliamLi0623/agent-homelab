@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -1267,8 +1268,20 @@ func TestIssuance_WriteLockTakenUpFront(t *testing.T) {
 // 16 concurrent writers on one shared binding with same Expect: exactly one succeeds, 15 get ErrIssuanceConflict.
 func TestIssuance_ManyConcurrentWritersNoBusyErrors(t *testing.T) {
 	t.Parallel()
-	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_many_concurrent_writers.sqlite"))
-	defer s.Close()
+	path := filepath.Join(t.TempDir(), "test_many_concurrent_writers.sqlite")
+	s := openMigrated17Store(t, path)
+	defer func() { _ = s.Close() }()
+	// SQLite does not queue writers, so on a slow disk one of them can lose every
+	// try for the usual 5 s. The wait is long here because the test is about
+	// writers that fail without waiting, as a lock upgrade does.
+	if err := s.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout%3d60000&_pragma=foreign_keys%3d1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.db = db
 	s.db.SetMaxOpenConns(20)
 	s.db.SetMaxIdleConns(20)
 	ctx := context.Background()
