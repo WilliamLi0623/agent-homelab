@@ -3,9 +3,15 @@ package codexsession
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net"
 	"os"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestVisibleHistoryItemAllowsOnlyUserTextAndVisibleAssistantPhases(t *testing.T) {
@@ -14,6 +20,7 @@ func TestVisibleHistoryItemAllowsOnlyUserTextAndVisibleAssistantPhases(t *testin
 		json.RawMessage(`{"id":"a1","type":"agentMessage","phase":"commentary","text":"working"}`),
 		json.RawMessage(`{"id":"a2","type":"agentMessage","phase":"final_answer","text":"done"}`),
 		json.RawMessage(`{"id":"a3","type":"agentMessage","text":"legacy visible text"}`),
+		json.RawMessage(`{"id":"a5","type":"agentMessage","phase":"partial_answer","text":"first part"}`),
 		json.RawMessage(`{"id":"r1","type":"reasoning","text":"private reasoning"}`),
 		json.RawMessage(`{"id":"t1","type":"functionCallOutput","output":"tool output"}`),
 		json.RawMessage(`{"id":"a4","type":"agentMessage","phase":"analysis","text":"not a visible phase"}`),
@@ -31,6 +38,7 @@ func TestVisibleHistoryItemAllowsOnlyUserTextAndVisibleAssistantPhases(t *testin
 		{ID: "a1", Role: "assistant", Text: "working"},
 		{ID: "a2", Role: "assistant", Text: "done"},
 		{ID: "a3", Role: "assistant", Text: "legacy visible text"},
+		{ID: "a5", Role: "assistant", Text: "first part"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("visible history = %#v, want %#v", got, want)
@@ -74,7 +82,7 @@ func TestSessionManagerHistoryLoadsRecentTurnsChronologically(t *testing.T) {
 		wrongItemDirection := false
 		for _, turnID := range []string{"turn-new", "turn-old"} {
 			items := readAppServerRequest(t, serverConn)
-			if items.Method != "thread/items/list" || items.Params["turnId"] != turnID || items.Params["limit"] != float64(maxHistoryItemsTurn) {
+			if items.Method != "thread/items/list" || items.Params["turnId"] != turnID || items.Params["limit"] != float64(maxHistoryItemsPage) {
 				serverDone <- errorsForTest("history item request did not preserve turn and page bounds")
 				writeAppServerResponse(t, serverConn, items.ID, map[string]any{"data": []any{}})
 				return
@@ -189,5 +197,121 @@ func TestSessionManagerHistoryReportsAPageWithoutAnyKnownItem(t *testing.T) {
 	history, err := historyOfItems(t, json.RawMessage(`{"data":[{"turnId":"turn-1","entry":{"id":"msg_1","type":"agentMessage","text":"hi"}}]}`))
 	if err == nil {
 		t.Fatalf("history=%+v, want an error", history)
+	}
+}
+
+// toolTurn is a saved turn with a user message, the given number of tool calls
+// and an answer, newest item first as the App Server returns it.
+func toolTurn(turnID string, tools int) []any {
+	items := []any{map[string]any{"id": "answer-" + turnID, "type": "agentMessage", "phase": "final_answer", "text": "answer " + turnID}}
+	for index := range tools {
+		items = append(items, map[string]any{"id": fmt.Sprintf("tool-%s-%d", turnID, index), "type": "commandExecution"})
+	}
+	return append(items, map[string]any{"id": "user-" + turnID, "type": "userMessage", "content": []any{map[string]any{"type": "text", "text": "question " + turnID}}})
+}
+
+// serve runs the fake App Server and reports when it has given its answers. A
+// request after that gets none, so it ends with its context.
+func serve(serverConn net.Conn, answers func()) <-chan struct{} {
+	served := make(chan struct{})
+	go func() {
+		func() {
+			defer close(served)
+			answers()
+		}()
+		_ = serverConn.SetReadDeadline(time.Time{})
+		_, _ = io.Copy(io.Discard, serverConn)
+	}()
+	return served
+}
+
+// servePagedItems answers thread/items/list from the saved turns for the
+// given number of reads, with the offset of the next item as the cursor.
+func servePagedItems(t *testing.T, serverConn net.Conn, turnIDs []string, turns map[string][]any, reads int) {
+	initializeFakeAppServer(t, serverConn)
+	request := readAppServerRequest(t, serverConn)
+	data := make([]any, 0, len(turnIDs))
+	for _, turnID := range turnIDs {
+		data = append(data, map[string]any{"id": turnID})
+	}
+	writeAppServerResponse(t, serverConn, request.ID, map[string]any{"data": data})
+	for range reads {
+		request := readAppServerRequest(t, serverConn)
+		items := turns[request.Params["turnId"].(string)]
+		start := 0
+		if cursor, ok := request.Params["cursor"].(string); ok {
+			start, _ = strconv.Atoi(cursor)
+		}
+		end := min(start+int(request.Params["limit"].(float64)), len(items))
+		var next any
+		if end < len(items) {
+			next = strconv.Itoa(end)
+		}
+		page := make([]any, 0, end-start)
+		for _, item := range items[start:end] {
+			page = append(page, map[string]any{"turnId": request.Params["turnId"], "item": item})
+		}
+		writeAppServerResponse(t, serverConn, request.ID, map[string]any{"data": page, "nextCursor": next})
+	}
+}
+
+func TestSessionManagerHistoryReadsEveryItemPageOfATurn(t *testing.T) {
+	both := []HistoryMessage{
+		{ID: "user-old", Role: "user", Text: "question old"},
+		{ID: "answer-old", Role: "assistant", Text: "answer old"},
+		{ID: "user-new", Role: "user", Text: "question new"},
+		{ID: "answer-new", Role: "assistant", Text: "answer new"},
+	}
+	for _, test := range []struct {
+		name      string
+		newTools  int
+		oldTools  int
+		reads     int
+		want      []HistoryMessage
+		truncated bool
+	}{
+		{"a turn longer than a page", 2*maxHistoryItemsPage + 5, 1, 4, both, false},
+		{"all allowed pages", (maxHistoryItemPages-1)*maxHistoryItemsPage - 2, 1, maxHistoryItemPages, both, false},
+		// The excerpt ends where the pages do: no older turn follows a gap.
+		{"the newest turn takes all pages", maxHistoryItemPages * maxHistoryItemsPage, 1, maxHistoryItemPages, both[3:], true},
+		{"no page is left for the older turn", maxHistoryItemPages*maxHistoryItemsPage - 2, 1, maxHistoryItemPages, both[2:], true},
+		{"the older turn is cut", 1, maxHistoryItemPages * maxHistoryItemsPage, maxHistoryItemPages, both[1:], true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client, serverConn := newFakeAppServerClient(t)
+			manager := &SessionManager{client: client, sessions: map[string]*ManagedSession{"thread-1": {}}}
+			served := serve(serverConn, func() {
+				servePagedItems(t, serverConn, []string{"new", "old"}, map[string][]any{
+					"new": toolTurn("new", test.newTools), "old": toolTurn("old", test.oldTools),
+				}, test.reads)
+			})
+			history, err := manager.History(testAppServerContext(t), "thread-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			<-served
+			if !reflect.DeepEqual(history.Messages, test.want) || history.Truncated != test.truncated {
+				t.Fatalf("history=%+v, want messages=%+v and truncated=%v", history, test.want, test.truncated)
+			}
+		})
+	}
+}
+
+func TestSessionManagerHistoryRejectsARepeatedItemCursor(t *testing.T) {
+	client, serverConn := newFakeAppServerClient(t)
+	manager := &SessionManager{client: client, sessions: map[string]*ManagedSession{"thread-1": {}}}
+	served := serve(serverConn, func() {
+		initializeFakeAppServer(t, serverConn)
+		turns := readAppServerRequest(t, serverConn)
+		writeAppServerResponse(t, serverConn, turns.ID, map[string]any{"data": []any{map[string]any{"id": "turn-1"}}})
+		for range 2 {
+			items := readAppServerRequest(t, serverConn)
+			writeAppServerResponse(t, serverConn, items.ID, map[string]any{"data": toolTurn("turn-1", 0), "nextCursor": "same"})
+		}
+	})
+	history, err := manager.History(testAppServerContext(t), "thread-1")
+	<-served
+	if err == nil || !strings.Contains(err.Error(), "repeated a pagination cursor") {
+		t.Fatalf("history=%+v, err=%v, want an error for a repeated cursor", history, err)
 	}
 }

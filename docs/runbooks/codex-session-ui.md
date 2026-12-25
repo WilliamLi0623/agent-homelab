@@ -73,6 +73,10 @@ is entered into the page.
   has the full text when the turn has ended. Each new stream first reports the last
   completed turn, the running turn and the approval requests that wait, so another
   tab can answer them or interrupt the turn.
+- **Saved conversation.** A read returns the newest part without gaps: at most 20
+  turns, 4,000 items with tool calls counted, 200 messages and 512 KiB of text, and
+  32 KiB of one message. The page says so when something was left out. A sent message
+  that is older than this part is not shown.
 - **Sending.** Answers 400, 401, 403, 404 and 413 mean that nothing was sent, and
   the text returns to the box. Any other failure leaves the outcome unknown:
   sending is locked until the conversation was reloaded and you confirm that you
