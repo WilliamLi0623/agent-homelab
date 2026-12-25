@@ -55,6 +55,12 @@ type SessionHistoryBackend interface {
 	History(context.Context, string) (SessionHistory, error)
 }
 
+// SessionStreamBackend is told of every new event stream, before the first notice
+// is read, so that it can queue again what an earlier stream took with it.
+type SessionStreamBackend interface {
+	AttachStream(threadID string)
+}
+
 type SessionRoute struct {
 	Provider string
 	Model    string
@@ -410,6 +416,9 @@ func (h *SessionHTTPHandler) streamSession(w http.ResponseWriter, r *http.Reques
 		delete(h.sseByThread, session.Thread.ID)
 		h.sseMu.Unlock()
 	}()
+	if backend, ok := h.sessions.(SessionStreamBackend); ok {
+		backend.AttachStream(session.Thread.ID)
+	}
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -475,7 +484,11 @@ func publicSessionNotice(threadID string, notice SessionNotice) (map[string]any,
 		}
 		status := ""
 		_ = json.Unmarshal(params.Turn.Status, &status)
-		return map[string]any{"type": notice.Event.Method, "thread_id": threadID, "turn_id": turnID, "status": status}, true
+		visible := map[string]any{"type": notice.Event.Method, "thread_id": threadID, "turn_id": turnID, "status": status}
+		if notice.Replayed {
+			visible["replayed"] = true
+		}
+		return visible, true
 	default:
 		return nil, false
 	}

@@ -67,11 +67,22 @@ is entered into the page.
 - **Streams.** The page follows the open session and up to three others in which
   a turn is running. The service allows one event stream per session: a second
   tab shows "Not live" and tries again after 2, 4, 8 and 16 seconds, then every
-  30 seconds. Only this read is ever repeated by itself.
+  30 seconds. Only this read is ever repeated by itself. While nobody reads a
+  session's stream, the service keeps its turn events and approval requests and
+  drops live text that no longer fits; the page says so, and the saved conversation
+  has the full text when the turn has ended. Each new stream first reports the last
+  completed turn, the running turn and the approval requests that wait, so another
+  tab can answer them or interrupt the turn.
+- **Saved conversation.** A read returns the newest part without gaps: at most 20
+  turns, 4,000 items with tool calls counted, 200 messages and 512 KiB of text, and
+  32 KiB of one message. The page says so when something was left out. A sent message
+  that is older than this part is not shown.
 - **Sending.** Answers 400, 401, 403, 404 and 413 mean that nothing was sent, and
   the text returns to the box. Any other failure leaves the outcome unknown:
   sending is locked until the conversation was reloaded and you confirm that you
-  checked it. After a failed turn start the service refuses every later turn of
+  checked it. A turn that was already running when a stream was opened may belong
+  to another tab, so it does not settle such a message; sending is locked again when
+  that turn ends. After a failed turn start the service refuses every later turn of
   that session; start a new session then.
 - **Approvals.** One request at a time stands above the message box. Buttons
   ignore a press in the first 600 ms. Allowing a request that names no command,
@@ -86,10 +97,15 @@ is entered into the page.
 - **Reload.** For recovery in the same tab, `sessionStorage` holds the id of the
   running turn and, per pending request, its id, its kind and the offered
   decisions. It holds no command, directory, reason, file path, conversation
-  text or draft. A restored request therefore comes back without its details.
-  Drafts are lost on a reload.
+  text or draft. A restored request therefore comes back without its details, until
+  the event stream is open again and reports it in full. Drafts are lost on a reload.
 - **Route status.** The page shows the quota reading and the kind of route. It
   names no model for the next session, because the service picks it.
+- **Restart of the service.** The service lists the threads of `CODEX_HOME` and
+  takes back those that carry its own marker and a route it knows. A thread without
+  a turn is not listed by the App Server and does not come back. If a listed session
+  cannot be read or resumed, or this takes more than a minute, the service does not
+  start.
 
 ## Stop and rollback
 

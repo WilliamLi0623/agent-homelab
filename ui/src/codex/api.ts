@@ -171,7 +171,7 @@ function parseNotice(data: string, threadID: string): SessionNotice | undefined 
     return { type: "assistant_delta", thread_id: threadID, turn_id: value.turn_id, item_id: value.item_id, delta: value.delta };
   }
   if ((value.type === "turn/started" || value.type === "turn/completed") && value.thread_id === threadID && typeof value.turn_id === "string") {
-    return { type: value.type, thread_id: threadID, turn_id: value.turn_id, status: typeof value.status === "string" ? value.status.slice(0, 128) : "" };
+    return { type: value.type, thread_id: threadID, turn_id: value.turn_id, status: typeof value.status === "string" ? value.status.slice(0, 128) : "", ...(value.replayed === true ? { replayed: true as const } : {}) };
   }
   if (value.type === "approval" && value.thread_id === threadID) {
     const approval = safeApproval(value.approval, value.supported === true);

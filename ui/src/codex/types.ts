@@ -35,7 +35,8 @@ export interface SessionHistory {
 
 export type SessionNotice =
   | { type: "assistant_delta"; thread_id: string; turn_id: string; item_id: string; delta: string }
-  | { type: "turn/started" | "turn/completed"; thread_id: string; turn_id: string; status: string }
+  // replayed: the turn was already running when this stream was opened.
+  | { type: "turn/started" | "turn/completed"; thread_id: string; turn_id: string; status: string; replayed?: true }
   | { type: "stream_error"; message: string }
   | { type: "approval"; thread_id: string; turn_id: string; approval: ApprovalRequest; supported: boolean; error?: string };
 

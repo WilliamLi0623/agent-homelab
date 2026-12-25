@@ -581,6 +581,15 @@ created, not-yet-turned session; a minimal local thread-ID/route registry is
 needed for restart recovery. No prompt or turn was sent and no current-home
 history was created.
 
+Correction, 2026-12-25: the source filter above was wrong, because a no-turn
+thread is not listed with any filter. With codex-cli 0.180.0, a temporary
+CODEX_HOME and loopback providers, a thread started over stdio and given one turn
+was recorded with the source `vscode`: `sourceKinds=["appServer"]` did not return
+it, and `sourceKinds=["vscode"]` did. Without `modelProviders` only threads of the
+default provider were listed. `thread/list` reported `threadSource` as null;
+`thread/read` and `thread/resume` returned the marker. Restart recovery now follows
+these observations.
+
 The session client now multiplexes App Server events and server-initiated
 approval callbacks to the matching `codex-session-ui` thread. Command approval
 choices are restricted to the server-advertised one-shot `accept`, `decline`,

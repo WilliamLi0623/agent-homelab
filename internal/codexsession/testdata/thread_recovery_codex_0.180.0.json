@@ -1,0 +1,47 @@
+{
+  "list": {
+    "data": [
+      {
+        "id": "0199c1de-7a00-7000-8000-000000000013",
+        "originator": "codex-session-ui",
+        "source": "vscode",
+        "threadSource": null,
+        "modelProvider": "openai",
+        "model": "gpt-6.3-astra",
+        "reasoningEffort": "medium",
+        "status": { "type": "notLoaded" },
+        "ephemeral": false,
+        "preview": "hello",
+        "cwd": "C:\\src\\project",
+        "createdAt": 1798204890,
+        "updatedAt": 1798204890,
+        "parentThreadId": null,
+        "name": null,
+        "turns": []
+      },
+      {
+        "id": "0199c1de-7a00-7000-8000-000000000012",
+        "originator": "codex-session-ui",
+        "source": "vscode",
+        "threadSource": null,
+        "modelProvider": "osc",
+        "model": "muse-spark-1.3-contributor",
+        "reasoningEffort": "xhigh",
+        "status": { "type": "notLoaded" },
+        "ephemeral": false,
+        "preview": "hello",
+        "cwd": "C:\\src\\project",
+        "createdAt": 1798204889,
+        "updatedAt": 1798204889,
+        "parentThreadId": null,
+        "name": null,
+        "turns": []
+      }
+    ],
+    "nextCursor": null
+  },
+  "threadSourceOnRead": {
+    "0199c1de-7a00-7000-8000-000000000013": null,
+    "0199c1de-7a00-7000-8000-000000000012": "codex-session-ui"
+  }
+}

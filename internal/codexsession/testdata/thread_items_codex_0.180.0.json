@@ -1,0 +1,54 @@
+{
+  "data": [
+    {
+      "turnId": "turn-1",
+      "item": {
+        "type": "agentMessage",
+        "moderation": null,
+        "id": "msg_2",
+        "text": "All done.",
+        "phase": "final_answer",
+        "memoryCitation": null,
+        "delivery": null,
+        "questions": null,
+        "fileEnvironment": null,
+        "startedAtMs": 1798216434130,
+        "completedAtMs": 1798216434130
+      },
+      "startedAtMs": 1798216434130,
+      "completedAtMs": 1798216434130
+    },
+    {
+      "turnId": "turn-1",
+      "item": {
+        "type": "agentMessage",
+        "moderation": null,
+        "id": "msg_1",
+        "text": "Working on it.",
+        "phase": "commentary",
+        "memoryCitation": null,
+        "delivery": null,
+        "questions": null,
+        "fileEnvironment": null,
+        "startedAtMs": 1798216434127,
+        "completedAtMs": 1798216434127
+      },
+      "startedAtMs": 1798216434127,
+      "completedAtMs": 1798216434127
+    },
+    {
+      "turnId": "turn-1",
+      "item": {
+        "type": "userMessage",
+        "id": "user_1",
+        "clientId": null,
+        "content": [{ "type": "text", "text": "hello", "text_elements": [] }],
+        "startedAtMs": 1798216434118,
+        "completedAtMs": 1798216434118
+      },
+      "startedAtMs": 1798216434118,
+      "completedAtMs": 1798216434118
+    }
+  ],
+  "nextCursor": null
+}

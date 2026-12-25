@@ -16,7 +16,8 @@ const REFUSED = new Set([400, 401, 403, 404, 413]);
 const asError = (cause: unknown): UIErrorLike => asUIError(cause, "error.session.generic");
 
 // The open session first, then those with a running turn, the most recently
-// opened first. The server keeps the notices of the others for later.
+// opened first. For the others the server keeps the turn events and approvals,
+// and at most a queue of live text; the history has the text it drops.
 export function followedSessions(state: SessionsState, selectedID: string | undefined): string[] {
   const rank = (id: string) => {
     const index = state.opened.indexOf(id);
@@ -117,6 +118,8 @@ export function useSessionFeeds({ state, dispatch, selectedID, sessions, probe }
   // Streams
   const replying = useRef(new Map<string, string>());
   const receive = useCallback((id: string, notice: SessionNotice) => {
+    // Every new stream reports the end of the last turn again.
+    if (notice.type === "turn/completed" && latest.current.state.feeds[id]?.lastCompleted === notice.turn_id) return;
     dispatch({ type: "notice", id, notice, at: Date.now() });
     const open = latest.current.selectedID === id;
     if (notice.type === "assistant_delta" && open && replying.current.get(id) !== notice.turn_id) {

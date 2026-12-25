@@ -205,7 +205,8 @@ func run() error {
 	if err != nil {
 		return errors.New("Codex App Server initialization failed; no thread was created")
 	}
-	recoveryCtx, cancelRecovery := context.WithTimeout(ctx, 10*time.Second)
+	// Every recovered session is loaded in turn, which takes up to some 0.3 s each.
+	recoveryCtx, cancelRecovery := context.WithTimeout(ctx, time.Minute)
 	_, err = sessions.RecoverListedThreads(recoveryCtx)
 	cancelRecovery()
 	if err != nil {

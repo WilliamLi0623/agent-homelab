@@ -31,6 +31,7 @@ type AppServerThread struct {
 	UpdatedAt       int64   `json:"updatedAt"`
 	ParentThreadID  *string `json:"parentThreadId"`
 	ThreadSource    *string `json:"threadSource"`
+	Originator      *string `json:"originator"`
 	Ephemeral       bool    `json:"ephemeral"`
 }
 
@@ -76,7 +77,7 @@ func (c *AppServerClient) Initialize(ctx context.Context) error {
 	var result json.RawMessage
 	if err := c.protocol.Call(ctx, "initialize", map[string]any{
 		"clientInfo": map[string]string{
-			"name":    "codex-session-ui",
+			"name":    sessionUIServiceName, // recorded as the originator of its threads
 			"title":   "Codex Local Session UI",
 			"version": "0.1.0",
 		},
@@ -391,17 +392,44 @@ func (c *AppServerClient) ResumeThread(ctx context.Context, threadID string) (Ap
 	return thread, nil
 }
 
+// ReadThread returns a stored thread's metadata, with its threadSource, without
+// loading the thread.
+func (c *AppServerClient) ReadThread(ctx context.Context, threadID string) (AppServerThread, error) {
+	if threadID == "" {
+		return AppServerThread{}, errors.New("thread ID is required")
+	}
+	if err := c.Initialize(ctx); err != nil {
+		return AppServerThread{}, err
+	}
+	var response struct {
+		Thread AppServerThread `json:"thread"`
+	}
+	if err := c.protocol.Call(ctx, "thread/read", map[string]any{"threadId": threadID, "includeTurns": false}, &response); err != nil {
+		return AppServerThread{}, err
+	}
+	if response.Thread.ID != threadID {
+		return AppServerThread{}, errors.New("App Server read did not return the requested thread metadata")
+	}
+	return response.Thread, nil
+}
+
+// ListThreads lists the threads that a client of this kind may have started, for
+// every provider. Observed with codex-cli 0.180.0: a thread started over stdio has
+// the source "vscode", not "appServer"; without modelProviders only the threads of
+// the configured default provider are listed; and threadSource is always null here,
+// so ReadThread has to tell which threads are this client's own.
 func (c *AppServerClient) ListThreads(ctx context.Context, limit int, cursor string) (ThreadPage, error) {
-	return c.listThreads(ctx, limit, cursor, true)
+	return c.listThreads(ctx, limit, cursor, map[string]any{"sourceKinds": []string{"vscode", "appServer"}, "modelProviders": []string{}})
 }
 
-// ListSessionThreads observes the epoch's CODEX_HOME without source filters.
-// A stray thread from another source still counts in E4/E5's decision.
+// ListSessionThreads observes the epoch's CODEX_HOME with the App Server's default
+// filters: interactive sources and the configured default provider. It adds none of
+// its own, so a stray thread within them still counts in E4/E5's decision.
 func (c *AppServerClient) ListSessionThreads(ctx context.Context, limit int, cursor string) (ThreadPage, error) {
-	return c.listThreads(ctx, limit, cursor, false)
+	return c.listThreads(ctx, limit, cursor, nil)
 }
 
-func (c *AppServerClient) listThreads(ctx context.Context, limit int, cursor string, appServerOnly bool) (ThreadPage, error) {
+func (c *AppServerClient) listThreads(ctx context.Context, limit int, cursor string, filters map[string]any) (ThreadPage, error) {
 	if err := c.Initialize(ctx); err != nil {
 		return ThreadPage{}, err
 	}
@@ -409,8 +437,8 @@ func (c *AppServerClient) listThreads(ctx context.Context, limit int, cursor str
 		return ThreadPage{}, errors.New("thread page size must be between 1 and 100")
 	}
 	params := map[string]any{"limit": limit, "sortDirection": "desc"}
-	if appServerOnly {
-		params["sourceKinds"] = []string{"appServer"}
+	for name, value := range filters {
+		params[name] = value
 	}
 	if cursor != "" {
 		params["cursor"] = cursor

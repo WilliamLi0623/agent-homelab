@@ -9,7 +9,8 @@ import (
 
 const (
 	maxHistoryTurns       = 20
-	maxHistoryItemsTurn   = 100
+	maxHistoryItemsPage   = 100
+	maxHistoryItemPages   = 40 // item pages of one read, all turns together
 	maxHistoryMessages    = 200
 	maxHistoryMessageSize = 32 << 10
 	maxHistoryTotalSize   = 512 << 10
@@ -25,6 +26,27 @@ type HistoryMessage struct {
 type SessionHistory struct {
 	Messages  []HistoryMessage `json:"messages"`
 	Truncated bool             `json:"truncated"`
+}
+
+// historyItem returns the item of a thread/items/list entry. The App Server wraps
+// it as {"turnId":...,"item":{...}}; an entry that is the item itself is accepted
+// too. It reports false when neither form gives an item with an id and a type.
+func historyItem(entry json.RawMessage) (json.RawMessage, bool) {
+	var fields struct {
+		ID   string          `json:"id"`
+		Type string          `json:"type"`
+		Item json.RawMessage `json:"item"`
+	}
+	if json.Unmarshal(entry, &fields) != nil {
+		return nil, false
+	}
+	if fields.Type == "" && len(fields.Item) > 0 {
+		entry = fields.Item
+		if json.Unmarshal(entry, &fields) != nil {
+			return nil, false
+		}
+	}
+	return entry, fields.ID != "" && fields.Type != ""
 }
 
 func visibleHistoryItem(raw json.RawMessage) (HistoryMessage, bool) {
@@ -51,7 +73,9 @@ func visibleHistoryItem(raw json.RawMessage) (HistoryMessage, bool) {
 			}
 		}
 	case "agentMessage":
-		if item.Phase != "" && item.Phase != "commentary" && item.Phase != "final_answer" {
+		switch item.Phase {
+		case "", "commentary", "partial_answer", "final_answer":
+		default:
 			return HistoryMessage{}, false
 		}
 		message.Role = "assistant"
@@ -104,44 +128,62 @@ func (m *SessionManager) History(ctx context.Context, threadID string) (SessionH
 	groups := make([][]HistoryMessage, 0, len(turns.Items))
 	textBytes := 0
 	truncated := turns.NextCursor != ""
+	pagesLeft := maxHistoryItemPages
 	for _, rawTurn := range turns.Items {
 		var turn turnRecord
 		if err := json.Unmarshal(rawTurn, &turn); err != nil || turn.ID == "" {
 			return SessionHistory{}, errors.New("App Server returned malformed turn history")
 		}
-		page, err := m.client.ListItems(ctx, threadID, turn.ID, maxHistoryItemsTurn, "")
-		if err != nil {
-			return SessionHistory{}, err
-		}
-		if page.NextCursor != "" {
+		if pagesLeft == 0 {
 			truncated = true
+			break
 		}
-		group := make([]HistoryMessage, 0, len(page.Items))
-		for _, rawItem := range page.Items {
-			message, ok := visibleHistoryItem(rawItem)
-			if !ok {
-				continue
+		var group []HistoryMessage
+		cursor, full := "", false
+		for !full {
+			page, err := m.client.ListItems(ctx, threadID, turn.ID, maxHistoryItemsPage, cursor)
+			if err != nil {
+				return SessionHistory{}, err
 			}
-			remaining := maxHistoryTotalSize - textBytes
-			if remaining <= 0 {
-				truncated = true
+			pagesLeft--
+			known := len(page.Items) == 0
+			for _, entry := range page.Items {
+				rawItem, ok := historyItem(entry)
+				if !ok {
+					continue
+				}
+				known = true
+				message, ok := visibleHistoryItem(rawItem)
+				if !ok {
+					continue
+				}
+				message, ok = fitHistoryMessage(message, maxHistoryTotalSize-textBytes)
+				if !ok {
+					full = true
+					break
+				}
+				if message.Truncated {
+					truncated = true
+				}
+				textBytes += len(message.Text)
+				group = append(group, message)
+				if len(group) >= maxHistoryMessages || textBytes >= maxHistoryTotalSize {
+					full = true
+					break
+				}
+			}
+			if !known {
+				// An unknown form must not look like an empty conversation.
+				return SessionHistory{}, errors.New("App Server returned item history in an unknown form")
+			}
+			if page.NextCursor == "" {
 				break
 			}
-			message, ok = fitHistoryMessage(message, remaining)
-			if !ok {
-				truncated = true
-				textBytes = maxHistoryTotalSize
-				break
+			if page.NextCursor == cursor {
+				return SessionHistory{}, errors.New("App Server item list repeated a pagination cursor")
 			}
-			if message.Truncated {
-				truncated = true
-			}
-			textBytes += len(message.Text)
-			group = append(group, message)
-			if len(group) >= maxHistoryMessages || textBytes >= maxHistoryTotalSize {
-				truncated = true
-				break
-			}
+			cursor = page.NextCursor
+			full = full || pagesLeft == 0
 		}
 		for left, right := 0, len(group)-1; left < right; left, right = left+1, right-1 {
 			group[left], group[right] = group[right], group[left]
@@ -149,7 +191,9 @@ func (m *SessionManager) History(ctx context.Context, threadID string) (SessionH
 		if len(group) > 0 {
 			groups = append(groups, group)
 		}
-		if len(group) >= maxHistoryMessages || textBytes >= maxHistoryTotalSize {
+		if full {
+			// The rest of this turn was not read. Older turns would hide the gap.
+			truncated = true
 			break
 		}
 	}
