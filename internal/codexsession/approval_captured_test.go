@@ -48,6 +48,9 @@ func assertCapturedApproval(t *testing.T, approval ApprovalRequest) {
 	if string(approval.RequestID) != "0" || approval.ThreadID != capturedApprovalThreadID || approval.TurnID != capturedApprovalTurnID || approval.ItemID != "call_1" {
 		t.Fatalf("captured approval ids=%+v", approval)
 	}
+	if approval.PublicID != "MA" || approval.Method != "item/commandExecution/requestApproval" || approval.Kind != "command" || approval.Reason != "Create the probe folder?" {
+		t.Fatalf("captured approval public id=%q method=%q kind=%q reason=%q", approval.PublicID, approval.Method, approval.Kind, approval.Reason)
+	}
 	if approval.Command != capturedApprovalCommand || approval.CWD != capturedApprovalCWD {
 		t.Fatalf("captured approval command=%q cwd=%q", approval.Command, approval.CWD)
 	}
