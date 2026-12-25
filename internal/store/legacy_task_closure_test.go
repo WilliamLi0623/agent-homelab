@@ -186,7 +186,7 @@ func TestLegacyTaskClosureClosesAllThirteenSheetTasks(t *testing.T) {
 		if _, _, err := reopened.RetryTask(ctx, task); !errors.Is(err, ErrTaskClosedByLegacySettlement) {
 			t.Fatalf("%s retry after closure: %v", name, err)
 		}
-		if _, _, err := reopened.RetryTaskWithRoute(ctx, task, AttemptRouteSnapshot{Mode: "normal", Generation: 1, Role: "worker", Provider: "p", Model: "m", WireAPI: "responses", ReasoningEffort: "high", BaseURL: "https://example.invalid/v1", SecretName: "worker-route", SecretKey: "api-key"}); !errors.Is(err, ErrTaskClosedByLegacySettlement) {
+		if _, _, err := reopened.RetryTaskWithRoute(ctx, task, "worker", AttemptRouteSnapshot{Mode: "normal", Generation: 1, Role: "worker", Provider: "p", Model: "m", WireAPI: "responses", ReasoningEffort: "high", BaseURL: "https://example.invalid/v1", SecretName: "worker-route", SecretKey: "api-key"}); !errors.Is(err, ErrTaskClosedByLegacySettlement) {
 			t.Fatalf("%s retry with route after closure: %v", name, err)
 		}
 		if err := reopened.CheckExecutionAdmission(ctx, task, attempt); err == nil {

@@ -190,11 +190,20 @@ func (s *Store) ReplaceAttemptRoute(context.Context, string, string, AttemptRout
 
 // StartAttemptWithRoute creates an attempt and its route snapshot atomically.
 func (s *Store) StartAttemptWithRoute(ctx context.Context, taskID, role string, route AttemptRouteSnapshot) (domain.Task, domain.Attempt, error) {
-	if err := validateAttemptRoute(route); err != nil {
+	if err := validateRequestedRole(role, route); err != nil {
 		return domain.Task{}, domain.Attempt{}, err
 	}
-	if route.Role != role && !(role == "worker-strong" && route.Role == "worker") {
-		return domain.Task{}, domain.Attempt{}, fmt.Errorf("%w: route role %q does not match requested role %q", ErrInvalidRoutingState, route.Role, role)
-	}
 	return s.startAttempt(ctx, taskID, role, &route)
+}
+
+// validateRequestedRole checks the route and that it serves the requested
+// role; the strong tier is a worker route recorded under its own marker.
+func validateRequestedRole(role string, route AttemptRouteSnapshot) error {
+	if err := validateAttemptRoute(route); err != nil {
+		return err
+	}
+	if route.Role != role && !(role == "worker-strong" && route.Role == "worker") {
+		return fmt.Errorf("%w: route role %q does not match requested role %q", ErrInvalidRoutingState, route.Role, role)
+	}
+	return nil
 }

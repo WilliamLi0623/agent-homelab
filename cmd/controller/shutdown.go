@@ -15,7 +15,8 @@ import (
 const (
 	// shutdownGracePeriod bounds how long a stop waits for in-flight requests
 	// after the listener closes. Requests still running then (event streams,
-	// a stalled exchange) are cut, as a client disconnect would cut them.
+	// a stalled exchange) are cut, as a client disconnect would cut them. An
+	// accepted dispatch outlives that cut: storeCloseGracePeriod bounds it.
 	shutdownGracePeriod = 30 * time.Second
 	// storeCloseGracePeriod bounds waiting for cut requests to return and for
 	// the observation loop to end its pass before SQLite closes. Together the

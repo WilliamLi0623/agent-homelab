@@ -790,7 +790,7 @@ func (s *Server) retryTask(writer http.ResponseWriter, request *http.Request) {
 			writeJSON(writer, http.StatusServiceUnavailable, map[string]string{"error": "worker route is not available"})
 			return
 		}
-		task, attempt, err = s.store.RetryTaskWithRoute(request.Context(), request.PathValue("id"), routeSnapshot(route))
+		task, attempt, err = s.store.RetryTaskWithRoute(request.Context(), request.PathValue("id"), profile, routeSnapshot(route))
 	} else {
 		task, attempt, err = s.store.RetryTask(request.Context(), request.PathValue("id"))
 	}

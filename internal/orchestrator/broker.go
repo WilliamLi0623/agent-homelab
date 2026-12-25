@@ -4,11 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/executor/k3s"
 	"github.com/WilliamLi0623/agent-homelab/internal/modelrouter"
 	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
+
+// dispatchTimeout bounds one dispatch after it left its caller's context: the
+// wait for earlier clones, then clone, start and Job creation. When it ends,
+// the capacity adapter still records the outcome of an operation in progress.
+const dispatchTimeout = 15 * time.Minute
 
 type Claim struct {
 	ID         string
@@ -73,6 +79,12 @@ func NewPrepared(capacity Capacity, executor Executor, preparer JobPreparer) (*B
 	}
 	return &Broker{capacity: capacity, executor: executor, preparer: preparer}, nil
 }
+
+// Dispatch provisions capacity and creates the attempt's Job. An accepted
+// dispatch belongs to the Controller, not to the connection that asked for it:
+// a client that disconnects or times out does not stop it between two external
+// operations. Stopping it is the task cancellation's job, which every admission
+// checks in the ledger.
 func (b *Broker) Dispatch(ctx context.Context, r Request) (Dispatch, error) {
 	if r.TaskID == "" || r.AttemptID == "" {
 		return Dispatch{}, fmt.Errorf("task and attempt IDs are required")
@@ -86,6 +98,12 @@ func (b *Broker) Dispatch(ctx context.Context, r Request) (Dispatch, error) {
 	if r.Route.Role != modelrouter.RoleWorker {
 		return Dispatch{}, fmt.Errorf("invalid resolved route: role %q cannot be dispatched to a worker", r.Route.Role)
 	}
+	if err := ctx.Err(); err != nil {
+		// The caller left before anything was recorded or submitted.
+		return Dispatch{}, err
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dispatchTimeout)
+	defer cancel()
 	jobRequest := k3s.JobRequest{TaskID: r.TaskID, AttemptID: r.AttemptID, ModelProfile: r.ModelProfile, Route: r.Route, Prompt: r.Prompt, Repository: r.Repository, BaseRef: r.BaseRef, WorkspacePath: r.WorkspacePath, ValidationCommand: r.ValidationCommand}
 	if b.preparer != nil {
 		var err error

@@ -218,20 +218,21 @@ func (s *Store) CancelTask(ctx context.Context, id string) (domain.Task, error) 
 }
 
 func (s *Store) RetryTask(ctx context.Context, id string) (domain.Task, domain.Attempt, error) {
-	return s.retryTask(ctx, id, nil)
+	return s.retryTask(ctx, id, "worker", nil)
 }
 
 // RetryTaskWithRoute creates a retry and its route snapshot atomically. The
 // route is validated before the transaction begins and cannot be changed
-// after the attempt is committed.
-func (s *Store) RetryTaskWithRoute(ctx context.Context, id string, route AttemptRouteSnapshot) (domain.Task, domain.Attempt, error) {
-	if err := validateAttemptRoute(route); err != nil {
+// after the attempt is committed. role is the requested worker tier, recorded
+// as the attempt's profile exactly as StartAttemptWithRoute records it.
+func (s *Store) RetryTaskWithRoute(ctx context.Context, id, role string, route AttemptRouteSnapshot) (domain.Task, domain.Attempt, error) {
+	if err := validateRequestedRole(role, route); err != nil {
 		return domain.Task{}, domain.Attempt{}, err
 	}
-	return s.retryTask(ctx, id, &route)
+	return s.retryTask(ctx, id, role, &route)
 }
 
-func (s *Store) retryTask(ctx context.Context, id string, route *AttemptRouteSnapshot) (domain.Task, domain.Attempt, error) {
+func (s *Store) retryTask(ctx context.Context, id, modelProfile string, route *AttemptRouteSnapshot) (domain.Task, domain.Attempt, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.Task{}, domain.Attempt{}, fmt.Errorf("begin task retry: %w", err)
@@ -273,10 +274,6 @@ func (s *Store) retryTask(ctx context.Context, id string, route *AttemptRouteSna
 	var latestNumber int
 	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(attempt_number), 0) FROM task_attempts WHERE task_id = ?", task.ID).Scan(&latestNumber); err != nil {
 		return domain.Task{}, domain.Attempt{}, fmt.Errorf("find attempt number: %w", err)
-	}
-	modelProfile := "worker"
-	if route != nil {
-		modelProfile = route.Role
 	}
 	attempt := domain.NewAttempt(newStoreID("attempt"), task.ID, latestNumber+1, modelProfile)
 	now := time.Now().UTC().Format(time.RFC3339Nano)
