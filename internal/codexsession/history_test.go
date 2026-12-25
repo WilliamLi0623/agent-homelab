@@ -3,6 +3,7 @@ package codexsession
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"reflect"
 	"testing"
 )
@@ -119,5 +120,74 @@ func TestSessionManagerHistoryRejectsUnregisteredThread(t *testing.T) {
 	manager := &SessionManager{client: client, sessions: map[string]*ManagedSession{}}
 	if _, err := manager.History(context.Background(), "foreign-thread"); err == nil {
 		t.Fatal("history for an unregistered thread succeeded")
+	}
+}
+
+// historyOfItems reads the history of a session with one turn, for which the App
+// Server answers thread/items/list with the given page.
+func historyOfItems(t *testing.T, page json.RawMessage) (SessionHistory, error) {
+	t.Helper()
+	client, serverConn := newFakeAppServerClient(t)
+	manager := &SessionManager{client: client, sessions: map[string]*ManagedSession{"thread-1": {}}}
+	go func() {
+		initializeFakeAppServer(t, serverConn)
+		turns := readAppServerRequest(t, serverConn)
+		writeAppServerResponse(t, serverConn, turns.ID, map[string]any{"data": []any{map[string]any{"id": "turn-1"}}})
+		items := readAppServerRequest(t, serverConn)
+		writeAppServerResponse(t, serverConn, items.ID, page)
+	}()
+	return manager.History(testAppServerContext(t), "thread-1")
+}
+
+// The fixture was captured from codex-cli 0.180.0 over `app-server --listen
+// stdio://` with a temporary CODEX_HOME and a loopback provider; identifiers are
+// replaced. Each entry holds its item under "item". The flat form has the item's
+// fields in the entry itself.
+func TestSessionManagerHistoryReadsWrappedAndFlatItems(t *testing.T) {
+	wrapped, err := os.ReadFile("testdata/thread_items_codex_0.180.0.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conversation := []HistoryMessage{
+		{ID: "user_1", Role: "user", Text: "hello"},
+		{ID: "msg_1", Role: "assistant", Text: "Working on it."},
+		{ID: "msg_2", Role: "assistant", Text: "All done."},
+	}
+	for _, test := range []struct {
+		name, page string
+		want       []HistoryMessage
+	}{
+		{"wrapped", string(wrapped), conversation},
+		{"flat", `{"data":[
+			{"id":"msg_2","type":"agentMessage","phase":"final_answer","text":"All done."},
+			{"id":"msg_1","type":"agentMessage","phase":"commentary","text":"Working on it."},
+			{"id":"user_1","type":"userMessage","content":[{"type":"text","text":"hello"}]}]}`, conversation},
+		{"entries without a visible message are left out", `{"data":[
+			{"turnId":"turn-1","item":{"id":"r1","type":"reasoning","text":"private"}},
+			{"turnId":"turn-1","item":null},
+			{"turnId":"turn-1","item":"text"},
+			{"turnId":"turn-1","item":{"type":"agentMessage","text":"no id"}},
+			{"turnId":"turn-1","item":{"id":"msg_1","type":"agentMessage","text":"Working on it."}}]}`, conversation[1:2]},
+		{"only items that are not shown", `{"data":[{"turnId":"turn-1","item":{"id":"r1","type":"reasoning","text":"private"}}]}`, []HistoryMessage{}},
+		{"no items", `{"data":[]}`, []HistoryMessage{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			history, err := historyOfItems(t, json.RawMessage(test.page))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(history.Messages, test.want) {
+				t.Fatalf("messages=%+v, want %+v", history.Messages, test.want)
+			}
+		})
+	}
+}
+
+// A page in a form this client does not know must not look like an empty
+// conversation, which a user would read as "the message was not sent".
+func TestSessionManagerHistoryReportsAPageWithoutAnyKnownItem(t *testing.T) {
+	history, err := historyOfItems(t, json.RawMessage(`{"data":[{"turnId":"turn-1","entry":{"id":"msg_1","type":"agentMessage","text":"hi"}}]}`))
+	if err == nil {
+		t.Fatalf("history=%+v, want an error", history)
 	}
 }

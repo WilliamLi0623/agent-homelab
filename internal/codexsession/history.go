@@ -27,6 +27,27 @@ type SessionHistory struct {
 	Truncated bool             `json:"truncated"`
 }
 
+// historyItem returns the item of a thread/items/list entry. The App Server wraps
+// it as {"turnId":...,"item":{...}}; an entry that is the item itself is accepted
+// too. It reports false when neither form gives an item with an id and a type.
+func historyItem(entry json.RawMessage) (json.RawMessage, bool) {
+	var fields struct {
+		ID   string          `json:"id"`
+		Type string          `json:"type"`
+		Item json.RawMessage `json:"item"`
+	}
+	if json.Unmarshal(entry, &fields) != nil {
+		return nil, false
+	}
+	if fields.Type == "" && len(fields.Item) > 0 {
+		entry = fields.Item
+		if json.Unmarshal(entry, &fields) != nil {
+			return nil, false
+		}
+	}
+	return entry, fields.ID != "" && fields.Type != ""
+}
+
 func visibleHistoryItem(raw json.RawMessage) (HistoryMessage, bool) {
 	var item struct {
 		ID      string `json:"id"`
@@ -117,7 +138,13 @@ func (m *SessionManager) History(ctx context.Context, threadID string) (SessionH
 			truncated = true
 		}
 		group := make([]HistoryMessage, 0, len(page.Items))
-		for _, rawItem := range page.Items {
+		known := len(page.Items) == 0
+		for _, entry := range page.Items {
+			rawItem, ok := historyItem(entry)
+			if !ok {
+				continue
+			}
+			known = true
 			message, ok := visibleHistoryItem(rawItem)
 			if !ok {
 				continue
@@ -142,6 +169,10 @@ func (m *SessionManager) History(ctx context.Context, threadID string) (SessionH
 				truncated = true
 				break
 			}
+		}
+		if !known {
+			// An unknown form must not look like an empty conversation.
+			return SessionHistory{}, errors.New("App Server returned item history in an unknown form")
 		}
 		for left, right := 0, len(group)-1; left < right; left, right = left+1, right-1 {
 			group[left], group[right] = group[right], group[left]
