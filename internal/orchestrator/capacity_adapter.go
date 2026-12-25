@@ -23,9 +23,14 @@ var (
 	ErrCapacityPreflightUnavailable = errors.New("capacity target VMID preflight unavailable; nothing was submitted")
 )
 
-// releaseCheckpointTimeout bounds persisting one release outcome after its
-// external operation was submitted.
+// releaseCheckpointTimeout bounds persisting one provisioning or release
+// outcome after its external operation was submitted.
 const releaseCheckpointTimeout = 10 * time.Second
+
+// provisioningStepTimeout bounds one admitted clone or start, including the
+// observation of its task. It is longer than the runtime's own bounds (one
+// exchange plus the task wait), so in normal operation those decide first.
+const provisioningStepTimeout = 5 * time.Minute
 
 var _ Capacity = (*CapacityAdapter)(nil)
 
@@ -65,6 +70,10 @@ type CapacityAdapter struct {
 	// same worker may still be submitted or in flight.
 	provisioningMu sync.Mutex
 	provisioning   map[string]struct{}
+	// cloneSlot admits one clone at a time. It is taken before the clone is
+	// admitted in the ledger: a caller that stops waiting for it has submitted
+	// nothing and can still withdraw its reservation.
+	cloneSlot chan struct{}
 	// beforeReleaseIntent is a test seam called after a Release decided what
 	// to submit and before its first intent is written. Production leaves it
 	// nil.
@@ -101,7 +110,7 @@ func NewControlledCapacityAdapter(database *store.Store, manager *capacity.Manag
 	return adapter, nil
 }
 func NewCapacityAdapterWithConfig(database *store.Store, manager *capacity.Manager, config CapacityAdapterConfig) *CapacityAdapter {
-	return &CapacityAdapter{store: database, manager: manager, config: config, releaseOps: config.ReleaseOperations}
+	return &CapacityAdapter{store: database, manager: manager, config: config, releaseOps: config.ReleaseOperations, cloneSlot: make(chan struct{}, 1)}
 }
 
 func (a *CapacityAdapter) Create(ctx context.Context, request ClaimRequest) (Claim, error) {
@@ -129,6 +138,65 @@ func (a *CapacityAdapter) Claim(ctx context.Context, request CapacityClaimReques
 	return a.claim(ctx, request)
 }
 
+// recordOutcome persists what is already known about a claim on a detached,
+// bounded context. The outcome must reach the ledger although the caller is
+// gone: a lost one strands the claim in a phase that nothing settles.
+func recordOutcome(ctx context.Context, write func(context.Context) error) error {
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseCheckpointTimeout)
+	defer cancel()
+	return write(writeCtx)
+}
+
+func (a *CapacityAdapter) refuseClaim(ctx context.Context, claim store.CapacityClaim) error {
+	return recordOutcome(ctx, func(ctx context.Context) error { return a.store.RefuseCapacityClaim(ctx, claim) })
+}
+
+func (a *CapacityAdapter) markClaimUnknown(ctx context.Context, claim store.CapacityClaim) error {
+	return recordOutcome(ctx, func(ctx context.Context) error {
+		return a.store.TransitionCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityCreating, store.CapacityUnknown)
+	})
+}
+
+// admitMutation records the intent to clone or start. It is detached so that
+// a caller leaving at this moment cannot make the admission itself uncertain.
+func (a *CapacityAdapter) admitMutation(ctx context.Context, claim store.CapacityClaim, phase string) error {
+	return recordOutcome(ctx, func(ctx context.Context) error {
+		return a.store.BeginCapacityMutation(ctx, claim.TaskID, claim.AttemptID, phase)
+	})
+}
+
+// cloneWorker waits for the clone slot, admits the clone and submits it once.
+// admitted reports whether the CLONE admission is recorded. Until then the
+// caller's context may stop it; an admitted clone is observed to its end, as
+// giving up on it would only turn a known outcome into an UNKNOWN one.
+func (a *CapacityAdapter) cloneWorker(ctx context.Context, claim store.CapacityClaim, request capacity.CreateRequest) (node capacity.Node, admitted bool, err error) {
+	select {
+	case a.cloneSlot <- struct{}{}:
+		defer func() { <-a.cloneSlot }()
+	case <-ctx.Done():
+	}
+	if ctx.Err() != nil {
+		return capacity.Node{}, false, fmt.Errorf("%w: dispatch ended before the clone was admitted: %w", capacity.ErrRejected, context.Cause(ctx))
+	}
+	if err := a.admitMutation(ctx, claim, "CLONE"); err != nil {
+		return capacity.Node{}, false, err
+	}
+	cloneCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), provisioningStepTimeout)
+	defer cancel()
+	node, err = a.manager.Create(cloneCtx, request)
+	return node, true, err
+}
+
+func (a *CapacityAdapter) startWorker(ctx context.Context, node capacity.Node) error {
+	startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), provisioningStepTimeout)
+	defer cancel()
+	return a.manager.Start(startCtx, node)
+}
+
+// claim reserves and provisions the attempt's worker. The caller's context
+// governs it only while nothing was submitted, and a caller that leaves then
+// has its reservation withdrawn. Once the clone is admitted the provisioning
+// runs to a recorded outcome on its own bounded contexts.
 func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimRequest) (store.CapacityClaim, error) {
 	blocked := map[int]struct{}{}
 	for tries := 0; tries < 1000; tries++ {
@@ -136,11 +204,17 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 		if err := a.store.ClearRefusedCapacityAdmission(ctx, request.TaskID, request.AttemptID); err != nil {
 			return store.CapacityClaim{}, err
 		}
-		claim, created, err := a.store.ClaimCapacityExcluding(ctx, store.CapacityClaimRequest{
-			TaskID: request.TaskID, AttemptID: request.AttemptID, Generation: request.Generation,
-			Priority: request.Priority, VMID: request.VMID,
-		}, blocked)
-		if err != nil {
+		// Detached: a caller leaving at its commit must not lose track of an
+		// inserted reservation. The preflight below then withdraws it.
+		var claim store.CapacityClaim
+		var created bool
+		if err := recordOutcome(ctx, func(ctx context.Context) (err error) {
+			claim, created, err = a.store.ClaimCapacityExcluding(ctx, store.CapacityClaimRequest{
+				TaskID: request.TaskID, AttemptID: request.AttemptID, Generation: request.Generation,
+				Priority: request.Priority, VMID: request.VMID,
+			}, blocked)
+			return err
+		}); err != nil {
 			return store.CapacityClaim{}, err
 		}
 		if !created {
@@ -195,13 +269,13 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 			// writer lock and withdraws both through the durable REFUSED record,
 			// so a later dispatch of the attempt starts from a fresh claim. A
 			// claim with any admitted mutation never reaches this branch.
-			if refuseErr := a.store.RefuseCapacityClaim(ctx, claim); refuseErr != nil {
+			if refuseErr := a.refuseClaim(ctx, claim); refuseErr != nil {
 				return claim, fmt.Errorf("%w: %w: withdraw reservation after failed preflight: %w", ErrCapacityPreflightUnavailable, ErrCapacityLedgerReconciliation, refuseErr)
 			}
 			return store.CapacityClaim{}, fmt.Errorf("%w: %v", ErrCapacityPreflightUnavailable, err)
 		}
 		if !available {
-			if err := a.store.RefuseCapacityClaim(ctx, claim); err != nil {
+			if err := a.refuseClaim(ctx, claim); err != nil {
 				return claim, err
 			}
 			if request.VMID != 0 {
@@ -210,24 +284,29 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 			blocked[claim.VMID] = struct{}{}
 			continue
 		}
-		// The intent: only the caller that inserted the claim, and only from
-		// the CLAIMED state it observed, may record that it is about to clone.
-		if err := a.store.BeginCapacityMutation(ctx, claim.TaskID, claim.AttemptID, "CLONE"); err != nil {
-			return store.CapacityClaim{}, err
-		}
-		claim.State = store.CapacityCreating
 		templateVMID := request.TemplateVMID
 		if templateVMID == 0 {
 			templateVMID = a.config.TemplateVMID
 		}
-		createdNode, err := a.manager.Create(ctx, capacity.CreateRequest{
+		// The intent: only the caller that inserted the claim, and only from
+		// the CLAIMED state it observed, may record that it is about to clone.
+		createdNode, admitted, err := a.cloneWorker(ctx, claim, capacity.CreateRequest{
 			VMID: claim.VMID, Generation: claim.Generation, TaskID: claim.TaskID,
 			TemplateVMID: templateVMID, Hostname: workerHostname(claim.VMID, claim.Generation),
 			Storage: request.Storage, Bridge: request.Bridge, Cores: request.Cores, MemoryMiB: request.MemoryMiB, DiskGiB: request.DiskGiB,
 			Metadata: workerMetadata(claim),
 		})
+		if !admitted {
+			if errors.Is(err, capacity.ErrRejected) {
+				if cleanupErr := a.refuseClaim(ctx, claim); cleanupErr != nil {
+					return claim, fmt.Errorf("%w: withdraw reservation before clone: %w", ErrCapacityLedgerReconciliation, cleanupErr)
+				}
+			}
+			return store.CapacityClaim{}, err
+		}
+		claim.State = store.CapacityCreating
 		if errors.Is(err, capacity.ErrVMIDOccupied) && !errors.Is(err, capacity.ErrUnknown) {
-			if cleanupErr := a.store.RefuseCapacityClaim(ctx, claim); cleanupErr != nil {
+			if cleanupErr := a.refuseClaim(ctx, claim); cleanupErr != nil {
 				return claim, cleanupErr
 			}
 			if request.VMID != 0 {
@@ -237,7 +316,7 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 			continue
 		}
 		if errors.Is(err, capacity.ErrUnknown) {
-			if persistErr := a.store.TransitionCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityCreating, store.CapacityUnknown); persistErr != nil {
+			if persistErr := a.markClaimUnknown(ctx, claim); persistErr != nil {
 				claim.State = store.CapacityCreating
 				return claim, fmt.Errorf("%w: %w: persist UNKNOWN claim: %w", capacity.ErrUnknown, ErrCapacityLedgerReconciliation, persistErr)
 			}
@@ -246,13 +325,15 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 		}
 		if err != nil {
 			if errors.Is(err, capacity.ErrRejected) {
-				if cleanupErr := a.store.RefuseCapacityClaim(ctx, claim); cleanupErr != nil {
+				if cleanupErr := a.refuseClaim(ctx, claim); cleanupErr != nil {
 					return claim, fmt.Errorf("%w: rejected capacity claim cleanup: %w", ErrCapacityLedgerReconciliation, cleanupErr)
 				}
 			}
 			return claim, err
 		}
-		if err := a.store.RecordCapacityMutation(ctx, claim.TaskID, claim.AttemptID, "CLONE", "CLONED"); err != nil {
+		if err := recordOutcome(ctx, func(ctx context.Context) error {
+			return a.store.RecordCapacityMutation(ctx, claim.TaskID, claim.AttemptID, "CLONE", "CLONED")
+		}); err != nil {
 			return claim, err
 		}
 		// Mark this attempt's start as in flight BEFORE the START admission
@@ -263,7 +344,7 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 		// between the start and its recorded outcome.
 		a.beginProvisioning(claim)
 		defer a.endProvisioning(claim)
-		if err := a.store.BeginCapacityMutation(ctx, claim.TaskID, claim.AttemptID, "START"); err != nil {
+		if err := a.admitMutation(ctx, claim, "START"); err != nil {
 			if errors.Is(err, store.ErrCancellationRequested) {
 				return claim, err
 			}
@@ -272,8 +353,8 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 		if a.afterStartAdmission != nil {
 			a.afterStartAdmission()
 		}
-		if err := a.manager.Start(ctx, createdNode); errors.Is(err, capacity.ErrUnknown) {
-			if persistErr := a.store.TransitionCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityCreating, store.CapacityUnknown); persistErr != nil {
+		if err := a.startWorker(ctx, createdNode); errors.Is(err, capacity.ErrUnknown) {
+			if persistErr := a.markClaimUnknown(ctx, claim); persistErr != nil {
 				claim.State = store.CapacityCreating
 				return claim, fmt.Errorf("%w: %w: persist UNKNOWN claim: %w", capacity.ErrUnknown, ErrCapacityLedgerReconciliation, persistErr)
 			}
@@ -285,7 +366,7 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 			// normal release path; nothing is started again. If this write
 			// fails the claim stays CREATING/START and only a stopped read-back
 			// (ReconcileProvisioning) can settle it.
-			if persistErr := a.store.RecordCapacityStartFailed(ctx, claim); persistErr != nil {
+			if persistErr := recordOutcome(ctx, func(ctx context.Context) error { return a.store.RecordCapacityStartFailed(ctx, claim) }); persistErr != nil {
 				return claim, fmt.Errorf("%w: %w: persist refused start: %w", err, ErrCapacityLedgerReconciliation, persistErr)
 			}
 			claim.State = store.CapacityClaimed
@@ -295,7 +376,7 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 			// until a read-back settles it.
 			return claim, err
 		}
-		if err := a.store.RecordCapacityReady(ctx, claim); err != nil {
+		if err := recordOutcome(ctx, func(ctx context.Context) error { return a.store.RecordCapacityReady(ctx, claim) }); err != nil {
 			return claim, fmt.Errorf("%w: persist completed capacity claim: %w", ErrCapacityLedgerReconciliation, err)
 		}
 		claim.State = store.CapacityClaimed

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -72,6 +73,9 @@ type controllerAssemblyOptions struct {
 	// observeCoordinator lets an in-process test inspect the assembled
 	// worker coordinator. The production assembly leaves it nil.
 	observeCoordinator func(*k3s.WorkerCoordinator)
+	// stopping ends when the Controller begins to stop; from then on no
+	// dispatch submits a new worker clone. nil means never.
+	stopping context.Context
 }
 
 func productionControllerAssembly() controllerAssemblyOptions {

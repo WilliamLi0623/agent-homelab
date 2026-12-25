@@ -51,13 +51,14 @@ func TestInvalidIntakePauseRefusesStartupBeforeSQLite(t *testing.T) {
 }
 
 // writerPrincipal installs a principal that may submit tasks, so a refusal
-// can only come from the intake pause, not from authorization.
-func writerPrincipal(t *testing.T) string {
+// can only come from the intake pause, not from authorization. extraScopes
+// widens it for tests of later steps.
+func writerPrincipal(t *testing.T, extraScopes ...string) string {
 	t.Helper()
 	setRequestAuthTestEnvironment(t)
 	token := strings.Repeat("intake-writer-", 4)
 	hash := sha256.Sum256([]byte(token))
-	body, _ := json.Marshal([]any{map[string]any{"name": "intake-writer", "token_sha256": hex.EncodeToString(hash[:]), "scopes": []string{"read", "task-write"}}})
+	body, _ := json.Marshal([]any{map[string]any{"name": "intake-writer", "token_sha256": hex.EncodeToString(hash[:]), "scopes": append([]string{"read", "task-write"}, extraScopes...)}})
 	path := filepath.Join(privateTempDir(t), "writer-principals.json")
 	if err := os.WriteFile(path, body, 0o600); err != nil {
 		t.Fatal(err)

@@ -513,7 +513,7 @@ func runControlCustodyIntegration(t *testing.T, mode string) {
 			t.Errorf("effects: bundle=%d seal=%d stop=%d release=%d", f.bundles, f.seals, f.stops, release.calls)
 		}
 		f.mu.Unlock()
-		_, next, err := db.RetryTaskWithRoute(ctx, task.ID, store.AttemptRouteSnapshot{Mode: string(route.Mode), Generation: 1, Role: string(route.Role), Provider: route.Provider, Model: route.Model, WireAPI: string(route.WireAPI), ReasoningEffort: route.ReasoningEffort, BaseURL: route.BaseURL, SecretName: route.SecretName, SecretKey: route.SecretKey})
+		_, next, err := db.RetryTaskWithRoute(ctx, task.ID, "worker", store.AttemptRouteSnapshot{Mode: string(route.Mode), Generation: 1, Role: string(route.Role), Provider: route.Provider, Model: route.Model, WireAPI: string(route.WireAPI), ReasoningEffort: route.ReasoningEffort, BaseURL: route.BaseURL, SecretName: route.SecretName, SecretKey: route.SecretKey})
 		if err != nil || next.ID == attempt.ID {
 			t.Fatalf("retry did not create a fresh attempt: %v", err)
 		}

@@ -55,8 +55,10 @@ func newHandler(databasePath string) (http.Handler, func(), error) {
 	return newHandlerWithDispatcher(databasePath, nil)
 }
 
-func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error) {
-	return newHandlerFromEnvironmentWithInstanceLock(databasePath, sessionadmission.AcquireInstanceLock)
+func newHandlerFromEnvironment(stopping context.Context, databasePath string) (http.Handler, func(), error) {
+	assembly := productionControllerAssembly()
+	assembly.stopping = stopping
+	return newHandlerFromEnvironmentWithInstanceLock(databasePath, sessionadmission.AcquireInstanceLock, assembly)
 }
 
 func newHandlerFromEnvironmentWithLock(databasePath string, acquire func(string) error, options ...controllerAssemblyOptions) (http.Handler, func(), error) {
@@ -233,6 +235,10 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 			closeStore()
 			return nil, nil, err
 		}
+	}
+	// Set before the dispatcher is shared with any handler.
+	if assembly.stopping != nil {
+		dispatcher.StopWith(assembly.stopping)
 	}
 	var sessionManager *sessionruntime.Manager
 	var accountService *sessionaccount.Service

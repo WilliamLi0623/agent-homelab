@@ -15,7 +15,9 @@ import (
 const (
 	// shutdownGracePeriod bounds how long a stop waits for in-flight requests
 	// after the listener closes. Requests still running then (event streams,
-	// a stalled exchange) are cut, as a client disconnect would cut them.
+	// a stalled exchange) are cut, as a client disconnect would cut them. An
+	// accepted dispatch outlives that cut: storeCloseGracePeriod bounds it. One
+	// that has not submitted its worker's clone ends when the stop begins.
 	shutdownGracePeriod = 30 * time.Second
 	// storeCloseGracePeriod bounds waiting for cut requests to return and for
 	// the observation loop to end its pass before SQLite closes. Together the
@@ -24,17 +26,21 @@ const (
 )
 
 type controllerRunOptions struct {
-	listen          string
-	database        string
-	build           func(databasePath string) (http.Handler, func(), error)
+	listen   string
+	database string
+	// build assembles the handler. stopping ends when the stop begins, before
+	// in-flight requests are waited for: nothing may start work after it that
+	// could outlive the process.
+	build           func(stopping context.Context, databasePath string) (http.Handler, func(), error)
 	grace           time.Duration
 	storeCloseGrace time.Duration
 	ready           func(net.Addr) // test hook: called once the server is serving
 }
 
 // runController binds, assembles, serves and, on SIGTERM/SIGINT or when ctx
-// ends, stops in this order: close the listener and wait up to grace for
-// in-flight requests (http.Server.Shutdown); cut the remaining connections;
+// ends, stops in this order: end the context given to build, so that a dispatch
+// still queued for its worker's clone withdraws; close the listener and wait up
+// to grace for in-flight requests (http.Server.Shutdown); cut the remaining connections;
 // wait up to storeCloseGrace for their handlers to return; then cancel the
 // observation loop through its runtime context, wait for it and close SQLite
 // (closeStore). It adds no retry and no new durable step: a request or loop
@@ -59,7 +65,7 @@ func runController(parent context.Context, options controllerRunOptions) int {
 		return 1
 	}
 	log.Printf("controller listening on %s", listener.Addr())
-	handler, closeStore, err := options.build(options.database)
+	handler, closeStore, err := options.build(ctx, options.database)
 	if err != nil {
 		_ = listener.Close()
 		log.Printf("controller startup refused: %v", err)
@@ -84,7 +90,9 @@ func runController(parent context.Context, options controllerRunOptions) int {
 		log.Printf("controller server stopped: %v", err)
 		code = 1
 	}
-	stopSignals() // a second signal now takes the default action
+	// A second signal now takes the default action. This also ends ctx when the
+	// server stopped by itself.
+	stopSignals()
 
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), options.grace)
 	err = server.Shutdown(shutdownCtx)

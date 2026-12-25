@@ -197,7 +197,10 @@ func TestRetryTaskWithRoutePersistsNewImmutableSnapshot(t *testing.T) {
 	task := failedTask(t, s, "task-retry-route")
 	insertAttempt(t, s, "attempt-retry-route", task.ID, 1, domain.AttemptExecutionFailed)
 	route := testAttemptRoute()
-	_, retry, err := s.RetryTaskWithRoute(context.Background(), task.ID, route)
+	if _, _, err := s.RetryTaskWithRoute(context.Background(), task.ID, "orchestrator", route); !errors.Is(err, ErrInvalidRoutingState) {
+		t.Fatalf("RetryTaskWithRoute(mismatched role) error = %v, want ErrInvalidRoutingState", err)
+	}
+	_, retry, err := s.RetryTaskWithRoute(context.Background(), task.ID, "worker", route)
 	if err != nil {
 		t.Fatalf("RetryTaskWithRoute() error = %v", err)
 	}
