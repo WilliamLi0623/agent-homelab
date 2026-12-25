@@ -14,7 +14,9 @@ import (
 
 // ReconcileMaintenance submits a worker stop only when this call acquired its
 // durable intent. Every subsequent call, including restart, is read-only until
-// proof allows a separate resource-cleanup admission.
+// proof allows a separate resource-cleanup admission. The proof is the worker's
+// own stop receipt, the platform's record that the original Job failed with no
+// Pod left to run, or the complete absence of the original Job and Pods.
 func (c *WorkerCoordinator) ReconcileMaintenance(ctx context.Context, m store.ExecutionMaintenance) error {
 	var err error
 	m, err = c.database.GetCancellation(ctx, m.ID)
@@ -35,7 +37,16 @@ func (c *WorkerCoordinator) ReconcileMaintenance(ctx context.Context, m store.Ex
 		return nil
 	}
 	in, err := c.database.GetExecutionInput(ctx, m.TaskID, m.AttemptID)
-	if err != nil || !in.CancelRequested || in.CancellationID != m.ID || in.Revision != m.Revision || in.Binding.Validate() != nil {
+	if err != nil || !in.CancelRequested || in.CancellationID != m.ID || in.Revision != m.Revision {
+		return ErrUnknownUnresolved
+	}
+	// The worker of a Job that failed on the platform answers no stop, sent or
+	// not. Its recorded end is the proof the stop was waiting for.
+	if reason, proven := c.platformTerminal(ctx, in); proven {
+		_, _, err := c.database.RecordPlatformTerminal(ctx, in, reason)
+		return err
+	}
+	if in.Binding.Validate() != nil {
 		return ErrUnknownUnresolved
 	}
 	if gone, e := c.originalExecutionGone(ctx, in); e == nil && gone {

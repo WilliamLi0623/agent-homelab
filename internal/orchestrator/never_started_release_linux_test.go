@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,11 +30,21 @@ type neverStartedCluster struct {
 	deleted bool
 	deletes []string
 	calls   []string
+	// mu serializes requests. intercept, when set, may answer one first.
+	mu        sync.Mutex
+	intercept func(*http.Request) (*http.Response, error)
 }
 
 func (c *neverStartedCluster) client() *http.Client {
 	return &http.Client{Transport: syntheticTransport(func(r *http.Request) (*http.Response, error) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
 		c.calls = append(c.calls, r.Method+" "+r.URL.Path)
+		if c.intercept != nil {
+			if response, err := c.intercept(r); response != nil || err != nil {
+				return response, err
+			}
+		}
 		reply := func(v any) (*http.Response, error) {
 			raw, err := json.Marshal(v)
 			if err != nil {

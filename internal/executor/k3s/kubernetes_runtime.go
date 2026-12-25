@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/jsonstrict"
@@ -75,6 +76,9 @@ type KubernetesRuntime struct {
 	config         KubernetesConfig
 	requireRoute   bool
 	requireControl bool
+	// terminalRefusals holds the withheld platform-terminal proofs already
+	// logged by this process.
+	terminalRefusals sync.Map
 }
 
 // NewKubernetesRuntime is the compatibility constructor used by isolated
@@ -239,9 +243,15 @@ type kJob struct {
 		Namespace string            `json:"namespace"`
 	} `json:"metadata"`
 	Status struct {
-		Active    int `json:"active"`
-		Succeeded int `json:"succeeded"`
-		Failed    int `json:"failed"`
+		Active      int `json:"active"`
+		Succeeded   int `json:"succeeded"`
+		Failed      int `json:"failed"`
+		Terminating int `json:"terminating"`
+		Conditions  []struct {
+			Type   string `json:"type"`
+			Status string `json:"status"`
+			Reason string `json:"reason"`
+		} `json:"conditions"`
 	} `json:"status"`
 }
 
@@ -1014,6 +1024,14 @@ func (r *KubernetesRuntime) doJSON(ctx context.Context, method, endpoint string,
 // key: a reply used as evidence of identity or of an effect must not be
 // readable two ways. Mutations are always strict.
 func (r *KubernetesRuntime) exchange(ctx context.Context, method, endpoint string, input any, output any, strict bool) error {
+	return r.exchangeBounded(ctx, method, endpoint, input, output, strict, maxMutationReplyBytes)
+}
+
+// errReplyOversized reports a reply beyond its bound. No byte of it is used.
+var errReplyOversized = errors.New("is oversized")
+
+// exchangeBounded is exchange with the reply bound of one specific read.
+func (r *KubernetesRuntime) exchangeBounded(ctx context.Context, method, endpoint string, input any, output any, strict bool, maxReplyBytes int64) error {
 	ctx, cancel := context.WithTimeout(ctx, kubernetesRequestTimeout)
 	defer cancel()
 	var body io.Reader
@@ -1046,7 +1064,7 @@ func (r *KubernetesRuntime) exchange(ctx context.Context, method, endpoint strin
 	mutation := method != http.MethodGet
 	// Every reply is read through the bound, including error replies and
 	// non-strict reads: the bound is checked before the status is used.
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxMutationReplyBytes+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxReplyBytes+1))
 	if err != nil {
 		return unknown(err)
 	}
@@ -1062,8 +1080,11 @@ func (r *KubernetesRuntime) exchange(ctx context.Context, method, endpoint strin
 		}
 		return fmt.Errorf("Kubernetes %s reply %s", method, reason)
 	}
-	if len(data) > maxMutationReplyBytes {
-		return unproven("is oversized")
+	if int64(len(data)) > maxReplyBytes {
+		if !mutation {
+			return fmt.Errorf("Kubernetes %s reply %w", method, errReplyOversized)
+		}
+		return unproven(errReplyOversized.Error())
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return fmt.Errorf("%w: Kubernetes redirect refused", ErrUnknown)

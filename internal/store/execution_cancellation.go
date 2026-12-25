@@ -305,7 +305,13 @@ func settleMaintenanceTerminal(ctx context.Context, c *sql.Conn, m *ExecutionMai
 				return err
 			}
 			if proof.StopReceipt == nil && proof.AbsenceBinding == nil {
-				return ErrAttemptRequiresReconciliation
+				_, failed, err := readPlatformTerminal(ctx, c, m.TaskID, m.AttemptID)
+				if err != nil {
+					return err
+				}
+				if !failed {
+					return ErrAttemptRequiresReconciliation
+				}
 			}
 		}
 		if a.State == domain.AttemptCompleted || a.State == domain.AttemptCancelled || a.State == domain.AttemptProviderFailed || a.State == domain.AttemptExecutionFailed || a.State == domain.AttemptValidationFailed {

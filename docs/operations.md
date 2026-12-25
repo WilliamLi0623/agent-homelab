@@ -293,8 +293,9 @@ the last two write the store directly). Each gateway client authenticates with
 its own bearer token and, with a principals file, a per-tool allowlist
 ([Hermes](integrations/hermes.md)). Neither surface sends credentials to Codex.
 
-To cancel a task or retry a terminal task (cancel takes no body; retry accepts
-the same optional role-marker body as the attempt route):
+To cancel a task or retry a terminal task (cancel needs no body for a first
+attempt, otherwise `expected_attempt_id`; `idempotency_key` is optional; retry
+accepts the same optional role-marker body as the attempt route):
 
 ```powershell
 $Controller = "http://192.0.2.146:18080"
@@ -303,20 +304,75 @@ Invoke-RestMethod -Method Post -Uri "$Controller/v1/tasks/$TaskID/cancel"
 Invoke-RestMethod -Method Post -Uri "$Controller/v1/tasks/$TaskID/retry"
 ```
 
-`cancel` sets the Task to `CANCELLED` and appends a `task.cancelled` event
-(`internal/store/tasks.go:94-124`); repeating it on a cancelled Task returns the
-Task unchanged. No code in that path stops a running Job or
-releases the worker, so do not assume a cancel frees capacity: check the attempt
-and worker with the recovery readback below. `retry` creates a new Attempt with a
-freshly resolved route and returns `201`. It is `409` unless the Task is
-`FAILED`, `BLOCKED` or `CANCELLED` and its latest attempt is terminal; an
-`UNKNOWN` latest attempt always blocks it until reconciled
-(`internal/store/tasks.go:127-168`, `internal/domain/task.go:67-73`).
+`cancel` only records the request: a durable cancellation with the outcome
+`CANCELLED` and a `task.cancellation_requested` event
+(`RequestTaskCancellation` in `internal/store/execution_cancellation.go`). From
+then on the attempt gets no new turn or seal. While work may exist outside the
+Controller the reply is `202` and the Task keeps its state. The observation loop
+(`internal/orchestrator/execution_maintenance.go`) then settles the cancellation
+once the worker is proven stopped or gone: by its own stop receipt, by a Job that
+failed with no Pod left to run (see below), by the absence of the Job and its
+Pods, or because the records show that no worker turn was ever started. Only then
+is the Task `CANCELLED`, with a `task.cancelled` event, and only after that does
+the loop release the capacity; without a proof the claim is kept. So neither a
+`202` nor the state `CANCELLED` shows that the capacity is free. Send the same
+request again to read the recorded cancellation: `state` is `SETTLED` once it is
+decided, and `cleanup_state` is `DONE` once the capacity is released. If no
+execution or capacity was ever recorded for the attempt, the first reply is
+already `200` with both. Any other Task that has ended is refused with `409`, and
+so is a cancel without `expected_attempt_id` once the Task has a second attempt.
+
+`retry` creates a new Attempt with a freshly resolved route and returns `201`. It
+is `409` unless the Task is `FAILED`, `BLOCKED` or `CANCELLED` and its latest
+attempt is terminal; an `UNKNOWN` latest attempt always blocks it until
+reconciled (`retryTask` in `internal/store/tasks.go`, `Retry` in
+`internal/domain/task.go`).
 
 Do not mark an UNKNOWN attempt as failed or completed from intuition. Use
 the protected recovery endpoints only after checking the Controller,
 Kubernetes, Proxmox, and Git evidence (there is no publication step to check;
 see above).
+
+### Worker Jobs that fail on the platform
+
+A worker Job that outlives `KUBERNETES_ACTIVE_DEADLINE_SECONDS` (which bounds the
+whole Job, not one turn), or a worker that is
+killed (for example for its memory limit), leaves a failed Job whose worker no
+longer answers. The Controller then settles the attempt from the platform's own
+record instead of the worker's
+(`internal/executor/k3s/platform_terminal.go`, `internal/store/platform_terminal.go`).
+It only reads, and it needs all of the following:
+
+- the Job has the recorded UID, spec label and route;
+- the Job has the condition `Failed=True`, not `Complete`, and no active or
+  terminating Pod in its status;
+- one complete, unfiltered Pod list of the namespace holds no Pod of that Job or
+  attempt outside the phases `Succeeded` and `Failed`. A Pod being deleted that
+  is not yet in one of them still counts as running.
+
+The proof is stored as the task event `execution.platform_terminal`, bound to the
+execution handle and the Job UID, in the same transaction as its effects. An
+attempt without a cancellation becomes `EXECUTION_FAILED` (a failed turn that is
+already recorded keeps its own outcome), also when its turn had
+succeeded but its result was not yet retained: that result is lost. A sealed
+result that the Controller already holds still completes. A waiting cancellation
+becomes `CANCELLED`. The next observation pass releases the capacity, also after a
+Controller restart. No turn, seal or stop is sent again and no new attempt is
+started; use `retry` for that.
+
+Without the complete proof nothing is recorded and the claim is kept. When the
+Job did fail but its Pods are the obstacle, the Controller log has one line per
+attempt and reason: `worker Job failed but its Pods are not proven terminal`,
+with `pod-not-terminal`, `pod-malformed`,
+`pod-owner-mismatch`, `pod-list-unreadable`, `pod-list-incomplete` or
+`pod-list-oversized` (above 16 MiB). An unreachable node usually leaves
+no line at all: Kubernetes does not report the Job as failed while a Pod may
+still be ending. Not settled this way: a Job that is `Complete` or suspended, a
+cleanup whose Job deletion has an unknown outcome, an `UNKNOWN` attempt without a
+cancellation (cancel it, or use the attempt recovery), and a sealed attempt whose
+local custody cannot be read.
+A Pod that was force-deleted, or removed together with its Node, counts as gone,
+although its container may still run on a partitioned node.
 
 ### Protected task recovery (break-glass REST)
 

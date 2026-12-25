@@ -183,7 +183,8 @@ func TestCancellationPodListEvidenceCannotSettleAbsence(t *testing.T) {
 			if readErr != nil || (err == nil) != tc.valid || (after.State == "SETTLED") != tc.valid {
 				t.Errorf("cancellation result=%v, state=%s, read=%v, valid=%t", err, after.State, readErr, tc.valid)
 			}
-			want := []string{"GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /api/v1/namespaces/worker/pods"}
+			// The first Job read is the platform-terminal proof; this Job did not fail.
+			want := []string{"GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /api/v1/namespaces/worker/pods"}
 			if tc.valid {
 				want = append(want, "GET /api/v1/namespaces/worker/pods/pod")
 			}

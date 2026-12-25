@@ -80,6 +80,8 @@ func (p *stopPlatform) roundTrip(r *http.Request) (*http.Response, error) {
 		return nil, errors.New("unexpected synthetic request")
 	}
 }
+
+// The second flag of idle leaves the Pod unpinned.
 func stopFixture(t *testing.T, idle ...bool) (*WorkerCoordinator, *store.Store, store.ExecutionMaintenance, *stopPlatform) {
 	t.Helper()
 	ctx := context.Background()
@@ -117,7 +119,10 @@ func stopFixture(t *testing.T, idle ...bool) (*WorkerCoordinator, *store.Store, 
 	if _, _, e = db.RecordExecutionHandle(ctx, task.ID, attempt.ID, "k3s", "job", "RUNNING"); e != nil {
 		t.Fatal(e)
 	}
-	in, e := db.PinExecutionTarget(ctx, task.ID, attempt.ID, "job", "original-job", "pod", "original-pod")
+	in, e := db.PinExecutionJob(ctx, task.ID, attempt.ID, "job", "original-job")
+	if e == nil && (len(idle) < 2 || !idle[1]) {
+		in, e = db.PinExecutionTarget(ctx, task.ID, attempt.ID, "job", "original-job", "pod", "original-pod")
+	}
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -197,7 +202,8 @@ func TestCancellationRequiresCompleteOriginalObjectAbsence(t *testing.T) {
 			if (err == nil) != tc.want || (after.State == "SETTLED") != tc.want || p.posts != 0 {
 				t.Fatalf("err=%v state=%s posts=%d", err, after.State, p.posts)
 			}
-			want := []string{"GET /apis/batch/v1/namespaces/worker/jobs/job"}
+			// The first Job read is the platform-terminal proof; this Job did not fail.
+			want := []string{"GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /apis/batch/v1/namespaces/worker/jobs/job"}
 			if !tc.replacement {
 				want = append(want, "GET /api/v1/namespaces/worker/pods")
 			}
@@ -382,7 +388,8 @@ func TestCancellationReviewRequiresTypedCompletePodList(t *testing.T) {
 			if (err == nil) != tc.allowed || (after.State == "SETTLED") != tc.allowed || after.TerminalRecorded != tc.allowed || (after.AbsenceBinding != nil) != tc.allowed || (c.MayRelease(context.Background(), m.TaskID, m.AttemptID) == nil) != tc.allowed {
 				t.Errorf("allowed=%v err=%v state=%s terminal=%v absence=%v", tc.allowed, err, after.State, after.TerminalRecorded, after.AbsenceBinding != nil)
 			}
-			want := []string{"GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /api/v1/namespaces/worker/pods"}
+			// The first Job read is the platform-terminal proof; this Job did not fail.
+			want := []string{"GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /api/v1/namespaces/worker/pods"}
 			if tc.allowed {
 				want = append(want, "GET /api/v1/namespaces/worker/pods/pod")
 			}
@@ -402,7 +409,8 @@ func TestCancellationReviewStopRequiresTypedPod(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := []string{"GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /api/v1/namespaces/worker/pods/pod"}
+			// The first Job read is the platform-terminal proof; this Job did not fail.
+			want := []string{"GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /api/v1/namespaces/worker/pods/pod"}
 			if kind == "control" {
 				want = append(want, "POST "+c.runtime.podProxyPath(p.input.PodName, "stop")[len(c.runtime.config.BaseURL):])
 			}
@@ -436,7 +444,8 @@ func TestCancellationReviewPreflightFailureDoesNotConsumeStop(t *testing.T) {
 	if err != nil || after.State != "SETTLED" || p.posts != 1 || p.reads != 1 {
 		t.Errorf("recovery state=%s POST=%d GET=%d err=%v", after.State, p.posts, p.reads, err)
 	}
-	base := []string{"GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /api/v1/namespaces/worker/pods/pod"}
+	// The first Job read is the platform-terminal proof; this Job did not fail.
+	base := []string{"GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /api/v1/namespaces/worker/pods/pod"}
 	want := append([]string{}, base...)
 	want = append(want, base...)
 	want = append(want, "POST "+c.runtime.podProxyPath(p.input.PodName, "stop")[len(c.runtime.config.BaseURL):])

@@ -183,7 +183,9 @@ func TestPinnedPodBeforeInitialTurnSurvivesColdRestart(t *testing.T) {
 						t.Error("replacement received signed request")
 					}
 				}
-				want := []string{"GET /apis/batch/v1/namespaces/test/jobs/" + h.ExternalID, "GET /api/v1/namespaces/test/pods/pod-original"}
+				jobRead := "GET /apis/batch/v1/namespaces/test/jobs/" + h.ExternalID
+				// The first Job read is the platform-terminal proof; this Job did not fail.
+				want := []string{jobRead, jobRead, "GET /api/v1/namespaces/test/pods/pod-original"}
 				if !reflect.DeepEqual(f.calls, want) {
 					t.Errorf("calls=%v want=%v", f.calls, want)
 				}
@@ -195,7 +197,8 @@ func TestPinnedPodBeforeInitialTurnSurvivesColdRestart(t *testing.T) {
 				podRead := "GET /api/v1/namespaces/test/pods/pod-original"
 				// The health read verifies the target; the admitted start repeats
 				// no read-only preparation (audit finding 3).
-				want := []string{jobRead, podRead, jobRead, podRead, "GET /api/v1/namespaces/test/pods/pod-original:8080/proxy/v1/healthz", "POST /api/v1/namespaces/test/pods/pod-original:8080/proxy/v1/start"}
+				// The first Job read is the platform-terminal proof; this Job did not fail.
+				want := []string{jobRead, jobRead, podRead, jobRead, podRead, "GET /api/v1/namespaces/test/pods/pod-original:8080/proxy/v1/healthz", "POST /api/v1/namespaces/test/pods/pod-original:8080/proxy/v1/start"}
 				if !reflect.DeepEqual(f.calls, want) {
 					t.Errorf("calls=%v want=%v", f.calls, want)
 				}
