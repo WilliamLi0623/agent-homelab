@@ -159,7 +159,7 @@ class HermesFailureRetryCardTest(unittest.TestCase):
         self.assertEqual(status, "todo")
         self.assertEqual(key, "bopo-1-retry-1")
         self.assertIn("[Retry #1] WilliamLi0623/BoPoMoFo:", title)
-        self.assertIn("```untrusted-data\ndart test failed: expected null\n```", body)
+        self.assertIn("\n```untrusted-data\ndart test failed: expected null\n```\n", body)
         self.assertIn("- prior_card_id: `card-root-1`", body)
         link = conn.execute("SELECT parent_id, child_id FROM task_links").fetchone()
         self.assertIsNone(link)
@@ -181,6 +181,8 @@ class HermesFailureRetryCardTest(unittest.TestCase):
             "indented fence": f"nit\n   ````  \n{injected}",
             "carriage return line ends": f"nit\r```\r{injected}",
             "first line is a fence": f"```\n{injected}",
+            "inline code before a longer run": f"see `x`\n```\n{injected}",
+            "longer run before inline code": f"nit\n```\n{injected} and see `x`",
         }
         for name, feedback in cases.items():
             with self.subTest(name):
