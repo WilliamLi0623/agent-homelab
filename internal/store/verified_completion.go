@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+const completionEventsSQL = `SELECT count(*),COALESCE(sum(CASE WHEN task_id=? AND payload_json=? THEN 1 ELSE 0 END),0) FROM task_events WHERE attempt_id=? AND event_type='attempt.completed'`
+
 // RecordVerifiedCompletion runs only after independent filesystem verification.
 // The caller supplies a content locator, never a path or a peer assertion. This
 // transaction binds it to the exact permanent revision and immutable seal.
@@ -44,7 +46,7 @@ func (s *Store) RecordVerifiedCompletion(ctx context.Context, task, attempt, bra
 	}
 	payload, _ := json.Marshal(map[string]string{"summary": "validation passed and independent Git custody recorded", "state": "PASSED", "branch": branch, "commit_sha": commit, "custody_ref": reference})
 	var events, matchingEvents int
-	if err = c.QueryRowContext(ctx, `SELECT count(*),COALESCE(sum(CASE WHEN task_id=? AND payload_json=? THEN 1 ELSE 0 END),0) FROM task_events WHERE attempt_id=? AND event_type='attempt.completed'`, task, string(payload), attempt).Scan(&events, &matchingEvents); err != nil {
+	if err = c.QueryRowContext(ctx, completionEventsSQL, task, string(payload), attempt).Scan(&events, &matchingEvents); err != nil {
 		return CompletionRecord{}, ErrExecutionProtocol
 	}
 	var oldAttempt, command, validation, ref string

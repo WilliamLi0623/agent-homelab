@@ -89,6 +89,14 @@ func (s *Store) AppendUserMessage(ctx context.Context, taskID, body string) (Tas
 	return message, nil
 }
 
+// The event stream polls the event queries. Constants let the query-plan tests
+// check the exact text the Store runs.
+const (
+	taskEventsSQL      = "SELECT id, task_id, event_type, payload_json, created_at FROM task_events WHERE task_id = ? ORDER BY rowid"
+	taskEventsAfterSQL = "SELECT id, task_id, event_type, payload_json, created_at FROM task_events WHERE task_id = ? AND rowid > ? ORDER BY rowid"
+	taskMessagesSQL    = "SELECT id, task_id, role, body, created_at FROM task_messages WHERE task_id = ? ORDER BY created_at, id"
+)
+
 func (s *Store) ListTaskEvents(ctx context.Context, taskID string) ([]TaskEvent, error) {
 	return s.ListTaskEventsAfter(ctx, taskID, "")
 }
@@ -101,7 +109,7 @@ func (s *Store) ListTaskEventsAfter(ctx context.Context, taskID, afterID string)
 	// timestamp text: RFC3339Nano drops trailing zeroes and clocks can move
 	// back, so a timestamp cursor could skip a later append forever. Migration
 	// 24 keeps that order append-only (no delete, rowid move or replacement).
-	query := "SELECT id, task_id, event_type, payload_json, created_at FROM task_events WHERE task_id = ? ORDER BY rowid"
+	query := taskEventsSQL
 	args := []any{taskID}
 	if afterID != "" {
 		var cursor int64
@@ -112,7 +120,7 @@ func (s *Store) ListTaskEventsAfter(ctx context.Context, taskID, afterID string)
 		if err != nil {
 			return nil, fmt.Errorf("load task event cursor: %w", err)
 		}
-		query = "SELECT id, task_id, event_type, payload_json, created_at FROM task_events WHERE task_id = ? AND rowid > ? ORDER BY rowid"
+		query = taskEventsAfterSQL
 		args = []any{taskID, cursor}
 	}
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -145,7 +153,7 @@ func (s *Store) ListTaskMessages(ctx context.Context, taskID string) ([]TaskMess
 	if _, err := s.GetTask(ctx, taskID); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT id, task_id, role, body, created_at FROM task_messages WHERE task_id = ? ORDER BY created_at, id", taskID)
+	rows, err := s.db.QueryContext(ctx, taskMessagesSQL, taskID)
 	if err != nil {
 		return nil, fmt.Errorf("list task messages: %w", err)
 	}

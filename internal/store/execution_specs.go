@@ -100,13 +100,7 @@ func (s *Store) GetAttemptExecutionSpec(ctx context.Context, taskID, attemptID s
 	return spec, nil
 }
 
-// ListPendingAttemptExecutionSpecs retains attempts until both durable
-// finalization and release complete, including a crash before the first release
-// row, while a capacity claim remains, and while a RELEASE admission is still
-// held (DONE committed before the claim was deleted and the admission settled). The observer resumes stored
-// completion without recollecting its result.
-func (s *Store) ListPendingAttemptExecutionSpecs(ctx context.Context) ([]AttemptExecutionSpec, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT s.id, s.task_id, s.attempt_id, s.branch, s.validation_command_json, s.created_at, s.updated_at
+const pendingExecutionSpecsSQL = `SELECT s.id, s.task_id, s.attempt_id, s.branch, s.validation_command_json, s.created_at, s.updated_at
 FROM attempt_execution_specs s
 JOIN task_attempts a ON a.task_id = s.task_id AND a.id = s.attempt_id
 WHERE a.state NOT IN ('CANCELLED', 'PROVIDER_FAILED', 'EXECUTION_FAILED', 'VALIDATION_FAILED', 'UNKNOWN')
@@ -119,7 +113,15 @@ AND (a.state <> 'COMPLETED'
          AND rp.attempt_id = s.attempt_id
          AND rp.step = 'DONE' AND rp.state = 'COMPLETED'
    ))
-ORDER BY s.created_at, s.id`)
+ORDER BY s.created_at, s.id`
+
+// ListPendingAttemptExecutionSpecs retains attempts until both durable
+// finalization and release complete, including a crash before the first release
+// row, while a capacity claim remains, and while a RELEASE admission is still
+// held (DONE committed before the claim was deleted and the admission settled). The observer resumes stored
+// completion without recollecting its result.
+func (s *Store) ListPendingAttemptExecutionSpecs(ctx context.Context) ([]AttemptExecutionSpec, error) {
+	rows, err := s.db.QueryContext(ctx, pendingExecutionSpecsSQL)
 	if err != nil {
 		return nil, fmt.Errorf("list pending execution specs: %w", err)
 	}
