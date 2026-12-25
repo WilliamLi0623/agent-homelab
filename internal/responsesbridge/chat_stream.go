@@ -13,6 +13,8 @@ type ChatStreamResult struct {
 	ToolCalls []AssembledToolCall
 	Usage     *ChatUsage
 	Completed bool
+	// IncompleteReason is set instead of Completed when the reply was cut off.
+	IncompleteReason string
 }
 
 type ChatDelta struct {
@@ -20,6 +22,9 @@ type ChatDelta struct {
 	ToolCalls []ToolCallDelta
 	Usage     *ChatUsage
 	Done      bool
+	// IncompleteReason accompanies Done when the reply was cut off. It is a
+	// Responses API incomplete_details.reason value.
+	IncompleteReason string
 }
 
 type ToolCallDelta struct {
@@ -43,6 +48,23 @@ type ChatUsage struct {
 	TotalTokens      int `json:"total_tokens"`
 }
 
+// incompleteReason maps a Chat finish_reason to the Responses API
+// incomplete_details.reason, or to "" for a reply that ended normally. Upstreams
+// may omit the field. Any other value means the reply did not end in a way the
+// bridge can vouch for; the error leaves the upstream value out.
+func incompleteReason(finishReason string) (string, error) {
+	switch finishReason {
+	case "", "stop", "tool_calls":
+		return "", nil
+	case "length":
+		return "max_output_tokens", nil
+	case "content_filter":
+		return "content_filter", nil
+	default:
+		return "", errUnsupportedFinishReason
+	}
+}
+
 // StreamChatSSE decodes one upstream SSE frame at a time without buffering text.
 // It delays the terminal callback until the stream has exactly one [DONE] and
 // all tool calls have complete, unique metadata.
@@ -53,6 +75,7 @@ func StreamChatSSE(r io.Reader, onDelta func(ChatDelta) error) error {
 	idIndexes := map[string]int{}
 	var lastUsage *ChatUsage
 	sawOutput := false
+	incomplete := ""
 	for scanner.Scan() {
 		line := scanner.Text()
 		if line == "" || line[0] == ':' {
@@ -66,11 +89,13 @@ func StreamChatSSE(r io.Reader, onDelta func(ChatDelta) error) error {
 			data = data[1:]
 		}
 		if data == "[DONE]" {
-			return finishChatStream(assembled, lastUsage, sawOutput, onDelta)
+			return finishChatStream(assembled, lastUsage, sawOutput, incomplete, onDelta)
 		}
 		var chunk struct {
+			Error   json.RawMessage `json:"error"`
 			Choices []struct {
-				Delta struct {
+				FinishReason string `json:"finish_reason"`
+				Delta        struct {
 					Content   string `json:"content"`
 					ToolCalls []struct {
 						Index    *int   `json:"index"`
@@ -88,6 +113,9 @@ func StreamChatSSE(r io.Reader, onDelta func(ChatDelta) error) error {
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			return fmt.Errorf("decode upstream SSE: %w", err)
 		}
+		if len(chunk.Error) != 0 && string(chunk.Error) != "null" {
+			return errUpstreamErrorFrame
+		}
 		if len(chunk.Choices) > 1 {
 			return fmt.Errorf("upstream SSE contains multiple choices")
 		}
@@ -96,6 +124,14 @@ func StreamChatSSE(r io.Reader, onDelta func(ChatDelta) error) error {
 		}
 		delta := ChatDelta{Usage: chunk.Usage}
 		for _, choice := range chunk.Choices {
+			reason, err := incompleteReason(choice.FinishReason)
+			if err != nil {
+				return err
+			}
+			// A later normal finish_reason does not undo a cut-off.
+			if reason != "" {
+				incomplete = reason
+			}
 			delta.Text += choice.Delta.Content
 			for _, call := range choice.Delta.ToolCalls {
 				if call.Index == nil {
@@ -140,9 +176,14 @@ func StreamChatSSE(r io.Reader, onDelta func(ChatDelta) error) error {
 	return fmt.Errorf("upstream SSE ended before [DONE]")
 }
 
-func finishChatStream(assembled map[int]*AssembledToolCall, lastUsage *ChatUsage, sawOutput bool, onDelta func(ChatDelta) error) error {
+func finishChatStream(assembled map[int]*AssembledToolCall, lastUsage *ChatUsage, sawOutput bool, incomplete string, onDelta func(ChatDelta) error) error {
 	if !sawOutput {
 		return fmt.Errorf("upstream SSE completed without output")
+	}
+	// Clients run a tool call as soon as they receive it, so none is passed on
+	// from a reply that was cut off, even if its arguments happen to parse.
+	if incomplete != "" && len(assembled) != 0 {
+		return fmt.Errorf("tool call in a reply that was cut off (%s)", incomplete)
 	}
 	indexes := sortedCallIndexes(assembled)
 	for _, index := range indexes {
@@ -154,7 +195,7 @@ func finishChatStream(assembled map[int]*AssembledToolCall, lastUsage *ChatUsage
 			return fmt.Errorf("tool call index %d has invalid JSON arguments", index)
 		}
 	}
-	if err := onDelta(ChatDelta{Usage: lastUsage, Done: true}); err != nil {
+	if err := onDelta(ChatDelta{Usage: lastUsage, Done: true, IncompleteReason: incomplete}); err != nil {
 		return err
 	}
 	return nil
@@ -181,7 +222,8 @@ func DecodeChatSSE(r io.Reader) (ChatStreamResult, error) {
 			item.Arguments += call.Arguments
 		}
 		if delta.Done {
-			result.Completed = true
+			result.Completed = delta.IncompleteReason == ""
+			result.IncompleteReason = delta.IncompleteReason
 		}
 		return nil
 	})

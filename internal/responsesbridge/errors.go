@@ -7,6 +7,11 @@ import (
 	"strings"
 )
 
+var (
+	errUpstreamErrorFrame      = errors.New("upstream SSE reported an error")
+	errUnsupportedFinishReason = errors.New("upstream reply has an unsupported finish_reason")
+)
+
 type UpstreamError struct {
 	Status int
 	Class  string
@@ -32,6 +37,12 @@ func streamErrorClass(err error) string {
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "upstream_timeout"
+	}
+	if errors.Is(err, errUpstreamErrorFrame) {
+		return "upstream_failure"
+	}
+	if errors.Is(err, errUnsupportedFinishReason) {
+		return "malformed_upstream"
 	}
 	if strings.Contains(err.Error(), "decode upstream SSE") {
 		return "malformed_sse"

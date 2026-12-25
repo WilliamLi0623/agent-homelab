@@ -37,8 +37,25 @@ func responseObject(id, status string, output []any, usage *ChatUsage) map[strin
 	return response
 }
 
-func messageOutputItem(id, text string) map[string]any {
-	return map[string]any{"type": "message", "id": id, "status": "completed", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": text, "annotations": []any{}}}}
+// finalResponse is the terminal response object: completed, or incomplete with
+// the reason when the upstream reply was cut off.
+func finalResponse(id, incomplete string, output []any, usage *ChatUsage) map[string]any {
+	response := responseObject(id, finalStatus(incomplete), output, usage)
+	if incomplete != "" {
+		response["incomplete_details"] = map[string]any{"reason": incomplete}
+	}
+	return response
+}
+
+func finalStatus(incomplete string) string {
+	if incomplete != "" {
+		return "incomplete"
+	}
+	return "completed"
+}
+
+func messageOutputItem(id, status, text string) map[string]any {
+	return map[string]any{"type": "message", "id": id, "status": status, "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": text, "annotations": []any{}}}}
 }
 
 func functionOutputItem(id string, call AssembledToolCall) map[string]any {

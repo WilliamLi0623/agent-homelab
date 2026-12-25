@@ -251,6 +251,14 @@ func decodeChatResponse(data []byte) (Response, error) {
 		return Response{}, errors.New("Muse Chat response choices are missing")
 	}
 	choice := response.Choices[0]
+	// Only a reply that says it ended normally may finish a turn or run a tool.
+	// Providers may report "stop" for tool calls when the request required one.
+	switch finish := choice.FinishReason; {
+	case finish == "stop":
+	case finish == "tool_calls" && len(choice.Message.ToolCalls) > 0:
+	default:
+		return Response{}, fmt.Errorf("Muse Chat reply did not finish normally: finish_reason=%.64q", finish)
+	}
 	result := Response{ID: response.ID, Status: "completed"}
 	for _, call := range choice.Message.ToolCalls {
 		raw, err := json.Marshal(map[string]any{
