@@ -262,6 +262,13 @@ func maintenanceAllowsReleaseQuery(ctx context.Context, q protocolQuery, task, a
 	if m.StopReceipt != nil && m.StopRequest != nil && m.StopReceipt.ValidateFor(*m.StopRequest) == nil && m.StopReceipt.State == wp.StopQuiescent && m.StopReceipt.Binding == in.Binding {
 		return nil
 	}
+	// The marker binds the Job, not the Pod: a Pod pin that landed after it
+	// names a Pod of the same failed Job.
+	if _, failed, err := readPlatformTerminal(ctx, q, task, attempt); err != nil {
+		return err
+	} else if failed {
+		return nil
+	}
 	if _, err = readExecutionTurn(ctx, q, task, attempt, 1); !errors.Is(err, ErrExecutionProtocolNotFound) {
 		return ErrExecutionProtocolConflict
 	}

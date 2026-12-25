@@ -497,6 +497,9 @@ func (c *WorkerCoordinator) readTurn(ctx context.Context, in store.ExecutionInpu
 	return receipt, nil
 }
 func (c *WorkerCoordinator) Observe(ctx context.Context, task, attempt string) (Job, error) {
+	if job, handled, err := c.observePlatformTerminal(ctx, task, attempt); handled {
+		return job, err
+	}
 	in, err := c.ensureStarted(ctx, task, attempt)
 	if err != nil {
 		return Job{}, err

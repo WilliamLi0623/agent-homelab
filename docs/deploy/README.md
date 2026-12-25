@@ -812,7 +812,9 @@ also support:
   `homelab_worker_node_selector: codex.homelab/role=worker`): runs ephemeral
   hardened worker Pods scheduled via Kueue on a dedicated KVM K3s worker VM
   without requiring runtime Proxmox LXC cloning. Keep `ephemeral-storage` quota
-  configured in `deploy/kueue/codex-queues.yaml`.
+  configured in `deploy/kueue/codex-queues.yaml`. An attempt that reaches the
+  deadline fails, and frees its capacity once its Pods are proven ended
+  ([details](../operations.md#worker-jobs-that-fail-on-the-platform)).
 - **Read-only Task Console** (`homelab_ui_read_only: true`): sets
   `TASK_UI_READ_ONLY=true` on `codex-task-ui-bff` so browser views remain
   strictly diagnostic while Hermes Kanban schedules work (`403 read_only_mode`

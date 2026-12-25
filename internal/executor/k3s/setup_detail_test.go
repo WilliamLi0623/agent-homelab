@@ -74,10 +74,11 @@ func TestControllerRecordsSetupDetailAcrossWorkerVersions(t *testing.T) {
 			}
 			rawStartReply(f, &seen, encode)
 			var logs bytes.Buffer
+			previous := log.Writer()
 			log.SetOutput(&logs)
-			defer log.SetOutput(nil)
+			defer log.SetOutput(previous)
 			job, err := f.executor.Observe(ctx, f.attempt)
-			log.SetOutput(nil)
+			log.SetOutput(previous)
 			if seen.Get(wp.HeaderReceiptDetail) != wp.ReceiptDetailVersion {
 				t.Fatal("Controller did not declare that it decodes receipt detail")
 			}
