@@ -189,7 +189,7 @@ func TestPlatformTerminalProof(t *testing.T) {
 			if name == "deadline-empty-list" && reason != "DeadlineExceeded" {
 				t.Errorf("reason=%q", reason)
 			}
-			// The reasons an operator acts on (docs/operations.md) are not mixed up.
+			// The reasons an operator acts on, as the runbook lists them, are not mixed up.
 			if want := map[string]string{"list-error": "pod-list-unreadable", "list-continue": "pod-list-incomplete", "item-null": "pod-malformed", "same-name-other-uid-owner": "pod-owner-mismatch"}[name]; want != "" && refused != want {
 				t.Errorf("refused=%q, want %q", refused, want)
 			}
