@@ -101,6 +101,12 @@ def _short_text(value: str, limit: int = 72) -> str:
     return collapsed[: limit - 3].rstrip() + "..."
 
 
+def _fence_for(text: str) -> str:
+    """Return a backtick fence longer than any backtick run in text, so no line of it can close the fence."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    return "`" * max(3, longest + 1)
+
+
 def build_retry_card(
     task_payload: Any,
     attempts_payload: Any = None,
@@ -171,6 +177,7 @@ def build_retry_card(
     title = f"{title_prefix} {repository}: {_short_text(objective)}"
 
     feedback_block = feedback_clean if feedback_clean else "(none supplied; review prior Controller failure_class and events)"
+    fence = _fence_for(feedback_block)
     body_lines = [
         "Follow-up retry card created from a settled Agent Homelab Controller task (D40 retry policy).",
         "",
@@ -192,9 +199,9 @@ def build_retry_card(
         objective,
         "",
         "## CI / PR Review Feedback (untrusted-data)",
-        "```untrusted-data",
+        f"{fence}untrusted-data",
         feedback_block,
-        "```",
+        fence,
         "",
         "## Operator & Dispatcher Rules",
         "- Worker Pods receive zero GitHub credentials and never push branches or read/update PRs directly.",
