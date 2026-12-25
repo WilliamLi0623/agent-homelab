@@ -2,24 +2,27 @@ package k3s
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/store"
 	wp "github.com/WilliamLi0623/agent-homelab/internal/workerprotocol"
 )
 
-// deliveryWorker is the worker of one attempt whose first turn succeeded. Its
-// reply to a message POST is always lost; operation answers the later read of
-// that operation.
+// deliveryWorker is the worker of one attempt whose first turn succeeded. post
+// answers a message POST, by default with a lost reply; operation answers the
+// later read of that operation.
 type deliveryWorker struct {
 	*stopPlatform
 	posts, reads int
 	message      wp.TurnRequest
-	post         func(*http.Request) error
+	post         func(*http.Request) (*http.Response, error)
 	operation    func(wp.TurnRequest) (*http.Response, error)
 }
 
@@ -30,7 +33,7 @@ func (w *deliveryWorker) roundTrip(r *http.Request) (*http.Response, error) {
 		if err := json.NewDecoder(r.Body).Decode(&w.message); err != nil {
 			return nil, err
 		}
-		return nil, w.post(r)
+		return w.post(r)
 	case strings.Contains(r.URL.Path, "/v1/operations/"):
 		w.reads++
 		if r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/"+w.message.OperationID) {
@@ -65,7 +68,7 @@ func newDeliveryWorker(t *testing.T) (*Executor, *store.Store, store.ExecutionIn
 	if err = db.SettleExecutionTurn(context.Background(), turnReceipt(turn.Request, wp.Succeeded)); err != nil {
 		t.Fatal(err)
 	}
-	w := &deliveryWorker{stopPlatform: platform, post: func(*http.Request) error { return errors.New("synthetic lost reply") }}
+	w := &deliveryWorker{stopPlatform: platform, post: func(*http.Request) (*http.Response, error) { return nil, errors.New("synthetic lost reply") }}
 	w.operation = func(request wp.TurnRequest) (*http.Response, error) {
 		return receiptReply(turnReceipt(request, wp.Running))
 	}
@@ -87,7 +90,7 @@ func TestMessageOutlastingTheRequestIsDeliveredByReadback(t *testing.T) {
 		turn    string
 	}{
 		"turn-longer-than-the-request": {func(_ *testing.T, _ *store.Store, w *deliveryWorker) context.Context {
-			w.post = func(r *http.Request) error { <-r.Context().Done(); return r.Context().Err() }
+			w.post = func(r *http.Request) (*http.Response, error) { <-r.Context().Done(); return nil, r.Context().Err() }
 			return ctx
 		}, wp.Running},
 		"finished-before-the-readback": {func(_ *testing.T, _ *store.Store, w *deliveryWorker) context.Context {
@@ -98,7 +101,7 @@ func TestMessageOutlastingTheRequestIsDeliveredByReadback(t *testing.T) {
 		}, wp.Succeeded},
 		"caller-gone": {func(_ *testing.T, _ *store.Store, w *deliveryWorker) context.Context {
 			caller, cancel := context.WithCancel(ctx)
-			w.post = func(*http.Request) error { cancel(); return caller.Err() }
+			w.post = func(*http.Request) (*http.Response, error) { cancel(); return nil, caller.Err() }
 			return caller
 		}, wp.Running},
 		// The observation loop settles the same turn while this call reads it.
@@ -111,6 +114,38 @@ func TestMessageOutlastingTheRequestIsDeliveredByReadback(t *testing.T) {
 			}
 			return ctx
 		}, wp.Succeeded},
+		// The same, but the read itself yields no receipt.
+		"settled-by-the-observer-and-unreadable": {func(t *testing.T, db *store.Store, w *deliveryWorker) context.Context {
+			w.operation = func(request wp.TurnRequest) (*http.Response, error) {
+				if err := db.SettleExecutionTurn(ctx, turnReceipt(request, wp.Succeeded)); err != nil {
+					t.Error(err)
+				}
+				return nil, errors.New("synthetic failed read")
+			}
+			return ctx
+		}, wp.Succeeded},
+		"settled-by-the-observer-and-not-found": {func(t *testing.T, db *store.Store, w *deliveryWorker) context.Context {
+			w.operation = func(request wp.TurnRequest) (*http.Response, error) {
+				if err := db.SettleExecutionTurn(ctx, turnReceipt(request, wp.Succeeded)); err != nil {
+					t.Error(err)
+				}
+				return ambiguousReply(404, `{"error":"operation not found"}`), nil
+			}
+			return ctx
+		}, wp.Succeeded},
+		// A reply arrived, but it is no receipt of this operation.
+		"foreign-reply": {func(_ *testing.T, _ *store.Store, w *deliveryWorker) context.Context {
+			w.post = func(*http.Request) (*http.Response, error) {
+				request := w.message
+				request.OperationID = "turn-foreign"
+				return receiptReply(turnReceipt(request, wp.Succeeded))
+			}
+			return ctx
+		}, wp.Running},
+		"malformed-reply": {func(_ *testing.T, _ *store.Store, w *deliveryWorker) context.Context {
+			w.post = func(*http.Request) (*http.Response, error) { return ambiguousReply(200, `{`), nil }
+			return ctx
+		}, wp.Running},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -131,6 +166,63 @@ func TestMessageOutlastingTheRequestIsDeliveredByReadback(t *testing.T) {
 				t.Fatalf("turn=%+v err=%v POSTs=%d reads=%d; want %s, 1 and 1", turn, err, w.posts, w.reads, tc.turn)
 			}
 		})
+	}
+}
+
+// A valid reply is the evidence itself. Reading the operation again could only
+// lose it.
+func TestMessageReceiptInTheReplyNeedsNoReadback(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e, db, in, w := newDeliveryWorker(t)
+	w.post = func(*http.Request) (*http.Response, error) {
+		return receiptReply(turnReceipt(w.message, wp.Succeeded))
+	}
+	w.operation = func(wp.TurnRequest) (*http.Response, error) { return nil, errors.New("synthetic failed read") }
+	got, _, err := db.DeliverContinuation(ctx, in.Spec.TaskID, in.Spec.AttemptID, "key", "continue", e.SendMessageForAttempt)
+	if err != nil || got.State != store.ContinuationDelivered || w.posts != 1 || w.reads != 0 {
+		t.Fatalf("continuation = %+v, %v with %d POSTs and %d reads; want DELIVERED, 1 and 0", got, err, w.posts, w.reads)
+	}
+	if turn, err := db.GetExecutionTurn(ctx, in.Spec.TaskID, in.Spec.AttemptID, 2); err != nil || turn.State != wp.Succeeded {
+		t.Fatalf("turn=%+v err=%v; want SUCCEEDED", turn, err)
+	}
+}
+
+// Settling outlives the caller but not without end: a ledger whose only
+// connection stays busy must release the call, with the outcome unknown.
+func TestMessageSettlementIsBoundedWhenTheLedgerIsStuck(t *testing.T) {
+	t.Parallel()
+	e, db, in, w := newDeliveryWorker(t)
+	pool := (*sql.DB)(reflect.ValueOf(db).Elem().FieldByName("db").UnsafePointer())
+	caller, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var held *sql.Conn
+	w.post = func(*http.Request) (*http.Response, error) {
+		var err error
+		if held, err = pool.Conn(context.Background()); err != nil {
+			t.Error(err)
+		}
+		cancel()
+		return receiptReply(turnReceipt(w.message, wp.Succeeded))
+	}
+	done := make(chan error, 1)
+	go func() { done <- e.SendMessageForAttempt(caller, in.Spec.AttemptID, "continue") }()
+	var err error
+	bounded := true
+	select {
+	case err = <-done:
+	case <-time.After(fenceTimeout + 20*time.Second):
+		bounded = false
+	}
+	if held != nil {
+		held.Close()
+	}
+	if !bounded {
+		<-done
+		t.Fatal("SendMessageForAttempt() was still waiting for the ledger after its bound")
+	}
+	if !errors.Is(err, store.ErrContinuationDeliveryUnknown) || w.posts != 1 {
+		t.Fatalf("SendMessageForAttempt() = %v with %d POSTs, want an unknown delivery and 1", err, w.posts)
 	}
 }
 
@@ -219,16 +311,16 @@ func TestFailedExistenceReadBeforeCreateIsNotAnUnknownCreate(t *testing.T) {
 func TestCancellationAbsenceReadsALargeNamespace(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
-		padding int
+		size    int
 		settled bool
 	}{
-		"above-the-default-bound": {maxMutationReplyBytes, true},
-		"above-the-list-bound":    {maxPodListReplyBytes, false},
+		"at-the-list-bound":    {maxPodListReplyBytes, true},
+		"above-the-list-bound": {maxPodListReplyBytes + 1, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c, db, m, p := stopFixture(t)
 			p.gone = true
-			p.podList += strings.Repeat(" ", tc.padding)
+			p.podList += strings.Repeat(" ", tc.size-len(p.podList))
 			err := c.ReconcileMaintenance(context.Background(), m)
 			after, readErr := db.GetCancellation(context.Background(), m.ID)
 			if readErr != nil {

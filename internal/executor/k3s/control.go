@@ -580,17 +580,19 @@ func (c *WorkerCoordinator) SendMessage(ctx context.Context, task, attempt, mess
 	var receipt wp.TurnReceipt
 	err = c.submitWorkerJSON(ctx, in, http.MethodPost, "messages", turn.Request, &receipt)
 	// Whatever the worker did with the message is settled even when the caller
-	// has gone meanwhile.
-	ctx = context.WithoutCancel(ctx)
+	// has gone meanwhile. The readback and the ledger each have their own
+	// bound, so neither can hold this call or use up the other's time.
 	if err != nil || receipt.ValidateFor(in.Binding, turn.Request.Revision, turn.Request.OperationID) != nil {
 		// The worker replies only when the whole turn has ended, so a turn
 		// longer than the request bound loses the reply of an accepted
 		// message. It is never sent again: the worker's own record of this
 		// exact operation is read once instead.
 		receipt = wp.TurnReceipt{}
-		err = c.workerJSON(ctx, in, http.MethodGet, "operations/"+url.PathEscape(turn.Request.OperationID), nil, &receipt)
+		err = c.workerJSON(context.WithoutCancel(ctx), in, http.MethodGet, "operations/"+url.PathEscape(turn.Request.OperationID), nil, &receipt)
 	}
-	if receipt, err = c.settleMessage(ctx, turn, receipt, err); err != nil {
+	settleCtx, cancel := fenceContext(ctx)
+	defer cancel()
+	if receipt, err = c.settleMessage(settleCtx, turn, receipt, err); err != nil {
 		return ErrUnknown
 	}
 	if receipt.State == wp.Unknown {
