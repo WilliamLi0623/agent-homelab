@@ -470,8 +470,8 @@ func TestX4NativePreflightAndPollBound(t *testing.T) {
 	// deadline, which held only on a fast machine. This bounds the constant only;
 	// the bubble above and TestX4NativePauseWaitsOneInterval check the Go-clock
 	// waits that are actually taken.
-	if nativePollInterval > 75*time.Millisecond {
-		t.Fatal("poll interval too long for a short caller deadline", nativePollInterval)
+	if nativePollInterval <= 0 || nativePollInterval > 75*time.Millisecond {
+		t.Fatal("poll interval not positive or too long for a short caller deadline", nativePollInterval)
 	}
 	x4Write(t, s.config.SSHBinary, "#!/bin/sh\nfor command do :; done\nprintf '%s\\n' \"$command\" >> "+remoteQuote(calls)+"\nprintf '%s' "+starting+"\n")
 	started := time.Now()
