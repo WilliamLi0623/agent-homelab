@@ -134,9 +134,12 @@ func protocolSettleable(ctx context.Context, q protocolQuery, task, attempt stri
 	}
 	return nil
 }
+
+const protocolHandleSQL = `SELECT id,attempt_id,external_id,state,op_id,op_kind FROM execution_handles WHERE attempt_id=?`
+
 func protocolHandle(ctx context.Context, q protocolQuery, attempt string) (ExecutionHandle, error) {
 	var h ExecutionHandle
-	err := q.QueryRowContext(ctx, `SELECT id,attempt_id,external_id,state,op_id,op_kind FROM execution_handles WHERE attempt_id=?`, attempt).Scan(&h.ID, &h.AttemptID, &h.ExternalID, &h.State, &h.OperationID, &h.OperationKind)
+	err := q.QueryRowContext(ctx, protocolHandleSQL, attempt).Scan(&h.ID, &h.AttemptID, &h.ExternalID, &h.State, &h.OperationID, &h.OperationKind)
 	if err != nil {
 		return h, ErrExecutionProtocol
 	}
