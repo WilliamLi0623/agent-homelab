@@ -500,6 +500,10 @@ func (m *Manager) Replace(ctx context.Context, sessionID, epochID, generation st
 		return binding, err
 	}
 	pending, err := m.store.GetPendingSessionRuntimeReplacement(ctx, binding.ID)
+	if errors.Is(err, store.ErrSessionRuntimeReplacementNotFound) && binding.PendingOperation == "replace" {
+		// Every step may already be settled with only the cutover missing.
+		pending, err = m.store.GetSettledSessionRuntimeReplacement(ctx, binding.ID, binding.Generation)
+	}
 	if err == nil {
 		if pending.TargetGeneration != generation || pending.SourceGeneration != binding.Generation {
 			return binding, fmt.Errorf("Session runtime has a pending replacement %s -> %s: %w", pending.SourceGeneration, pending.TargetGeneration, store.ErrSessionRuntimeBindingConflict)
@@ -590,20 +594,11 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 		binding = current
 		intent, err := m.store.GetPendingSessionRuntimeReplacement(ctx, binding.ID)
 		if errors.Is(err, store.ErrSessionRuntimeReplacementNotFound) {
-			completed, readErr := m.store.GetSessionRuntimeReplacement(ctx, binding.ID, binding.Generation)
-			if readErr != nil {
-				return binding, readErr
-			}
-			if completed.State != "COMPLETE" {
-				return binding, fmt.Errorf("replacement is no longer pending: %w", store.ErrSessionRuntimeBindingConflict)
-			}
-			persistCtx, cancel := persistenceContext(ctx)
-			err = m.store.CompleteSessionRuntimeReplacement(persistCtx, binding.ID, completed.SourceGeneration, completed.TargetGeneration, m.clock())
-			cancel()
+			binding, err = m.cutOverSettledReplacement(ctx, binding)
 			if err != nil {
 				return binding, err
 			}
-			return binding, fmt.Errorf("replacement was finalized after its settled ledger; start continuation requires the exact config op ID: %w", ErrReconciliationNeeded)
+			return m.replacementRetry(ctx, binding)
 		}
 		if err != nil {
 			return binding, err
@@ -629,7 +624,14 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 				TemplateVMID: m.config.TemplateVMID, SystemStorage: m.config.SystemStorage, WorkspaceStorage: m.config.WorkspaceStorage,
 				WorkspaceSizeGiB: m.config.WorkspaceSizeGiB, Hostname: sessionHostname(target.SessionID, target.EpochID, target.Generation), WithoutWorkspace: true}
 			var configPlan PreparedMutation
-			if intent.Phase == store.ReplacementTargetReserved {
+			sendClone := intent.Phase == store.ReplacementTargetReserved
+			if !sendClone && tuple.OpID == "" {
+				sendClone, err = m.replacementCloneMayBeRetried(ctx, tuple)
+				if err != nil {
+					return binding, err
+				}
+			}
+			if sendClone {
 				if tuple.OpID != "" {
 					return binding, fmt.Errorf("replacement clone issuance is already open: %w", ErrReconciliationNeeded)
 				}
@@ -641,8 +643,7 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 					return binding, issueErr
 				}
 				if evidence.Outcome != "succeeded" {
-					_, settleErr := m.settleReplacement(ctx, opened, evidence, intent.Phase, "", false)
-					return binding, settleErr
+					return binding, m.settleUnsuccessfulReplacementStep(ctx, opened, evidence)
 				}
 				configTuple, plan, handoffErr := m.handoffReplacement(ctx, opened, evidence, store.ReplacementCloneRequested, MutationRequest{Kind: "config", Clone: request}, "")
 				if handoffErr != nil {
@@ -650,8 +651,11 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 				}
 				tuple, configPlan = configTuple, plan
 			} else if tuple.OpID == "" {
-				// The only admissible no-issuance continuation is a never-sent config:
-				// OpenReplacementIssuance checks the succeeded clone ledger atomically.
+				// The clone succeeded and its config was never sent or was definitely
+				// rejected. OpenReplacementIssuance checks both in the ledger atomically.
+				if err := m.runtime.VerifyIdentity(ctx, target); err != nil {
+					return binding, fmt.Errorf("verify replacement ownership before config: %w", err)
+				}
 				tuple, configPlan, err = m.openReplacement(ctx, tuple, MutationRequest{Kind: "config", Clone: request})
 				if err != nil {
 					return binding, err
@@ -676,8 +680,7 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 				return binding, issueErr
 			}
 			if evidence.Outcome != "succeeded" {
-				_, settleErr := m.settleReplacement(ctx, opened, evidence, intent.Phase, "", false)
-				return binding, settleErr
+				return binding, m.settleUnsuccessfulReplacementStep(ctx, opened, evidence)
 			}
 			// The definite config receipt persists before any readback: a later
 			// failure leaves move provably unsent for explicit continuation.
@@ -703,8 +706,7 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 				return binding, moveErr
 			}
 			if moveEvidence.Outcome != "succeeded" {
-				_, settleErr := m.settleReplacement(ctx, moveTuple, moveEvidence, store.ReplacementMoveRequested, "", false)
-				return binding, settleErr
+				return binding, m.settleUnsuccessfulReplacementStep(ctx, moveTuple, moveEvidence)
 			}
 			status, moved, err := m.observeReplacementMove(ctx, binding, target, intent)
 			if err != nil {
@@ -721,8 +723,7 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 					return binding, attachErr
 				}
 				if attachEvidence.Outcome != "succeeded" {
-					_, settleErr := m.settleReplacement(ctx, attachTuple, attachEvidence, store.ReplacementMoveRequested, "", false)
-					return binding, settleErr
+					return binding, m.settleUnsuccessfulReplacementStep(ctx, attachTuple, attachEvidence)
 				}
 				// The definite attach receipt persists before any readback: a later
 				// failure leaves destroy provably unsent for explicit continuation.
@@ -761,8 +762,7 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 				return binding, err
 			}
 			if destroyEvidence.Outcome != "succeeded" {
-				_, settleErr := m.settleReplacement(ctx, destroyTuple, destroyEvidence, store.ReplacementDestroyRequested, "", false)
-				return binding, settleErr
+				return binding, m.settleUnsuccessfulReplacementStep(ctx, destroyTuple, destroyEvidence)
 			}
 			if err := m.observeReplacementDestroyed(ctx, binding, target, intent); err != nil {
 				return binding, err
@@ -781,6 +781,53 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 			return binding, fmt.Errorf("unsupported replacement phase %q: %w", intent.Phase, ErrReconciliationNeeded)
 		}
 	}
+}
+
+// settleUnsuccessfulReplacementStep records a step that Proxmox definitely
+// rejected or whose task ended failed. The phase stays where it is, so a
+// Replace retry may send the step again; the caller always gets an error
+// because the replacement has not completed.
+func (m *Manager) settleUnsuccessfulReplacementStep(ctx context.Context, tuple store.ReplacementTuple, evidence store.Evidence) error {
+	if _, err := m.settleReplacement(ctx, tuple, evidence, tuple.Phase, "", false); err != nil {
+		return err
+	}
+	return fmt.Errorf("replacement %s was %s: %w", tuple.OpKind, evidence.Outcome, ErrReconciliationNeeded)
+}
+
+// replacementCloneMayBeRetried reports whether a clone_requested replacement
+// with no open issuance must send its clone again. That needs settled proof
+// that every earlier clone ended without success; a clone whose outcome was
+// never settled is not proof and is not sent again. The target VMID must also
+// be free: a guest left there is never cloned over or adopted.
+func (m *Manager) replacementCloneMayBeRetried(ctx context.Context, tuple store.ReplacementTuple) (bool, error) {
+	unsuccessful, err := m.store.ReplacementKindUnsuccessful(ctx, tuple, "clone")
+	if err != nil || !unsuccessful {
+		return false, err
+	}
+	available, err := m.runtime.TargetAvailable(ctx, tuple.TargetVMID)
+	if err != nil {
+		return false, fmt.Errorf("probe replacement Session VMID %d before cloning again: %w", tuple.TargetVMID, err)
+	}
+	if !available {
+		return false, fmt.Errorf("replacement Session VMID %d is still occupied after its unsuccessful clone: %w", tuple.TargetVMID, ErrReconciliationNeeded)
+	}
+	return true, nil
+}
+
+// cutOverSettledReplacement finishes a replacement whose last step is settled
+// but whose separate cutover transaction did not commit. It writes only the
+// database and returns the binding of the new generation.
+func (m *Manager) cutOverSettledReplacement(ctx context.Context, binding store.SessionRuntimeBinding) (store.SessionRuntimeBinding, error) {
+	settled, err := m.store.GetSettledSessionRuntimeReplacement(ctx, binding.ID, binding.Generation)
+	if err != nil {
+		return binding, err
+	}
+	if err := m.completeReplacement(ctx, binding.ID, settled.SourceGeneration, settled.TargetGeneration, m.clock()); err != nil {
+		return binding, err
+	}
+	persistCtx, cancel := persistenceContext(ctx)
+	defer cancel()
+	return m.store.GetSessionRuntimeBinding(persistCtx, binding.SessionID, binding.EpochID)
 }
 
 func (m *Manager) openReplacement(ctx context.Context, tuple store.ReplacementTuple, request MutationRequest) (store.ReplacementTuple, PreparedMutation, error) {
@@ -1549,20 +1596,7 @@ func (m *Manager) validateSettledBindingOutcome(ctx context.Context, binding sto
 func (m *Manager) reconcileReplacementIssuance(ctx context.Context, binding store.SessionRuntimeBinding) (store.SessionRuntimeBinding, error) {
 	intent, err := m.store.GetPendingSessionRuntimeReplacement(ctx, binding.ID)
 	if errors.Is(err, store.ErrSessionRuntimeReplacementNotFound) {
-		completed, readErr := m.store.GetSessionRuntimeReplacement(ctx, binding.ID, binding.Generation)
-		if readErr != nil {
-			return binding, readErr
-		}
-		if completed.State == "COMPLETE" {
-			persistCtx, cancel := persistenceContext(ctx)
-			err := m.store.CompleteSessionRuntimeReplacement(persistCtx, binding.ID, completed.SourceGeneration, completed.TargetGeneration, m.clock())
-			cancel()
-			if err != nil {
-				return binding, err
-			}
-			return m.store.GetSessionRuntimeBinding(ctx, binding.SessionID, binding.EpochID)
-		}
-		return binding, fmt.Errorf("replacement intent is absent or incomplete: %w", ErrReconciliationNeeded)
+		return m.cutOverSettledReplacement(ctx, binding)
 	}
 	if err != nil {
 		return binding, err

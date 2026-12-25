@@ -462,6 +462,13 @@ func (s *Store) GetSessionRuntimeReplacement(ctx context.Context, bindingID, tar
 	return s.getSessionRuntimeReplacement(ctx, `SELECT `+sessionRuntimeReplacementReadColumns+` FROM session_runtime_replacements WHERE runtime_binding_id = ? AND target_generation = ?`, bindingID, targetGeneration)
 }
 
+// GetSettledSessionRuntimeReplacement returns the replacement of
+// sourceGeneration whose steps are all settled. While the binding still has
+// that generation, CompleteSessionRuntimeReplacement has not committed yet.
+func (s *Store) GetSettledSessionRuntimeReplacement(ctx context.Context, bindingID, sourceGeneration string) (SessionRuntimeReplacement, error) {
+	return s.getSessionRuntimeReplacement(ctx, `SELECT `+sessionRuntimeReplacementReadColumns+` FROM session_runtime_replacements WHERE runtime_binding_id = ? AND source_generation = ? AND state = 'COMPLETE'`, bindingID, sourceGeneration)
+}
+
 func (s *Store) getSessionRuntimeReplacement(ctx context.Context, query string, args ...any) (SessionRuntimeReplacement, error) {
 	var intent SessionRuntimeReplacement
 	var createdAt string
