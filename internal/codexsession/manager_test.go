@@ -434,7 +434,8 @@ func TestSessionManagerSurfacesUnexpectedAppServerDisconnectWithoutDroppingSessi
 					if !open {
 						t.Fatal("session notice stream closed without a disconnect error")
 					}
-					if notice.Error != "" {
+					// The full queue first says that it lost text.
+					if notice.Error != "" && notice.Error != skippedTextNotice {
 						foundError = true
 						if strings.Contains(notice.Error, "secret") || strings.Contains(notice.Error, "prompt") {
 							t.Fatalf("disconnect notice contains sensitive diagnostics: %q", notice.Error)
@@ -508,11 +509,11 @@ func TestSessionManagerQueueOverflowReservesTerminalErrorNotice(t *testing.T) {
 	for range cap(session.Notices) {
 		session.Notices <- SessionNotice{Event: &Event{Method: "item/agentMessage/delta"}}
 	}
-	manager.failSession(thread.ID, "App Server event queue is full; session stream stopped")
+	manager.closeSessionsWithError("disconnected")
 	foundError := false
 	for len(session.Notices) > 0 {
 		notice := <-session.Notices
-		if notice.Error != "" {
+		if notice.Error == "disconnected" {
 			foundError = true
 		}
 	}

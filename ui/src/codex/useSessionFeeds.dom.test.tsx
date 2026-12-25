@@ -119,6 +119,42 @@ describe("history reads", () => {
   });
 });
 
+// The service gives every new stream the state again: the end of the last turn,
+// the running turn and the approvals that wait.
+describe("the state that a new stream repeats", () => {
+  const completed = { type: "turn/completed", status: "completed" };
+
+  it("reads the history once for the end of a turn that is reported twice", async () => {
+    const view = start("a");
+    queue.reply("GET", "/api/sessions/a/history", { messages: [], truncated: false });
+    await flush();
+    emit("a", { type: "turn/started", status: "" });
+    emit("a", completed);
+    queue.reply("GET", "/api/sessions/a/history", { messages: [], truncated: false });
+    await flush();
+    act(() => view.result.current.feeds.reconnect("a"));
+    emit("a", completed);
+    expect(queue.pending("GET", "/api/sessions/a/history")).toHaveLength(0);
+  });
+
+  it("ends a turn whose end the last stream lost", async () => {
+    const view = start("a");
+    emit("a", { type: "turn/started", status: "" });
+    act(() => view.result.current.feeds.reconnect("a"));
+    emit("a", completed);
+    expect(view.result.current.state.feeds.a.turn).toEqual({ kind: "idle" });
+  });
+
+  it("shows the running turn and its approval in a page that has never seen them", () => {
+    const view = start("a");
+    emit("a", { ...completed, turn_id: "t0" });
+    emit("a", { type: "turn/started", status: "inProgress" });
+    emit("a", { type: "approval", supported: true, approval: { id: "r1", method: "item/commandExecution/requestApproval", threadId: "a", turnId: "t1", itemId: "i", decisions: ["decline"] } });
+    expect(view.result.current.state.feeds.a.turn).toEqual({ kind: "active", turnID: "t1" });
+    expect(view.result.current.state.feeds.a.approvals).toHaveLength(1);
+  });
+});
+
 describe("sending", () => {
   it.each([400, 401, 403, 404, 413])("treats %i as a refusal", async (status) => {
     const view = start("a");

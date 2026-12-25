@@ -347,8 +347,9 @@ func TestAppServerClientListsThreadsAndPreservesPaginationCursor(t *testing.T) {
 		if request.Method != "thread/list" || request.Params["limit"] != float64(25) || request.Params["cursor"] != "next-1" {
 			return
 		}
-		sourceKinds, ok := request.Params["sourceKinds"].([]any)
-		if !ok || len(sourceKinds) != 1 || sourceKinds[0] != "appServer" {
+		// See testdata/thread_recovery_codex_0.180.0.json for both filters.
+		providers, ok := request.Params["modelProviders"].([]any)
+		if !ok || len(providers) != 0 || !reflect.DeepEqual(request.Params["sourceKinds"], []any{"vscode", "appServer"}) {
 			return
 		}
 		writeAppServerResponse(t, serverConn, request.ID, map[string]any{

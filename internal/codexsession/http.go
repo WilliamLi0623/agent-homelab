@@ -55,6 +55,12 @@ type SessionHistoryBackend interface {
 	History(context.Context, string) (SessionHistory, error)
 }
 
+// SessionStreamBackend is told of every new event stream, before the first notice
+// is read, so that it can queue again what an earlier stream took with it.
+type SessionStreamBackend interface {
+	AttachStream(threadID string)
+}
+
 type SessionRoute struct {
 	Provider string
 	Model    string
@@ -410,6 +416,9 @@ func (h *SessionHTTPHandler) streamSession(w http.ResponseWriter, r *http.Reques
 		delete(h.sseByThread, session.Thread.ID)
 		h.sseMu.Unlock()
 	}()
+	if backend, ok := h.sessions.(SessionStreamBackend); ok {
+		backend.AttachStream(session.Thread.ID)
+	}
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")

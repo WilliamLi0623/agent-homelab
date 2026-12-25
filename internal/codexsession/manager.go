@@ -12,6 +12,9 @@ import (
 
 const sessionNoticeBuffer = 256
 
+// skippedTextNotice stands in the queue for the live text that did not fit.
+const skippedTextNotice = "some live output was skipped because it was not read in time; the saved conversation has the full text after the turn ends"
+
 type RoutePin struct {
 	Mode       string    `json:"mode"`
 	Provider   string    `json:"provider"`
@@ -29,10 +32,15 @@ type SessionNotice struct {
 }
 
 type ManagedSession struct {
-	Thread                 AppServerThread
-	Pin                    RoutePin
-	Notices                chan SessionNotice
-	streamFailed           bool
+	Thread AppServerThread
+	Pin    RoutePin
+	// Notices is written only under SessionManager.mu, and read by one stream.
+	Notices chan SessionNotice
+	// Messages of the running turn that lost text. No more of their text is
+	// queued, so that the page never shows a message with a hole in it.
+	skippedItems           map[string]struct{}
+	lastCompletedTurnID    string
+	lastCompleted          Event
 	activeTurnID           string
 	turnStarting           bool
 	completedWhileStarting string
@@ -41,6 +49,8 @@ type ManagedSession struct {
 
 type pendingApproval struct {
 	request    ServerRequest
+	approval   ApprovalRequest
+	arrival    uint64
 	thread     string
 	responding bool
 }
@@ -57,6 +67,7 @@ type SessionManager struct {
 	closed    bool
 	sessions  map[string]*ManagedSession
 	approvals map[string]pendingApproval
+	arrivals  uint64
 }
 
 func NewSessionManager(client *AppServerClient) (*SessionManager, error) {
@@ -128,6 +139,29 @@ func RoutePinFromThread(thread AppServerThread) (RoutePin, error) {
 	return pin, nil
 }
 
+// mayBeRecovered leaves out, before any further request, a listed thread that
+// another client started or whose route is not one of this version's. A field
+// that the App Server did not report decides nothing.
+func mayBeRecovered(thread AppServerThread) bool {
+	if thread.Originator != nil && *thread.Originator != sessionUIServiceName {
+		return false
+	}
+	if thread.ThreadSource != nil {
+		return *thread.ThreadSource == sessionUIServiceName
+	}
+	if thread.Model == "" || thread.ReasoningEffort == nil {
+		return true
+	}
+	marker := sessionUIServiceName
+	thread.ThreadSource = &marker
+	_, err := RoutePinFromThread(thread)
+	return err == nil
+}
+
+// RecoverListedThreads registers the threads that this client started before a
+// restart. The marker decides, and thread/list does not report it (see
+// ListThreads), so it is taken from thread/read. A thread whose route is not known
+// to this version is left out: a pin is never guessed.
 func (m *SessionManager) RecoverListedThreads(ctx context.Context) ([]*ManagedSession, error) {
 	var recovered []*ManagedSession
 	cursor := ""
@@ -138,12 +172,17 @@ func (m *SessionManager) RecoverListedThreads(ctx context.Context) ([]*ManagedSe
 			return nil, err
 		}
 		for _, thread := range page.Threads {
-			if thread.ThreadSource == nil || *thread.ThreadSource != sessionUIServiceName {
+			if !mayBeRecovered(thread) {
 				continue
+			}
+			if thread.ThreadSource == nil {
+				if thread, err = m.client.ReadThread(ctx, thread.ID); err != nil {
+					return nil, err
+				}
 			}
 			pin, err := RoutePinFromThread(thread)
 			if err != nil {
-				return nil, err
+				continue
 			}
 			resumed, err := m.client.ResumeThread(ctx, thread.ID)
 			if err != nil {
@@ -338,37 +377,93 @@ func (m *SessionManager) forwardEvent(event Event) {
 	if threadID == "" {
 		return
 	}
+	copy := event
+	copy.Params = append(json.RawMessage(nil), event.Params...)
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	session := m.sessions[threadID]
-	if session != nil && event.Method == "turn/completed" {
-		var completed struct {
-			Turn struct {
-				ID string `json:"id"`
-			} `json:"turn"`
-		}
-		if json.Unmarshal(event.Params, &completed) == nil && completed.Turn.ID != "" {
-			if session.turnStarting {
-				session.completedWhileStarting = completed.Turn.ID
-			}
-			if session.activeTurnID == completed.Turn.ID {
-				session.activeTurnID = ""
-			}
-		}
-	}
-	m.mu.Unlock()
 	if session == nil {
 		return
 	}
-	if session.streamFailed {
+	session.enqueue(SessionNotice{Event: &copy})
+	if event.Method != "turn/completed" {
 		return
 	}
-	copy := event
-	copy.Params = append(json.RawMessage(nil), event.Params...)
-	select {
-	case session.Notices <- SessionNotice{Event: &copy}:
-	default:
-		m.failSession(threadID, "App Server event queue is full; session stream stopped")
+	session.skippedItems = nil
+	turnID := eventTurnID(event.Params)
+	if turnID == "" {
+		return
 	}
+	if session.turnStarting {
+		session.completedWhileStarting = turnID
+	}
+	if session.activeTurnID == turnID {
+		session.activeTurnID = ""
+	}
+	session.lastCompletedTurnID, session.lastCompleted = turnID, copy
+	// Nothing waits for these answers any more.
+	for key, pending := range m.approvals {
+		if pending.thread == threadID && pending.approval.TurnID == turnID {
+			delete(m.approvals, key)
+		}
+	}
+}
+
+// AttachStream prepares the queue for a new event stream. What an earlier stream
+// took with it is gone, so the end of the last turn, the running turn and the
+// approvals that wait for an answer are queued again unless they still are. They
+// come first, because the missing notices are older than those in the queue.
+func (m *SessionManager) AttachStream(threadID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	session := m.sessions[threadID]
+	if session == nil || m.closed {
+		return
+	}
+	pending := make(map[string]pendingApproval)
+	for key, approval := range m.approvals {
+		if approval.thread == threadID && !approval.responding {
+			pending[key] = approval
+		}
+	}
+	completed, started := session.lastCompletedTurnID, session.activeTurnID
+	var queued []SessionNotice
+	for _, notice := range session.drain() {
+		if notice.Approval != nil && notice.Supported {
+			key := string(notice.Approval.RequestID)
+			if _, waits := pending[key]; !waits {
+				continue
+			}
+			delete(pending, key)
+		}
+		if notice.Event != nil {
+			switch turnID := eventTurnID(notice.Event.Params); {
+			case notice.Event.Method == "turn/completed" && turnID == completed:
+				completed = ""
+			case notice.Event.Method == "turn/started" && turnID == started:
+				started = ""
+			}
+		}
+		queued = append(queued, notice)
+	}
+	var missing []SessionNotice
+	if completed != "" {
+		event := session.lastCompleted
+		missing = append(missing, SessionNotice{Event: &event})
+	}
+	if started != "" {
+		params, _ := json.Marshal(map[string]any{"threadId": threadID, "turn": map[string]string{"id": started, "status": "inProgress"}})
+		missing = append(missing, SessionNotice{Event: &Event{Method: "turn/started", Params: params}})
+	}
+	lost := make([]pendingApproval, 0, len(pending))
+	for _, approval := range pending {
+		lost = append(lost, approval)
+	}
+	sort.Slice(lost, func(i, j int) bool { return lost[i].arrival < lost[j].arrival })
+	for _, approval := range lost {
+		missing = append(missing, SessionNotice{Approval: &approval.approval, Supported: true})
+	}
+	session.refill(append(missing, queued...))
 }
 
 func (m *SessionManager) forwardRequest(request ServerRequest) {
@@ -383,8 +478,10 @@ func (m *SessionManager) forwardRequest(request ServerRequest) {
 	approval, parseErr := ParseApprovalRequest(request)
 	m.mu.Lock()
 	session := m.sessions[thread.ThreadID]
-	if session != nil && parseErr == nil {
-		m.approvals[string(request.ID)] = pendingApproval{request: request, thread: thread.ThreadID}
+	// Requests and events come through separate queues, so the turn may be over.
+	if session != nil && parseErr == nil && (approval.TurnID == "" || approval.TurnID != session.lastCompletedTurnID) {
+		m.arrivals++
+		m.approvals[string(request.ID)] = pendingApproval{request: request, approval: approval, arrival: m.arrivals, thread: thread.ThreadID}
 	}
 	m.mu.Unlock()
 	if session == nil {
@@ -398,19 +495,9 @@ func (m *SessionManager) forwardRequest(request ServerRequest) {
 			notice.Error = "unsupported approval request could not be rejected"
 		}
 	}
-	select {
-	case session.Notices <- notice:
-	default:
-		m.failSession(thread.ThreadID, "App Server approval queue is full; session stream stopped")
-	}
-}
-
-func (m *SessionManager) failSession(threadID, message string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if session := m.sessions[threadID]; session != nil {
-		enqueueSessionFailure(session, message)
-	}
+	session.enqueue(notice)
 }
 
 func (m *SessionManager) closeSessions() {
@@ -433,31 +520,88 @@ func (m *SessionManager) closeSessionsWithError(message string) {
 	}
 	m.closed = true
 	for _, session := range m.sessions {
-		enqueueSessionFailure(session, message)
+		session.enqueue(SessionNotice{Error: message})
 		close(session.Notices)
 	}
 }
 
-func enqueueSessionFailure(session *ManagedSession, message string) {
-	if session.streamFailed {
-		return
+// enqueue never blocks and never ends the stream. Without a reader, or with a slow
+// one, live text gives way to turn events, approvals and errors: the history has
+// the text once the turn has ended, but nothing else reports the others.
+func (s *ManagedSession) enqueue(notice SessionNotice) {
+	if len(s.skippedItems) > 0 {
+		if _, skipped := s.skippedItems[deltaItemID(notice)]; skipped {
+			return
+		}
 	}
-	session.streamFailed = true
-	notice := SessionNotice{Error: message}
 	select {
-	case session.Notices <- notice:
+	case s.Notices <- notice:
 	default:
-		// The consumer is already behind. Drop the oldest buffered event so the
-		// terminal failure cannot become a silent successful close.
+		s.refill(append(s.drain(), notice))
+	}
+}
+
+func (s *ManagedSession) drain() []SessionNotice {
+	var notices []SessionNotice
+	for {
 		select {
-		case <-session.Notices:
+		case notice := <-s.Notices:
+			notices = append(notices, notice)
 		default:
-		}
-		select {
-		case session.Notices <- notice:
-		default:
+			return notices
 		}
 	}
+}
+
+// refill fills the queue, which the caller has just drained, in order.
+func (s *ManagedSession) refill(notices []SessionNotice) {
+	if room := cap(s.Notices); len(notices) > room {
+		kept := make([]SessionNotice, 0, room)
+		for _, notice := range notices {
+			if notice.Error == skippedTextNotice {
+				continue
+			}
+			if notice.Event == nil || notice.Event.Method != "item/agentMessage/delta" {
+				kept = append(kept, notice)
+				continue
+			}
+			if itemID := deltaItemID(notice); itemID != "" {
+				if s.skippedItems == nil {
+					s.skippedItems = make(map[string]struct{})
+				}
+				s.skippedItems[itemID] = struct{}{}
+			}
+		}
+		// The oldest go next. AttachStream brings back those that still count.
+		if len(kept) >= room {
+			kept = kept[len(kept)-room+1:]
+		}
+		notices = append([]SessionNotice{{Error: skippedTextNotice}}, kept...)
+	}
+	for _, notice := range notices {
+		s.Notices <- notice
+	}
+}
+
+func deltaItemID(notice SessionNotice) string {
+	if notice.Event == nil || notice.Event.Method != "item/agentMessage/delta" {
+		return ""
+	}
+	var params struct {
+		ItemID string `json:"itemId"`
+	}
+	_ = json.Unmarshal(notice.Event.Params, &params)
+	return params.ItemID
+}
+
+func eventTurnID(params json.RawMessage) string {
+	var event struct {
+		Turn struct {
+			ID string `json:"id"`
+		} `json:"turn"`
+	}
+	_ = json.Unmarshal(params, &event)
+	return event.Turn.ID
 }
 
 func isPublicSessionEvent(method string) bool {
