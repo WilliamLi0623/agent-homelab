@@ -125,10 +125,32 @@ func TestCallerCancelledDuringPreflightWithdrawsReservation(t *testing.T) {
 	requireReadyClaim(t, db, task.ID, attempt.ID)
 }
 
-// Clones run one at a time. A caller that goes away while another clone holds
-// the slot has submitted nothing either: its claim must not be stranded.
-func TestCallerCancelledWhileWaitingForCloneWithdrawsReservation(t *testing.T) {
-	t.Parallel()
+// receive waits for a value (or a close) and fails instead of hanging.
+func receive[T any](t *testing.T, from <-chan T, what string) T {
+	t.Helper()
+	select {
+	case value := <-from:
+		return value
+	case <-time.After(30 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		panic("unreachable")
+	}
+}
+
+// queuedCloneFixture has two dispatchable attempts and a Proxmox whose clone
+// tasks keep running until release is closed.
+type queuedCloneFixture struct {
+	db            *store.Store
+	api           *dispatchContextProxmox
+	adapter       *CapacityAdapter
+	first, second ClaimRequest
+	polled        chan struct{} // closed when the first clone is being observed
+	queued        chan struct{} // closed when the second preflight is answered
+	release       chan struct{}
+}
+
+func newQueuedCloneFixture(t *testing.T) *queuedCloneFixture {
+	t.Helper()
 	db, _, firstTask, firstAttempt := p18Fixture(t)
 	secondTask, _, err := db.CreateTask(context.Background(), domain.NewTask("queued-task", "owner/repo", "main", "change", "queued-request"))
 	if err != nil {
@@ -138,66 +160,170 @@ func TestCallerCancelledWhileWaitingForCloneWithdrawsReservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	release, polled, queued := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	f := &queuedCloneFixture{
+		db:    db,
+		first: ClaimRequest{TaskID: firstTask.ID, AttemptID: firstAttempt.ID}, second: ClaimRequest{TaskID: secondTask.ID, AttemptID: secondAttempt.ID},
+		polled: make(chan struct{}), queued: make(chan struct{}), release: make(chan struct{}),
+	}
 	var once sync.Once
 	inventories := 0
-	var api *dispatchContextProxmox
-	api = &dispatchContextProxmox{
+	f.api = &dispatchContextProxmox{
 		onInventory: func(*http.Request) {
-			api.mu.Lock()
-			defer api.mu.Unlock()
+			f.api.mu.Lock()
+			defer f.api.mu.Unlock()
 			if inventories++; inventories == 2 {
-				close(queued)
+				close(f.queued)
 			}
 		},
 		cloneDone: func() bool {
-			once.Do(func() { close(polled) })
+			once.Do(func() { close(f.polled) })
 			select {
-			case <-release:
+			case <-f.release:
 				return true
 			default:
 				return false
 			}
 		},
 	}
-	adapter := dispatchContextAdapter(t, db, api)
-	first := make(chan error, 1)
-	go func() {
-		_, err := adapter.Create(context.Background(), ClaimRequest{TaskID: firstTask.ID, AttemptID: firstAttempt.ID})
-		first <- err
-	}()
-	<-polled
+	f.adapter = dispatchContextAdapter(t, db, f.api)
+	return f
+}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	request := ClaimRequest{TaskID: secondTask.ID, AttemptID: secondAttempt.ID}
-	second := make(chan error, 1)
-	go func() {
-		_, err := adapter.Create(ctx, request)
-		second <- err
-	}()
-	<-queued
+// run starts the first attempt, waits until its clone runs, starts the second
+// and waits until it is queued behind that clone.
+func (f *queuedCloneFixture) run(t *testing.T, dispatchFirst, dispatchSecond func() error) (first, second <-chan error) {
+	t.Helper()
+	start := func(dispatch func() error) <-chan error {
+		done := make(chan error, 1)
+		go func() { done <- dispatch() }()
+		return done
+	}
+	first = start(dispatchFirst)
+	receive(t, f.polled, "the first clone")
+	second = start(dispatchSecond)
+	receive(t, f.queued, "the second preflight")
 	// Let the second dispatch get past its preflight and into the queue.
 	time.Sleep(200 * time.Millisecond)
+	return first, second
+}
+
+// Clones run one at a time. A caller that goes away while another clone holds
+// the slot has submitted nothing either: its claim must not be stranded.
+func TestCallerCancelledWhileWaitingForCloneWithdrawsReservation(t *testing.T) {
+	t.Parallel()
+	f := newQueuedCloneFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	create := func(ctx context.Context, request ClaimRequest) func() error {
+		return func() error {
+			_, err := f.adapter.Create(ctx, request)
+			return err
+		}
+	}
+	first, second := f.run(t, create(context.Background(), f.first), create(ctx, f.second))
 	cancel()
-	if err := <-second; err == nil || errors.Is(err, ErrCapacityLedgerReconciliation) || errors.Is(err, capacity.ErrUnknown) {
+	if err := receive(t, second, "the queued dispatch"); err == nil || errors.Is(err, ErrCapacityLedgerReconciliation) || errors.Is(err, capacity.ErrUnknown) {
 		t.Fatalf("queued dispatch error = %v, want a clean refusal", err)
 	}
-	requireNoClaim(t, db, secondTask.ID, secondAttempt.ID)
-	if clones, _ := api.counts(); clones != 1 {
+	requireNoClaim(t, f.db, f.second.TaskID, f.second.AttemptID)
+	if clones, _ := f.api.counts(); clones != 1 {
 		t.Fatalf("clones = %d, want only the running one", clones)
 	}
 
-	close(release)
-	if err := <-first; err != nil {
+	close(f.release)
+	if err := receive(t, first, "the running dispatch"); err != nil {
 		t.Fatalf("running dispatch: %v", err)
 	}
-	if _, err := adapter.Create(context.Background(), request); err != nil {
+	if err := create(context.Background(), f.second)(); err != nil {
 		t.Fatalf("dispatch after the withdrawn one: %v", err)
 	}
-	requireReadyClaim(t, db, secondTask.ID, secondAttempt.ID)
-	if clones, starts := api.counts(); clones != 2 || starts != 2 {
+	requireReadyClaim(t, f.db, f.second.TaskID, f.second.AttemptID)
+	if clones, starts := f.api.counts(); clones != 2 || starts != 2 {
 		t.Fatalf("clones=%d starts=%d, want one of each per attempt", clones, starts)
+	}
+}
+
+// A Controller stop ends the wait of a queued dispatch at once and withdraws
+// it: a clone submitted during the stop could outlive the process. The clone
+// already admitted is still observed to its recorded outcome.
+func TestControllerStopWithdrawsQueuedDispatch(t *testing.T) {
+	t.Parallel()
+	f := newQueuedCloneFixture(t)
+	stopping, stop := context.WithCancel(context.Background())
+	defer stop()
+	broker := New(f.adapter, &fakeExecutor{})
+	broker.StopWith(stopping)
+	dispatch := func(broker *Broker, request ClaimRequest) func() error {
+		return func() error {
+			_, err := broker.Dispatch(context.Background(), Request{TaskID: request.TaskID, AttemptID: request.AttemptID, Route: normalWorkerRoute()})
+			return err
+		}
+	}
+	first, second := f.run(t, dispatch(broker, f.first), dispatch(broker, f.second))
+	stop()
+	if err := receive(t, second, "the queued dispatch"); !errors.Is(err, ErrControllerStopping) || errors.Is(err, ErrCapacityLedgerReconciliation) {
+		t.Fatalf("queued dispatch error = %v, want ErrControllerStopping", err)
+	}
+	requireNoClaim(t, f.db, f.second.TaskID, f.second.AttemptID)
+
+	close(f.release)
+	if err := receive(t, first, "the running dispatch"); err != nil {
+		t.Fatalf("running dispatch: %v", err)
+	}
+	requireReadyClaim(t, f.db, f.first.TaskID, f.first.AttemptID)
+	// Nothing new starts either once the stop began.
+	if err := dispatch(broker, f.second)(); !errors.Is(err, ErrControllerStopping) {
+		t.Fatalf("dispatch during the stop = %v, want ErrControllerStopping", err)
+	}
+	requireNoClaim(t, f.db, f.second.TaskID, f.second.AttemptID)
+	if clones, starts := f.api.counts(); clones != 1 || starts != 1 {
+		t.Fatalf("clones=%d starts=%d, want only the admitted ones", clones, starts)
+	}
+
+	// The restarted Controller can dispatch the withdrawn attempt.
+	if err := dispatch(New(f.adapter, &fakeExecutor{}), f.second)(); err != nil {
+		t.Fatalf("dispatch after the restart: %v", err)
+	}
+	requireReadyClaim(t, f.db, f.second.TaskID, f.second.AttemptID)
+}
+
+type stoppingPreparer struct {
+	stop   context.CancelFunc
+	ctxErr error
+	failed bool
+}
+
+func (p *stoppingPreparer) PrepareJob(ctx context.Context, request k3s.JobRequest) (k3s.JobRequest, error) {
+	p.stop()
+	p.ctxErr = ctx.Err()
+	return request, p.ctxErr
+}
+
+func (p *stoppingPreparer) PreparationFailed(context.Context, k3s.JobRequest) error {
+	p.failed = true
+	return nil
+}
+
+// A stop during the preparation neither cuts it (which would record the
+// attempt as failed) nor lets the dispatch go on to claim a worker.
+func TestControllerStopDuringPreparationClaimsNothing(t *testing.T) {
+	t.Parallel()
+	stopping, stop := context.WithCancel(context.Background())
+	defer stop()
+	workers, executor, preparer := &fakeCapacity{}, &fakeExecutor{}, &stoppingPreparer{stop: stop}
+	broker, err := NewPrepared(workers, executor, preparer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broker.StopWith(stopping)
+	if _, err := broker.Dispatch(context.Background(), Request{TaskID: "task-1", AttemptID: "attempt-1", Route: normalWorkerRoute()}); !errors.Is(err, ErrControllerStopping) {
+		t.Fatalf("Dispatch() error = %v, want ErrControllerStopping", err)
+	}
+	if preparer.ctxErr != nil || preparer.failed {
+		t.Fatalf("stop cut the preparation: ctx=%v recorded failure=%v", preparer.ctxErr, preparer.failed)
+	}
+	if len(workers.claims) != 0 || len(executor.jobs) != 0 {
+		t.Fatalf("stopping Controller still dispatched: claims=%v jobs=%v", workers.claims, executor.jobs)
 	}
 }
 

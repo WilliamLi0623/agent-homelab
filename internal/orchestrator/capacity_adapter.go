@@ -176,7 +176,7 @@ func (a *CapacityAdapter) cloneWorker(ctx context.Context, claim store.CapacityC
 	case <-ctx.Done():
 	}
 	if ctx.Err() != nil {
-		return capacity.Node{}, false, fmt.Errorf("%w: caller left before the clone was admitted: %w", capacity.ErrRejected, ctx.Err())
+		return capacity.Node{}, false, fmt.Errorf("%w: dispatch ended before the clone was admitted: %w", capacity.ErrRejected, context.Cause(ctx))
 	}
 	if err := a.admitMutation(ctx, claim, "CLONE"); err != nil {
 		return capacity.Node{}, false, err
@@ -204,11 +204,17 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 		if err := a.store.ClearRefusedCapacityAdmission(ctx, request.TaskID, request.AttemptID); err != nil {
 			return store.CapacityClaim{}, err
 		}
-		claim, created, err := a.store.ClaimCapacityExcluding(ctx, store.CapacityClaimRequest{
-			TaskID: request.TaskID, AttemptID: request.AttemptID, Generation: request.Generation,
-			Priority: request.Priority, VMID: request.VMID,
-		}, blocked)
-		if err != nil {
+		// Detached: a caller leaving at its commit must not lose track of an
+		// inserted reservation. The preflight below then withdraws it.
+		var claim store.CapacityClaim
+		var created bool
+		if err := recordOutcome(ctx, func(ctx context.Context) (err error) {
+			claim, created, err = a.store.ClaimCapacityExcluding(ctx, store.CapacityClaimRequest{
+				TaskID: request.TaskID, AttemptID: request.AttemptID, Generation: request.Generation,
+				Priority: request.Priority, VMID: request.VMID,
+			}, blocked)
+			return err
+		}); err != nil {
 			return store.CapacityClaim{}, err
 		}
 		if !created {

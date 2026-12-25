@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,7 +37,7 @@ func startShutdownFixture(t *testing.T, ctx context.Context, grace time.Duration
 	setControllerEnvironment(t)
 	f := &shutdownFixture{exit: make(chan int, 1), slowStarted: make(chan struct{}), releaseSlow: make(chan struct{}), streamStarted: make(chan struct{})}
 	var startOnce, streamOnce sync.Once
-	build := func(database string) (http.Handler, func(), error) {
+	build := func(_ context.Context, database string) (http.Handler, func(), error) {
 		handler, closeStore, err := newTestHandlerFromEnvironment(t, database)
 		if err != nil {
 			return nil, nil, err
@@ -174,6 +177,107 @@ func TestControllerShutdownCutsLongLivedStreamAfterGrace(t *testing.T) {
 	_, _ = io.ReadAll(resp.Body)
 }
 
+// The context given to the assembly ends when the stop begins, while in-flight
+// requests are still waited for, so a queued dispatch among them can withdraw.
+func TestControllerStopEndsAssemblyContextBeforeWaitingForRequests(t *testing.T) {
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	started, ready, exit := make(chan struct{}), make(chan string, 1), make(chan int, 1)
+	var early atomic.Bool
+	go func() {
+		exit <- runController(ctx, controllerRunOptions{
+			listen: "127.0.0.1:0",
+			build: func(stopping context.Context, _ string) (http.Handler, func(), error) {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					early.Store(stopping.Err() != nil)
+					close(started)
+					select {
+					case <-stopping.Done():
+						_, _ = io.WriteString(w, "withdrawn")
+					case <-r.Context().Done():
+					}
+				}), func() {}, nil
+			},
+			grace:           10 * time.Second,
+			storeCloseGrace: 10 * time.Second,
+			ready:           func(addr net.Addr) { ready <- addr.String() },
+		})
+	}()
+	body := make(chan string, 1)
+	addr := <-ready
+	go func() {
+		resp, err := http.Get("http://" + addr + "/")
+		if err != nil {
+			body <- err.Error()
+			return
+		}
+		defer resp.Body.Close()
+		got, _ := io.ReadAll(resp.Body)
+		body <- string(got)
+	}()
+	<-started
+	stop()
+	if got := <-body; got != "withdrawn" || early.Load() {
+		t.Fatalf("in-flight request = %q, context ended before the stop = %v", got, early.Load())
+	}
+	if code := <-exit; code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
+	}
+}
+
+// The assembly hands that context to the dispatcher: a stopping Controller
+// refuses a dispatch without asking Proxmox for anything.
+func TestStoppingControllerDispatchReachesNoProxmox(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the environment assembly's owned-file checks require Linux")
+	}
+	for _, stopped := range []bool{false, true} {
+		var requests atomic.Int32
+		proxmox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			requests.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		t.Cleanup(proxmox.Close)
+		setControllerEnvironment(t)
+		t.Setenv("PROXMOX_BASE_URL", proxmox.URL)
+		fixedWorkerEnvironment(t)
+		token := writerPrincipal(t, "attempt-write", "dispatch")
+		stopping, stop := context.WithCancel(context.Background())
+		t.Cleanup(stop)
+		assembly := legacyControllerTestAssembly()
+		assembly.stopping = stopping
+		handler, closeStore, err := newHandlerFromEnvironmentWithLock(filepath.Join(t.TempDir(), "controller.sqlite"), func(string) error { return nil }, assembly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(closeStore)
+		post := func(path, body string) *httptest.ResponseRecorder {
+			r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+			r.Header.Set("Authorization", "Bearer "+token)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			return w
+		}
+		var created struct{ Task struct{ ID string } }
+		if w := submitTask(handler, token); w.Code != http.StatusCreated || json.Unmarshal(w.Body.Bytes(), &created) != nil || created.Task.ID == "" {
+			t.Fatalf("create task = %d %s", w.Code, w.Body.String())
+		}
+		var started struct{ Attempt struct{ ID string } }
+		if w := post("/v1/tasks/"+created.Task.ID+"/attempts", `{"profile":"worker"}`); w.Code != http.StatusCreated || json.Unmarshal(w.Body.Bytes(), &started) != nil {
+			t.Fatalf("start attempt = %d %s", w.Code, w.Body.String())
+		}
+		if stopped {
+			stop()
+		}
+		if w := post("/v1/tasks/"+created.Task.ID+"/dispatch", `{"attempt_id":"`+started.Attempt.ID+`","prompt":"work","validation_command":["true"]}`); w.Code != http.StatusConflict {
+			t.Fatalf("dispatch = %d %s", w.Code, w.Body.String())
+		}
+		if got := requests.Load(); (got == 0) != stopped {
+			t.Fatalf("stopped=%v: Proxmox requests = %d", stopped, got)
+		}
+	}
+}
+
 // F6: the listener is bound before the assembly runs (SQLite, Session
 // startup, observation loop); a bind failure assembles nothing.
 func TestControllerBindFailureAssemblesNothing(t *testing.T) {
@@ -187,7 +291,7 @@ func TestControllerBindFailureAssemblesNothing(t *testing.T) {
 	code := runController(context.Background(), controllerRunOptions{
 		listen:   occupied.Addr().String(),
 		database: filepath.Join(t.TempDir(), "controller.sqlite"),
-		build: func(string) (http.Handler, func(), error) {
+		build: func(context.Context, string) (http.Handler, func(), error) {
 			built = true
 			return nil, nil, errors.New("must not build")
 		},
@@ -208,7 +312,7 @@ func TestControllerLogsListeningAfterBindAndBeforeAssembly(t *testing.T) {
 	code := runController(context.Background(), controllerRunOptions{
 		listen:   "127.0.0.1:0",
 		database: filepath.Join(t.TempDir(), "controller.sqlite"),
-		build: func(string) (http.Handler, func(), error) {
+		build: func(context.Context, string) (http.Handler, func(), error) {
 			sawListening = strings.Contains(logs.String(), "controller listening on 127.0.0.1:")
 			return nil, nil, errors.New("assembly refused")
 		},

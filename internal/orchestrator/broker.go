@@ -16,6 +16,10 @@ import (
 // the capacity adapter still records the outcome of an operation in progress.
 const dispatchTimeout = 15 * time.Minute
 
+// ErrControllerStopping ends a dispatch that has not submitted a clone when
+// the Controller stops. Its attempt may be dispatched again after the restart.
+var ErrControllerStopping = errors.New("controller is stopping; no clone was submitted")
+
 type Claim struct {
 	ID         string
 	VMID       int
@@ -68,6 +72,8 @@ type Broker struct {
 	preparer JobPreparer
 	capacity Capacity
 	executor Executor
+	// stopping ends when the Controller begins to stop; nil means never.
+	stopping context.Context
 }
 
 func New(capacity Capacity, executor Executor) *Broker {
@@ -80,11 +86,34 @@ func NewPrepared(capacity Capacity, executor Executor, preparer JobPreparer) (*B
 	return &Broker{capacity: capacity, executor: executor, preparer: preparer}, nil
 }
 
+// StopWith ties the start of new worker provisioning to the Controller's
+// lifetime. Call it before the Broker is shared. Once stopping ends, a dispatch
+// that has no admitted clone (preparing, in the preflight or queued behind
+// another clone) submits none and withdraws its reservation; a new guest could
+// outlive the process that has to record it. One with an admitted clone runs
+// to its recorded outcome.
+func (b *Broker) StopWith(stopping context.Context) { b.stopping = stopping }
+
+// provision creates the worker on a context that also ends when the
+// Controller stops. The capacity adapter heeds it until a clone is admitted.
+func (b *Broker) provision(ctx context.Context, request ClaimRequest) (Claim, error) {
+	if b.stopping == nil {
+		return b.capacity.Create(ctx, request)
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	defer context.AfterFunc(b.stopping, func() { cancel(ErrControllerStopping) })()
+	if b.stopping.Err() != nil {
+		return Claim{}, ErrControllerStopping
+	}
+	return b.capacity.Create(ctx, request)
+}
+
 // Dispatch provisions capacity and creates the attempt's Job. An accepted
 // dispatch belongs to the Controller, not to the connection that asked for it:
 // a client that disconnects or times out does not stop it between two external
 // operations. Stopping it is the task cancellation's job, which every admission
-// checks in the ledger.
+// checks in the ledger, or the Controller's own stop (StopWith).
 func (b *Broker) Dispatch(ctx context.Context, r Request) (Dispatch, error) {
 	if r.TaskID == "" || r.AttemptID == "" {
 		return Dispatch{}, fmt.Errorf("task and attempt IDs are required")
@@ -102,10 +131,15 @@ func (b *Broker) Dispatch(ctx context.Context, r Request) (Dispatch, error) {
 		// The caller left before anything was recorded or submitted.
 		return Dispatch{}, err
 	}
+	if b.stopping != nil && b.stopping.Err() != nil {
+		return Dispatch{}, ErrControllerStopping
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dispatchTimeout)
 	defer cancel()
 	jobRequest := k3s.JobRequest{TaskID: r.TaskID, AttemptID: r.AttemptID, ModelProfile: r.ModelProfile, Route: r.Route, Prompt: r.Prompt, Repository: r.Repository, BaseRef: r.BaseRef, WorkspacePath: r.WorkspacePath, ValidationCommand: r.ValidationCommand}
 	if b.preparer != nil {
+		// The preparation submits nothing external. A Controller stop does not
+		// cut it, as its failure would be recorded as the attempt's end.
 		var err error
 		original := jobRequest
 		jobRequest, err = b.preparer.PrepareJob(ctx, jobRequest)
@@ -118,7 +152,7 @@ func (b *Broker) Dispatch(ctx context.Context, r Request) (Dispatch, error) {
 			return Dispatch{}, err
 		}
 	}
-	claim, err := b.capacity.Create(ctx, ClaimRequest{TaskID: r.TaskID, AttemptID: r.AttemptID})
+	claim, err := b.provision(ctx, ClaimRequest{TaskID: r.TaskID, AttemptID: r.AttemptID})
 	if err != nil {
 		return Dispatch{}, err
 	}
