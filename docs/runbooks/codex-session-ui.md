@@ -76,7 +76,9 @@ is entered into the page.
 - **Sending.** Answers 400, 401, 403, 404 and 413 mean that nothing was sent, and
   the text returns to the box. Any other failure leaves the outcome unknown:
   sending is locked until the conversation was reloaded and you confirm that you
-  checked it. After a failed turn start the service refuses every later turn of
+  checked it. A turn that was already running when a stream was opened may belong
+  to another tab, so it does not settle such a message; sending is locked again when
+  that turn ends. After a failed turn start the service refuses every later turn of
   that session; start a new session then.
 - **Approvals.** One request at a time stands above the message box. Buttons
   ignore a press in the first 600 ms. Allowing a request that names no command,

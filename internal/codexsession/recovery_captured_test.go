@@ -152,3 +152,22 @@ func TestRecoverListedThreadsLeavesOtherThreadsAlone(t *testing.T) {
 		t.Fatalf("requests=%q, want %q", server.methods, want)
 	}
 }
+
+// An App Server that lists no model or effort does not hide this client's threads.
+func TestMayBeRecoveredKeepsAThreadWithoutListedRoute(t *testing.T) {
+	if !mayBeRecovered(AppServerThread{ID: "own", ModelProvider: "openai"}) {
+		t.Fatal("a thread whose route was not reported was left out")
+	}
+}
+
+func TestReadThreadRejectsAnotherThread(t *testing.T) {
+	client, serverConn := newFakeAppServerClient(t)
+	go func() {
+		initializeFakeAppServer(t, serverConn)
+		request := readAppServerRequest(t, serverConn)
+		writeAppServerResponse(t, serverConn, request.ID, map[string]any{"thread": map[string]any{"id": "other", "threadSource": sessionUIServiceName}})
+	}()
+	if thread, err := client.ReadThread(testAppServerContext(t), "own"); err == nil {
+		t.Fatalf("thread=%+v, want an error", thread)
+	}
+}

@@ -36,6 +36,11 @@ export interface SessionFeed {
   // The turn that was known when the last message was sent. It cannot be the
   // turn of that message, even when its start is reported again.
   turnBeforeSend?: string;
+  // A new stream reported a running turn while a message waited for its reply or
+  // had an unknown outcome. Nobody can tell whether the turn is that message's, so
+  // from then on no start settles the message, and this state returns when the
+  // turn ends. Only the reply or the user ends it.
+  sendInDoubt?: "sending" | "unknown";
   // The turn the recovery record is about. It outlives an unlock, because only
   // the end of the turn or a newer turn settles it.
   recordTurn?: string;
@@ -150,15 +155,19 @@ function withDelta(feed: SessionFeed, notice: Extract<SessionNotice, { type: "as
 // A session has one turn at a time: a new one ends the approvals of the last.
 // It also answers a send that waits for its reply or whose outcome was unknown,
 // so that message is its own. After an unlock it may as well be the late start
-// of the earlier message, and then no message is settled by it.
-function turnStarted(feed: SessionFeed, turnID: string): SessionFeed {
+// of the earlier message, and then no message is settled by it. Nor is one by a
+// replayed start, which may be that of another tab's message.
+function turnStarted(feed: SessionFeed, turnID: string, replayed = false): SessionFeed {
   const sameTurn = feed.recordTurn === turnID;
   const approvals = feed.approvals.filter((pending) => pending.restored ? sameTurn : pending.approval.turnId === turnID);
-  const answersSend = !feed.mayBeStuck && turnID !== feed.turnBeforeSend;
+  const waiting = feed.turn.kind === "sending" || feed.turn.kind === "unknown" ? feed.turn.kind : undefined;
+  const sendInDoubt = feed.sendInDoubt ?? (replayed ? waiting : undefined);
+  const answersSend = !sendInDoubt && !feed.mayBeStuck && turnID !== feed.turnBeforeSend;
   const uncertain = feed.turn.kind === "unknown" ? feed.unknownEntry : undefined;
   return {
     ...feed,
     turn: feed.turn.kind === "active" && feed.turn.turnID === turnID ? feed.turn : { kind: "active", turnID },
+    sendInDoubt,
     recordTurn: turnID,
     approvals,
     ...(approvals.length < feed.approvals.length && withNotice(feed, { key: "session.approval.turnEnded" })),
@@ -168,12 +177,17 @@ function turnStarted(feed: SessionFeed, turnID: string): SessionFeed {
   };
 }
 
+function afterTurn({ sendInDoubt }: SessionFeed): TurnState {
+  if (sendInDoubt === undefined) return { kind: "idle" };
+  return sendInDoubt === "sending" ? { kind: "sending" } : { kind: "unknown", reloaded: false };
+}
+
 function turnCompleted(feed: SessionFeed, turnID: string, status: string): SessionFeed {
   const own = feed.recordTurn === turnID;
   const approvals = feed.approvals.filter((pending) => pending.restored ? !own : pending.approval.turnId !== turnID);
   return {
     ...feed,
-    turn: runningTurn(feed) === turnID ? { kind: "idle" } : feed.turn,
+    turn: runningTurn(feed) === turnID ? afterTurn(feed) : feed.turn,
     recordTurn: own ? undefined : feed.recordTurn,
     lastCompleted: turnID,
     approvals,
@@ -212,7 +226,7 @@ function approvalArrived(before: SessionFeed, notice: Extract<SessionNotice, { t
 function noticeReceived(feed: SessionFeed, notice: SessionNotice, at: number): SessionFeed {
   switch (notice.type) {
     case "assistant_delta": return withDelta(feed, notice);
-    case "turn/started": return turnStarted(feed, notice.turn_id);
+    case "turn/started": return turnStarted(feed, notice.turn_id, notice.replayed);
     case "turn/completed": return turnCompleted(feed, notice.turn_id, notice.status);
     case "approval": return approvalArrived(feed, notice, at);
     case "stream_error": return { ...feed, ...withNotice(feed, { key: "error.session.stream", params: { detail: notice.message } }) };
@@ -241,7 +255,7 @@ function withAnswer(feed: SessionFeed, approvalID: string, answer: PendingApprov
 
 function markGone(feed: SessionFeed): SessionFeed {
   if (feed.gone) return feed;
-  return { ...feed, gone: true, turn: { kind: "idle" }, recordTurn: undefined, approvals: [], connection: "idle", retryAt: undefined };
+  return { ...feed, gone: true, turn: { kind: "idle" }, sendInDoubt: undefined, recordTurn: undefined, approvals: [], connection: "idle", retryAt: undefined };
 }
 
 type FeedAction = Exclude<SessionAction, { type: "sessions" | "created" | "opened" }>;
@@ -256,16 +270,18 @@ function reduceFeed(feed: SessionFeed, action: FeedAction): SessionFeed {
     case "history/failed": return { ...feed, history: "failed", historyError: action.error, readCounts: false };
     case "draft": return { ...feed, draft: action.text };
     case "send/started": return {
-      ...feed, draft: "", refused: undefined, turn: { kind: "sending" }, turnBeforeSend: feed.recordTurn, readCounts: false,
+      ...feed, draft: "", refused: undefined, turn: { kind: "sending" }, sendInDoubt: undefined, turnBeforeSend: feed.recordTurn, readCounts: false,
       entries: [...feed.entries, { id: action.localID, role: "user" as const, body: action.text, state: "sending" as const }].slice(-MAX_ENTRIES),
     };
     case "send/accepted": {
       // The stream may have reported the whole turn before this reply.
       const over = feed.lastCompleted === action.turnID;
-      const waiting = feed.turn.kind === "sending";
+      // The reply names the turn. A replayed one was another tab's if it differs.
+      const waiting = feed.turn.kind === "sending" || (feed.sendInDoubt !== undefined && !over && runningTurn(feed) !== action.turnID);
       return {
         ...feed,
         mayBeStuck: false,
+        sendInDoubt: undefined,
         turn: !waiting ? feed.turn : over ? { kind: "idle" } : { kind: "active", turnID: action.turnID },
         recordTurn: waiting && !over ? action.turnID : feed.recordTurn,
         entries: updateEntry(feed, action.localID, { turnID: action.turnID, state: over ? "complete" : "sent" }),
@@ -274,6 +290,7 @@ function reduceFeed(feed: SessionFeed, action: FeedAction): SessionFeed {
     case "send/refused": return {
       ...feed,
       turn: feed.turn.kind === "sending" ? { kind: "idle" } : feed.turn,
+      sendInDoubt: undefined,
       entries: feed.entries.filter(({ id }) => id !== action.localID),
       draft: feed.draft ? `${action.text}\n${feed.draft}` : action.text,
       refused: action.messageKey,
@@ -282,12 +299,14 @@ function reduceFeed(feed: SessionFeed, action: FeedAction): SessionFeed {
       // A turn started first. The outcome is known if the message got that turn.
       if (feed.turn.kind !== "sending") {
         const waiting = feed.entries.some(({ id, state }) => id === action.localID && state === "sending");
-        return waiting ? { ...feed, entries: updateEntry(feed, action.localID, { state: "unknown" }) } : feed;
+        if (!waiting) return feed;
+        const doubt = feed.sendInDoubt && { sendInDoubt: "unknown" as const, unknownEntry: action.localID };
+        return { ...feed, ...doubt, entries: updateEntry(feed, action.localID, { state: "unknown" }) };
       }
-      return { ...feed, turn: { kind: "unknown", reloaded: false }, unknownEntry: action.localID, readCounts: false, entries: updateEntry(feed, action.localID, { state: "unknown" }) };
+      return { ...feed, sendInDoubt: feed.sendInDoubt && "unknown", turn: { kind: "unknown", reloaded: false }, unknownEntry: action.localID, readCounts: false, entries: updateEntry(feed, action.localID, { state: "unknown" }) };
     case "unlock":
       if ((feed.turn.kind !== "unknown" && feed.turn.kind !== "recovered") || !feed.turn.reloaded) return feed;
-      return { ...feed, turn: { kind: "idle" }, mayBeStuck: feed.turn.kind === "unknown" };
+      return { ...feed, turn: { kind: "idle" }, sendInDoubt: undefined, mayBeStuck: feed.turn.kind === "unknown" };
     case "route/accepted": return { ...feed, unknownRouteAccepted: true };
     case "interrupt": {
       const { turn } = feed;

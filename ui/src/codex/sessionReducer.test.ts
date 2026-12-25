@@ -109,6 +109,43 @@ describe("drafts and sends", () => {
     expect(run(start("a"), send, unknown("l1"), approval("r1"), turn("turn/started", "t1")).feeds.a.entries).toMatchObject([{ state: "sent", turnID: "t1" }]);
   });
 
+  // Every new stream reports the running turn. It may be another tab's.
+  const repeated = (turnID: string) => notice({ type: "turn/started", thread_id: "a", turn_id: turnID, status: "inProgress", replayed: true });
+
+  it("settles no message by a running turn that a new stream repeats, and locks again after it", () => {
+    for (const state of [run(start("a"), send, unknown("l1"), repeated("t1")), run(start("a"), send, repeated("t1"), unknown("l1"))]) {
+      expect(state.feeds.a).toMatchObject({ turn: { kind: "active", turnID: "t1" }, entries: [{ id: "l1", state: "unknown" }] });
+      const ended = run(state, turn("turn/completed", "t1"));
+      expect(ended.feeds.a).toMatchObject({ turn: { kind: "unknown", reloaded: false }, entries: [{ id: "l1", state: "unknown" }] });
+      expect(ended.feeds.a.entries[0].turnID).toBeUndefined();
+      // Nor by a turn that starts after it.
+      const next = run(ended, turn("turn/started", "t2"), turn("turn/completed", "t2")).feeds.a;
+      expect(next).toMatchObject({ turn: { kind: "unknown" }, entries: [{ state: "unknown" }] });
+      const checked = run(ended, loading, loaded(), { type: "unlock", id: "a" });
+      expect(checked.feeds.a.turn).toEqual({ kind: "idle" });
+      expect(run(checked, turn("turn/started", "t3"), turn("turn/completed", "t3")).feeds.a.turn).toEqual({ kind: "idle" });
+    }
+  });
+
+  it("still lets the reply settle a message after a repeated turn", () => {
+    const waiting = run(start("a"), send, repeated("t1"));
+    expect(waiting.feeds.a.entries[0].state).toBe("sending");
+    const accepted = (turnID: string): SessionAction => ({ type: "send/accepted", id: "a", localID: "l1", turnID });
+    const own = run(waiting, accepted("t1"));
+    expect(own.feeds.a).toMatchObject({ turn: { kind: "active", turnID: "t1" }, entries: [{ state: "sent", turnID: "t1" }] });
+    expect(run(own, turn("turn/completed", "t1")).feeds.a).toMatchObject({ turn: { kind: "idle" }, entries: [{ state: "complete" }] });
+    const ended = run(waiting, turn("turn/completed", "t1"));
+    expect(ended.feeds.a.turn).toEqual({ kind: "sending" });
+    expect(run(ended, accepted("t1")).feeds.a).toMatchObject({ turn: { kind: "idle" }, entries: [{ state: "complete" }] });
+    // The other tab's turn ended without this page seeing it.
+    const later = run(waiting, accepted("t2"));
+    expect(later.feeds.a).toMatchObject({ turn: { kind: "active", turnID: "t2" }, recordTurn: "t2" });
+    expect(run(later, turn("turn/completed", "t2")).feeds.a.turn).toEqual({ kind: "idle" });
+    const refused: SessionAction = { type: "send/refused", id: "a", localID: "l1", text: "hello", messageKey: "error.tooLarge" };
+    expect(run(waiting, refused).feeds.a).toMatchObject({ turn: { kind: "active", turnID: "t1" }, entries: [], draft: "hello" });
+    expect(run(waiting, refused, turn("turn/completed", "t1")).feeds.a.turn).toEqual({ kind: "idle" });
+  });
+
   it("does not revive a turn that ended before its reply arrived", () => {
     const { a } = run(start("a"), send, turn("turn/started", "t1"), turn("turn/completed", "t1"), { type: "send/accepted", id: "a", localID: "l1", turnID: "t1" }).feeds;
     expect(a.turn.kind).toBe("idle");

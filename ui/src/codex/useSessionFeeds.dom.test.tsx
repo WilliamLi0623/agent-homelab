@@ -153,6 +153,23 @@ describe("the state that a new stream repeats", () => {
     expect(view.result.current.state.feeds.a.turn).toEqual({ kind: "active", turnID: "t1" });
     expect(view.result.current.state.feeds.a.approvals).toHaveLength(1);
   });
+
+  it("does not show a message that the service refused as sent in another tab's turn", async () => {
+    const view = start("a");
+    queue.reply("GET", "/api/sessions/a/history", { messages: [], truncated: false });
+    await flush();
+    act(() => { void view.result.current.feeds.send("a", "never delivered"); });
+    queue.reply("POST", "/api/sessions/a/turns", {}, 502);
+    await flush();
+    act(() => view.result.current.feeds.reconnect("a"));
+    emit("a", { type: "turn/started", status: "inProgress", replayed: true });
+    expect(view.result.current.state.feeds.a).toMatchObject({ turn: { kind: "active", turnID: "t1" }, entries: [{ body: "never delivered", state: "unknown" }] });
+    emit("a", completed);
+    queue.reply("GET", "/api/sessions/a/history", { messages: [], truncated: false });
+    await flush();
+    // Sending stays locked until the user has checked the conversation.
+    expect(view.result.current.state.feeds.a).toMatchObject({ turn: { kind: "unknown", reloaded: true }, entries: [{ body: "never delivered", state: "unknown" }] });
+  });
 });
 
 describe("sending", () => {

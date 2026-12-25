@@ -29,6 +29,9 @@ type SessionNotice struct {
 	Approval  *ApprovalRequest `json:"approval,omitempty"`
 	Error     string           `json:"error,omitempty"`
 	Supported bool             `json:"supported,omitempty"`
+	// Replayed marks a turn/started that AttachStream reports as the state of the
+	// session. It does not say whose message the turn answers.
+	Replayed bool `json:"replayed,omitempty"`
 }
 
 type ManagedSession struct {
@@ -412,7 +415,9 @@ func (m *SessionManager) forwardEvent(event Event) {
 // AttachStream prepares the queue for a new event stream. What an earlier stream
 // took with it is gone, so the end of the last turn, the running turn and the
 // approvals that wait for an answer are queued again unless they still are. They
-// come first, because the missing notices are older than those in the queue.
+// come first, because the missing notices are older than those in the queue. Every
+// turn start is marked as replayed: the turn began before this stream, and possibly
+// for another page.
 func (m *SessionManager) AttachStream(threadID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -443,6 +448,7 @@ func (m *SessionManager) AttachStream(threadID string) {
 			case notice.Event.Method == "turn/started" && turnID == started:
 				started = ""
 			}
+			notice.Replayed = notice.Event.Method == "turn/started"
 		}
 		queued = append(queued, notice)
 	}
@@ -453,7 +459,7 @@ func (m *SessionManager) AttachStream(threadID string) {
 	}
 	if started != "" {
 		params, _ := json.Marshal(map[string]any{"threadId": threadID, "turn": map[string]string{"id": started, "status": "inProgress"}})
-		missing = append(missing, SessionNotice{Event: &Event{Method: "turn/started", Params: params}})
+		missing = append(missing, SessionNotice{Event: &Event{Method: "turn/started", Params: params}, Replayed: true})
 	}
 	lost := make([]pendingApproval, 0, len(pending))
 	for _, approval := range pending {

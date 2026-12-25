@@ -200,3 +200,103 @@ func TestSessionManagerDoesNotKeepAnApprovalOfAnEndedTurn(t *testing.T) {
 	manager.AttachStream("thread-1")
 	wantNotices(t, queuedNotices(session), "turn/completed turn-1")
 }
+
+// A page takes a turn that starts as the answer to its own message. A start that
+// a new stream repeats may belong to another page's message, so it is marked, both
+// when an earlier stream took it and when it still waits in the queue.
+func TestSessionHTTPSSEMarksTheRepeatedTurnStart(t *testing.T) {
+	manager, session := newStreamTestManager(t)
+	handler, cookie := streamHTTPHandler(t, manager)
+	session.activeTurnID = "turn-1"
+	manager.forwardEvent(turnEvent("turn/started", "turn-1"))
+	for _, name := range []string{"still queued", "taken by an earlier stream"} {
+		body := readStream(t, handler, cookie, `"type":"turn/started"`, "\n\n")
+		if strings.Count(body, `"type":"turn/started"`) != 1 || !strings.Contains(body, `"replayed":true`) {
+			t.Fatalf("%s: stream=%s", name, body)
+		}
+	}
+	manager.AttachStream("thread-1")
+	queuedNotices(session)
+	manager.forwardEvent(turnEvent("turn/started", "turn-2"))
+	if visible, ok := publicSessionNotice("thread-1", <-session.Notices); !ok || visible["replayed"] != nil {
+		t.Fatalf("a turn that starts while the stream is open=%v", visible)
+	}
+}
+
+// approvalIDs empties the queue and returns the request identifiers in order.
+func approvalIDs(session *ManagedSession) string {
+	var ids []string
+	for len(session.Notices) > 0 {
+		if notice := <-session.Notices; notice.Approval != nil {
+			ids = append(ids, notice.Approval.ThreadID+"/"+string(notice.Approval.RequestID))
+		}
+	}
+	return strings.Join(ids, " ")
+}
+
+func TestSessionManagerAttachStreamRepeatsOnlyItsOwnApprovalsInOrder(t *testing.T) {
+	manager, session := newStreamTestManager(t)
+	thread := session.Thread
+	thread.ID = "thread-2"
+	other, err := manager.RegisterThread(thread, session.Pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"5", "3", "9", "1", "7"} {
+		manager.forwardRequest(commandApproval(id, "turn-1"))
+	}
+	request := commandApproval("2", "turn-8")
+	request.Params = json.RawMessage(strings.Replace(string(request.Params), "thread-1", "thread-2", 1))
+	manager.forwardRequest(request)
+	approvalIDs(session)
+	approvalIDs(other)
+
+	manager.AttachStream("thread-1")
+	manager.AttachStream("thread-2")
+	if got, want := approvalIDs(session), "thread-1/5 thread-1/3 thread-1/9 thread-1/1 thread-1/7"; got != want {
+		t.Fatalf("approvals of the first session=%q, want %q", got, want)
+	}
+	if got, want := approvalIDs(other), "thread-2/2"; got != want {
+		t.Fatalf("approvals of the second session=%q, want %q", got, want)
+	}
+}
+
+func TestSessionManagerReportsSkippedTextOnceUntilTheTurnEnds(t *testing.T) {
+	manager, session := newStreamTestManager(t)
+	for _, item := range []string{"item-1", "item-2", "item-3"} {
+		for range sessionNoticeBuffer + 1 {
+			manager.forwardEvent(deltaEvent("turn-1", item, "x"))
+		}
+	}
+	wantNotices(t, queuedNotices(session), "stream_error")
+	manager.forwardEvent(turnEvent("turn/completed", "turn-1"))
+	manager.forwardEvent(deltaEvent("turn-2", "item-1", "x"))
+	wantNotices(t, queuedNotices(session), "turn/completed turn-1", "assistant_delta item-1")
+}
+
+// The end of a turn can be read before the reply that names the turn.
+func TestSessionManagerAcceptsATurnAfterOneThatEndedBeforeItsReply(t *testing.T) {
+	client, serverConn := newFakeAppServerClient(t)
+	manager, err := NewSessionManager(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.Close)
+	thread := AppServerThread{ID: "thread-1", ModelProvider: "openai", Model: "gpt-6.3-astra", ReasoningEffort: stringPointer("medium"), ThreadSource: stringPointer(sessionUIServiceName)}
+	if _, err := manager.RegisterThread(thread, RoutePin{Mode: "normal", Provider: "openai", Model: "gpt-6.3-astra", Effort: "medium"}); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		initializeFakeAppServer(t, serverConn)
+		for _, turnID := range []string{"turn-1", "turn-2"} {
+			request := readAppServerRequest(t, serverConn)
+			manager.forwardEvent(turnEvent("turn/completed", turnID))
+			writeAppServerResponse(t, serverConn, request.ID, map[string]any{"turn": map[string]any{"id": turnID}})
+		}
+	}()
+	for _, want := range []string{"turn-1", "turn-2"} {
+		if turn, err := manager.StartTurn(testAppServerContext(t), "thread-1", "go"); err != nil || turn.ID != want {
+			t.Fatalf("turn=%+v err=%v, want %s", turn, err, want)
+		}
+	}
+}

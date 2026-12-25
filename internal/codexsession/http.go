@@ -484,7 +484,11 @@ func publicSessionNotice(threadID string, notice SessionNotice) (map[string]any,
 		}
 		status := ""
 		_ = json.Unmarshal(params.Turn.Status, &status)
-		return map[string]any{"type": notice.Event.Method, "thread_id": threadID, "turn_id": turnID, "status": status}, true
+		visible := map[string]any{"type": notice.Event.Method, "thread_id": threadID, "turn_id": turnID, "status": status}
+		if notice.Replayed {
+			visible["replayed"] = true
+		}
+		return visible, true
 	default:
 		return nil, false
 	}
