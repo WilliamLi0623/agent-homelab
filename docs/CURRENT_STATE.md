@@ -1,5 +1,18 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-12-25 (Repository scan: fixes, console UI rewrite, Codex approval handling and K3s platform-terminal settlement, PRs #289 to #294)
+
+- **Merged to `main` (tip `ca875ca`)**:
+  #289 `86c4dbc` (repository-scan fixes in `internal/store`, `internal/api`, `tools/ops/homelab-kanban-bridge.py`, and a rewrite of the task console and Codex page under `ui/`); #290 `70d8b39` (`TestX4NativePreflightAndPollBound` no longer depends on machine speed, which addresses that hosted-CI flake listed as OPEN in the 2026-12-13 checkpoint); #291 `d39d852` (command approval fixture captured from a real App Server, codex-cli 0.177.4); #292 `cf9adb1` (two tests in `internal/agentd` and `internal/store` no longer fail on a slow machine); #293 `86fd551` (`internal/codexsession` offers decline whenever a command approval lists accept, decline or cancel, declares `experimentalApi`, and answers approvals that carry `additionalPermissions`, `networkApprovalContext` or `grantRoot` as unsupported instead of showing them without that information); #294 `ca875ca` (`internal/executor/k3s` settles an attempt whose worker Job failed on the platform, recorded as task event `execution.platform_terminal`, no schema change).
+- **Evidence**:
+  Hosted CI passed on every merged head (#294: 18/18 at `1cf3f36`). Linux full gate (build, vet, hygiene, `go test ./... -count=1`, 50/50 packages) passed on the #289 tree and on the #294 tree before a one-line test-comment change. UI: 684 tests in 36 files, type check and build at `6f85c3c`. #294's new tests were checked against 44 source mutations (39 caught, 5 equivalent).
+- **Gates not passed (OPEN)**:
+  The formal non-author review on `<impl-guest>` did not run for any of #289 to #294; they were merged on the owner's instruction after hosted CI. An independent read-only Antigravity review covered #289 to #291 only, and its findings on #289 were fixed before merge. #294 has not run against a real cluster. The UI was not checked with a screen reader, and the zh-TW, ja and ko copy was not reviewed by native speakers.
+- **Deployment notes for #294**:
+  After the upgrade, attempts already stuck behind a failed Job settle as failed on the next observation or maintenance pass; their Pod logs are deleted with the Job, and the Kanban bridge may then report several retry cards at once. A binary older than #294 does not release an attempt that carries the marker.
+- **Known limits left in place**:
+  Managed-network command approvals cannot be approved from the Codex page (answered as unsupported by design). A retry that fails again between two bridge polls is not reported separately (`docs/integrations/hermes.md`). One unexplained failure of two `internal/repositorysource` tests ("repository resource limit unavailable or exceeded") in a loaded full run did not recur in 12 repetitions. `TestReviewExternalOutputIsBounded` failed once in hosted CI with "text file busy" and passed on the next head.
+
 ## Checkpoint: 2026-12-19 (Custody Git-invalid P1 fix PR #284, `BoPoMoFo` FSRS-lite Draft PR #32, Telegram push & Hermes Kanban closed-loop bridge PR #285)
 
 - **Worker OCI refresh & containerd cleanup**:
