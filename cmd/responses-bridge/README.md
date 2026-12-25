@@ -41,4 +41,12 @@ target, even when an injected HTTP client normally follows redirects. Transport
 errors and refused redirects do not establish whether a provider processed the
 POST; the bridge does not retry it. Failure responses and stream logs contain local
 categories and generated request IDs rather than raw request/provider diagnostics.
+
+The upstream `finish_reason` decides how a reply ends. `length` and
+`content_filter` give a text reply the status `incomplete` and
+`incomplete_details.reason` `max_output_tokens` or `content_filter`; a stream ends
+with `response.incomplete`. Tool calls in such a reply are not passed on: the
+request fails instead. An unknown `finish_reason`, or an error frame inside the
+upstream stream, is also a failure. A missing `finish_reason` counts as a normal end.
+
 Streaming responses retain cancellation and body-close cleanup.

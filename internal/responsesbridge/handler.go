@@ -221,6 +221,7 @@ func (b *Bridge) streamResponse(w http.ResponseWriter, ctx context.Context, upst
 	fullText := ""
 	toolCalls := map[int]*AssembledToolCall{}
 	var usage *ChatUsage
+	incomplete := ""
 	processDelta := func(delta ChatDelta) (bool, error) {
 		if delta.Usage != nil {
 			usage = delta.Usage
@@ -256,9 +257,10 @@ func (b *Bridge) streamResponse(w http.ResponseWriter, ctx context.Context, upst
 		if !delta.Done {
 			return false, nil
 		}
+		incomplete = delta.IncompleteReason
 		output := make([]any, 0, len(toolCalls)+1)
 		if messageAdded {
-			message := messageOutputItem(messageID, fullText)
+			message := messageOutputItem(messageID, finalStatus(incomplete), fullText)
 			output = append(output, message)
 			if err := writeEvent(w, "response.output_text.done", map[string]any{"type": "response.output_text.done", "item_id": messageID, "output_index": 0, "content_index": 0, "text": fullText}); err != nil {
 				return false, err
@@ -293,8 +295,8 @@ func (b *Bridge) streamResponse(w http.ResponseWriter, ctx context.Context, upst
 			}
 			output = append(output, item)
 		}
-		completed := responseObject(responseID, "completed", output, usage)
-		if err := writeEvent(w, "response.completed", map[string]any{"type": "response.completed", "response": completed}); err != nil {
+		event := "response." + finalStatus(incomplete)
+		if err := writeEvent(w, event, map[string]any{"type": event, "response": finalResponse(responseID, incomplete, output, usage)}); err != nil {
 			return false, err
 		}
 		flush(w)
@@ -338,15 +340,19 @@ func (b *Bridge) streamResponse(w http.ResponseWriter, ctx context.Context, upst
 				flush(w)
 				return
 			}
-			completed, err := processDelta(update.delta)
+			finished, err := processDelta(update.delta)
 			if err != nil {
 				log.Printf("bridge request_id=%s response_id=%s provider=cc_hub model=%s upstream_status=%d stream_started=true stream_completed=false text_bytes=%d tool_call_count=%d error_class=%s latency_ms=%d", requestID, responseID, model, upstream.StatusCode, len(fullText), len(toolCalls), streamErrorClass(err), time.Since(started).Milliseconds())
 				_ = writeEvent(w, "error", map[string]any{"type": "error", "error": map[string]any{"type": streamErrorClass(err), "message": "Responses bridge stream translation failed", "request_id": requestID, "response_id": responseID}})
 				flush(w)
 				return
 			}
-			if completed {
-				log.Printf("bridge request_id=%s response_id=%s provider=cc_hub model=%s upstream_status=%d stream_started=true stream_completed=true text_bytes=%d tool_call_count=%d error_class=none latency_ms=%d", requestID, responseID, model, upstream.StatusCode, len(fullText), len(toolCalls), time.Since(started).Milliseconds())
+			if finished {
+				class := "none"
+				if incomplete != "" {
+					class = "incomplete_" + incomplete
+				}
+				log.Printf("bridge request_id=%s response_id=%s provider=cc_hub model=%s upstream_status=%d stream_started=true stream_completed=%t text_bytes=%d tool_call_count=%d error_class=%s latency_ms=%d", requestID, responseID, model, upstream.StatusCode, incomplete == "", len(fullText), len(toolCalls), class, time.Since(started).Milliseconds())
 				return
 			}
 		}
@@ -380,7 +386,8 @@ func (b *Bridge) nonStreamResponse(w http.ResponseWriter, resp *http.Response, r
 	}
 	var payload struct {
 		Choices []struct {
-			Message ChatMessage `json:"message"`
+			FinishReason string      `json:"finish_reason"`
+			Message      ChatMessage `json:"message"`
 		} `json:"choices"`
 		Usage *ChatUsage `json:"usage"`
 	}
@@ -397,10 +404,19 @@ func (b *Bridge) nonStreamResponse(w http.ResponseWriter, resp *http.Response, r
 		writeLocalError(w, http.StatusBadGateway, "malformed_upstream", fmt.Errorf("upstream response contains no assistant output"), requestID)
 		return
 	}
+	incomplete, err := incompleteReason(payload.Choices[0].FinishReason)
+	if err != nil {
+		writeLocalError(w, http.StatusBadGateway, "malformed_upstream", err, requestID)
+		return
+	}
+	if incomplete != "" && len(message.ToolCalls) != 0 {
+		writeLocalError(w, http.StatusBadGateway, "malformed_upstream", fmt.Errorf("upstream tool call is in a reply that was cut off"), requestID)
+		return
+	}
 	responseID := nextID("resp")
 	output := []any{}
 	if message.Content != "" {
-		output = append(output, messageOutputItem(nextID("msg"), message.Content))
+		output = append(output, messageOutputItem(nextID("msg"), finalStatus(incomplete), message.Content))
 	}
 	seenCallIDs := map[string]struct{}{}
 	for _, call := range message.ToolCalls {
@@ -424,7 +440,7 @@ func (b *Bridge) nonStreamResponse(w http.ResponseWriter, resp *http.Response, r
 		}
 		output = append(output, functionOutputItem(nextID("fc"), restored))
 	}
-	writeJSON(w, http.StatusOK, responseObject(responseID, "completed", output, payload.Usage))
+	writeJSON(w, http.StatusOK, finalResponse(responseID, incomplete, output, payload.Usage))
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
