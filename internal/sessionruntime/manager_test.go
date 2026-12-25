@@ -24,6 +24,8 @@ type fakeGuest struct {
 // destroys a guest's referenced volumes with the guest, and like the real
 // adapter Delete refuses unless the referenced workspace is explicitly
 // discarded, so a Manager bug that would lose the workspace fails the test.
+var errForeignGuest = errors.New("guest has a foreign owner")
+
 type fakeRuntime struct {
 	available         bool
 	availableErr      error
@@ -52,8 +54,10 @@ type fakeRuntime struct {
 	onStopCall        func()
 	onStartCall       func()
 	verifyErr         error
-	readyErr          error
-	readyCalls        int
+	// foreignVMID fails the ownership check of this one guest.
+	foreignVMID int
+	readyErr    error
+	readyCalls  int
 	// workspaceVolumeID is the current ID of the Session workspace volume and
 	// workspaceOwner the VMID whose config references it (0: none).
 	workspaceVolumeID string
@@ -400,8 +404,11 @@ func (r *fakeRuntime) Observe(_ context.Context, vmid int) (RuntimeState, error)
 	return RuntimeMissing, nil
 }
 
-func (r *fakeRuntime) VerifyIdentity(context.Context, store.SessionRuntimeBinding) error {
+func (r *fakeRuntime) VerifyIdentity(_ context.Context, binding store.SessionRuntimeBinding) error {
 	r.verifyCalls++
+	if r.foreignVMID != 0 && binding.VMID == r.foreignVMID {
+		return errForeignGuest
+	}
 	if r.failVerifyOnce != nil {
 		err := r.failVerifyOnce
 		r.failVerifyOnce = nil

@@ -105,6 +105,38 @@ func TestReplaceRejectedStepIsReportedAndRetryable(t *testing.T) {
 	}
 }
 
+// A config retry first proves that the guest on the reserved VMID belongs to
+// this replacement: nothing is sent to, or recorded for, a foreign guest.
+func TestReplaceConfigRetryRequiresTargetOwnership(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	runtime := &fakeRuntime{available: true}
+	db, manager := setupManager(t, runtime)
+	createReadyRuntime(t, manager)
+	before := submittedKinds(runtime)
+	runtime.rejectKind = "config"
+	if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, ErrReconciliationNeeded) {
+		t.Fatalf("Replace() error = %v; want reconciliation needed", err)
+	}
+	runtime.rejectKind = ""
+	runtime.foreignVMID = 4001
+	sent := len(runtime.mutationCalls)
+	if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, errForeignGuest) {
+		t.Errorf("Replace(foreign target) error = %v; want the ownership failure", err)
+	}
+	if got := runtime.mutationCalls[sent:]; len(got) != 0 {
+		t.Fatalf("Replace(foreign target) sent %d mutations, first %s; want none", len(got), got[0].Kind)
+	}
+	// No config issuance was opened either, so a later retry can still send it.
+	requireHeldReplacement(t, db, store.ReplacementCloneRequested)
+	runtime.foreignVMID = 0
+	requireReplaced(t, manager, runtime, "gen-2", 4001)
+	after := submittedKinds(runtime)
+	if clones, configs := after["clone"]-before["clone"], after["config"]-before["config"]; clones != 1 || configs != 2 {
+		t.Fatalf("clone sent %d times and config %d; want 1 and 2", clones, configs)
+	}
+}
+
 // A clone task that ended failed is a definite outcome, whether Replace or a
 // later Reconcile reads it: the clone may be requested once more.
 func TestReplaceRetriesCloneAfterItsTaskFailed(t *testing.T) {
