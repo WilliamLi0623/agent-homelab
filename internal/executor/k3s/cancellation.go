@@ -129,7 +129,7 @@ func (c *WorkerCoordinator) originalExecutionGone(ctx context.Context, in store.
 		podListEvidence
 		Items []json.RawMessage `json:"items"`
 	}
-	if err = c.runtime.exchange(ctx, http.MethodGet, c.runtime.path("api/v1/namespaces/"+url.PathEscape(c.runtime.config.Namespace)+"/pods"), nil, &pods, true); err != nil {
+	if err = c.runtime.exchangeBounded(ctx, http.MethodGet, c.runtime.path("api/v1/namespaces/"+url.PathEscape(c.runtime.config.Namespace)+"/pods"), nil, &pods, true, maxPodListReplyBytes); err != nil {
 		return false, err
 	}
 	if !pods.complete(pods.Items != nil) {

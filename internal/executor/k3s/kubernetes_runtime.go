@@ -288,8 +288,8 @@ type kPodList struct {
 	Items []kPod `json:"items"`
 }
 
-// localCreateRefusal marks a CreateJob failure found before the first request
-// to the cluster: nothing was submitted, so it is a definitive refusal.
+// localCreateRefusal marks a CreateJob failure found before the creation was
+// submitted: nothing was created, so it is a definitive refusal.
 func localCreateRefusal(err error) error {
 	return fmt.Errorf("%w: %w", ErrRejected, err)
 }
@@ -375,7 +375,13 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 		return Job{ID: name, UID: existing.Metadata.UID, CreationOperationID: existing.Metadata.Labels[controlCreateLabel], SpecLabel: existing.Metadata.Labels[controlSpecLabel], TaskID: request.TaskID, AttemptID: request.AttemptID, State: jobState(existing.Status.Active, existing.Status.Succeeded, existing.Status.Failed)}, nil
 	}
 	if !isNotFound(err) {
-		return Job{}, err
+		// The caller owns the exclusive create intent and nothing has been
+		// submitted under it. A failed read leaves only the read's result
+		// unknown, never the creation's, so ErrUnknown is not passed on.
+		if errors.Is(err, ErrUnknown) {
+			err = errors.New("request failed or was redirected")
+		}
+		return Job{}, localCreateRefusal(fmt.Errorf("read existing Kubernetes Job: %w", err))
 	}
 	requestJSON, _ := json.Marshal(map[string]string{"prompt": request.Prompt})
 	env := []any{map[string]string{"name": "CODEX_ATTEMPT_ID", "value": request.AttemptID}, map[string]string{"name": "CODEX_HOME", "value": "/work/" + request.AttemptID}}
