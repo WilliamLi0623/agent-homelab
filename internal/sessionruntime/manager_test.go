@@ -81,6 +81,9 @@ type fakeRuntime struct {
 	mutationEvents    []string
 	onMutationSubmit  func(MutationRequest) (MutationSubmission, error)
 	onMutationObserve func(string) (MutationTaskObservation, error)
+	// rejectKind makes every submission of one kind a definite rejection
+	// without effect; the other kinds keep their default behavior.
+	rejectKind string
 	// onPrepare overrides preparation per request; tests use it to inject a
 	// transient successor-preparation failure while the default stays
 	// available via prepareDefault.
@@ -156,6 +159,9 @@ func (r *fakeRuntime) SubmitPreparedMutation(ctx context.Context, plan PreparedM
 func (r *fakeRuntime) SubmitMutation(ctx context.Context, request MutationRequest) (MutationSubmission, error) {
 	r.mutationCalls = append(r.mutationCalls, request)
 	r.mutationEvents = append(r.mutationEvents, "submit:"+request.Kind)
+	if r.rejectKind == request.Kind {
+		return MutationSubmission{Kind: MutationSynchronousRejected}, nil
+	}
 	var declared *MutationSubmission
 	if r.onMutationSubmit != nil {
 		result, err := r.onMutationSubmit(request)

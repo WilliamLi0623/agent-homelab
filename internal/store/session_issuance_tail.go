@@ -146,3 +146,16 @@ func (s *Store) ReplacementKindSucceeded(ctx context.Context, tuple ReplacementT
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM session_op_settlements WHERE table_name='session_runtime_replacements' AND row_id=? AND row_generation=? AND vmid=? AND kind=? AND outcome='succeeded')`, tuple.RuntimeBindingID, tuple.TargetGeneration, vmid, kind).Scan(&found)
 	return found, err
 }
+
+// ReplacementKindUnsuccessful reports whether the ledger proves that every
+// settled issuance of kind was rejected or failed. No ledger row is not proof:
+// an issuance from before the ledger may still have taken effect.
+func (s *Store) ReplacementKindUnsuccessful(ctx context.Context, tuple ReplacementTuple, kind string) (bool, error) {
+	vmid := tuple.TargetVMID
+	if kind == "destroy" {
+		vmid = tuple.VMID
+	}
+	var settled, succeeded int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(CASE WHEN outcome='succeeded' THEN 1 ELSE 0 END), 0) FROM session_op_settlements WHERE table_name='session_runtime_replacements' AND row_id=? AND row_generation=? AND vmid=? AND kind=?`, tuple.RuntimeBindingID, tuple.TargetGeneration, vmid, kind).Scan(&settled, &succeeded)
+	return err == nil && settled > 0 && succeeded == 0, err
+}
