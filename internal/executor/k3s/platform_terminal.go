@@ -14,8 +14,9 @@ import (
 )
 
 // maxPodListReplyBytes bounds the namespace-wide Pod list of the
-// platform-terminal proof. A list of a busy namespace exceeds
-// maxMutationReplyBytes, which would make the proof silently unavailable.
+// platform-terminal proof and of a cancellation's absence proof. A list of a
+// busy namespace exceeds maxMutationReplyBytes, which would make either proof
+// unavailable.
 const maxPodListReplyBytes = 16 << 20
 
 // platformTerminal reads whether the attempt's original Job failed on the

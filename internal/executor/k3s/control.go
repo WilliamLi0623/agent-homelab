@@ -542,6 +542,22 @@ func (c *WorkerCoordinator) Observe(ctx context.Context, task, attempt string) (
 	}
 	return Job{ID: in.JobID, UID: in.Binding.JobUID, TaskID: task, AttemptID: attempt, State: state}, nil
 }
+
+// settleMessage records the worker's receipt of a submitted message. Without a
+// usable receipt, or when the ledger refuses it, a receipt that a concurrent
+// observation already settled for the same operation is the evidence instead.
+func (c *WorkerCoordinator) settleMessage(ctx context.Context, turn store.ExecutionTurn, receipt wp.TurnReceipt, readErr error) (wp.TurnReceipt, error) {
+	request := turn.Request
+	if readErr == nil && receipt.ValidateFor(request.Binding, request.Revision, request.OperationID) == nil && c.database.SettleExecutionTurn(ctx, receipt) == nil {
+		logTurnFailure(receipt)
+		return receipt, nil
+	}
+	settled, err := c.database.GetExecutionTurn(ctx, request.Binding.TaskID, request.Binding.AttemptID, request.Revision)
+	if err != nil || settled.Request.OperationID != request.OperationID || settled.Receipt == nil {
+		return wp.TurnReceipt{}, ErrUnknown
+	}
+	return *settled.Receipt, nil
+}
 func (c *WorkerCoordinator) SendMessage(ctx context.Context, task, attempt, message string) error {
 	in, err := c.database.GetExecutionInput(ctx, task, attempt)
 	if err != nil {
@@ -562,16 +578,23 @@ func (c *WorkerCoordinator) SendMessage(ctx context.Context, task, attempt, mess
 		return err
 	}
 	var receipt wp.TurnReceipt
-	if err = c.submitWorkerJSON(ctx, in, http.MethodPost, "messages", turn.Request, &receipt); err != nil {
+	err = c.submitWorkerJSON(ctx, in, http.MethodPost, "messages", turn.Request, &receipt)
+	// Whatever the worker did with the message is settled even when the caller
+	// has gone meanwhile. The readback and the ledger each have their own
+	// bound, so neither can hold this call or use up the other's time.
+	if err != nil || receipt.ValidateFor(in.Binding, turn.Request.Revision, turn.Request.OperationID) != nil {
+		// The worker replies only when the whole turn has ended, so a turn
+		// longer than the request bound loses the reply of an accepted
+		// message. It is never sent again: the worker's own record of this
+		// exact operation is read once instead.
+		receipt = wp.TurnReceipt{}
+		err = c.workerJSON(context.WithoutCancel(ctx), in, http.MethodGet, "operations/"+url.PathEscape(turn.Request.OperationID), nil, &receipt)
+	}
+	settleCtx, cancel := fenceContext(ctx)
+	defer cancel()
+	if receipt, err = c.settleMessage(settleCtx, turn, receipt, err); err != nil {
 		return ErrUnknown
 	}
-	if receipt.ValidateFor(in.Binding, turn.Request.Revision, turn.Request.OperationID) != nil {
-		return ErrUnknown
-	}
-	if err = c.database.SettleExecutionTurn(ctx, receipt); err != nil {
-		return ErrUnknown
-	}
-	logTurnFailure(receipt)
 	if receipt.State == wp.Unknown {
 		return ErrUnknown
 	}
