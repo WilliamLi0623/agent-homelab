@@ -54,6 +54,20 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# Accepts BRANCH or refs/heads/BRANCH. The name must follow the rules of
+# git check-ref-format and may use only letters, digits and "._/-".
+# Keep in step with refresh-worker-image.sh.
+validate_ref() {
+  local LC_ALL=C branch="${1#refs/heads/}"
+  if [[ ! "$branch" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] ||
+    [[ "$branch" == *..* || "$branch" == *//* || "$branch" == */.* || "$branch" == */ || "$branch" == *. ]] ||
+    [[ "$branch/" == *.lock/* ]]; then
+    printf 'invalid --ref: %q\n' "$1" >&2
+    exit 2
+  fi
+}
+
+validate_ref "$REF_NAME"
 REF_NAME="${REF_NAME#refs/heads/}"
 
 validate_slug() {
@@ -77,6 +91,18 @@ done
 repo_git_name() {
   printf '%s.git' "${1##*/}"
 }
+
+# Mirrors are named after the repository only, without its owner, so two
+# repositories can claim one mirror. Refuse that before any guest is touched.
+declare -A MIRROR_OWNERS=()
+for slug in "$REPO_NAME" "${EXTRA_REPOS[@]}"; do
+  mirror_name=$(repo_git_name "$slug")
+  if [ -n "${MIRROR_OWNERS[${mirror_name,,}]:-}" ]; then
+    echo "repositories ${MIRROR_OWNERS[${mirror_name,,}]} and ${slug} use the same mirror: ${mirror_name}" >&2
+    exit 2
+  fi
+  MIRROR_OWNERS[${mirror_name,,}]="$slug"
+done
 
 if [ "$DRY_RUN" = "1" ]; then
   echo "[dry-run] primary repo=$REPO_NAME ref=refs/heads/$REF_NAME controller-ctid=$CONTROLLER_CTID mirrors-only=$MIRRORS_ONLY"
@@ -169,32 +195,48 @@ EOF
     SRV_PID=$!
     sleep 1
     FETCH_ORIGIN="http:""//${PVE_BIND_IP}:${SERVE_PORT}"
-    VM_SCRIPT="set -euo pipefail
+    # Values reach the VM as positional arguments, never as script text.
+    VM_SCRIPT=$(cat <<'EOF'
+set -euo pipefail
+VMID="$1"
+ORIGIN="$2"
+REF="$3"
+shift 3
+trap 'rm -f /tmp/vm-sync-*.bundle' EXIT
 mkdir -p /opt/codex-repositories
-chmod 0755 /opt/codex-repositories"
+chmod 0755 /opt/codex-repositories
+while [ $# -gt 0 ]; do
+  SLUG="$1"
+  BUNDLE_NAME="$2"
+  BUNDLE_SHA="$3"
+  MIRROR_NAME="$4"
+  shift 4
+  TMP_B="/tmp/vm-sync-${MIRROR_NAME}.bundle"
+  REPO_DIR="/opt/codex-repositories/${MIRROR_NAME}"
+  curl -fsS --max-time 60 "${ORIGIN}/${BUNDLE_NAME}" -o "$TMP_B"
+  echo "${BUNDLE_SHA}  ${TMP_B}" | sha256sum -c
+  if [ ! -d "$REPO_DIR/objects" ]; then
+    git init --bare --initial-branch="$REF" "$REPO_DIR"
+  fi
+  git -c gc.auto=0 -C "$REPO_DIR" fetch --update-head-ok "$TMP_B" "refs/heads/${REF}:refs/heads/${REF}"
+  git -C "$REPO_DIR" fsck --no-dangling
+  chown -R root:root "$REPO_DIR"
+  chmod 0755 "$REPO_DIR"
+  rm -f "$TMP_B"
+  echo "Synced ${SLUG} (${REF}) -> VM ${VMID}:${REPO_DIR}"
+done
+EOF
+)
+    VM_ARGS=("$K3S_VMID" "$FETCH_ORIGIN" "$REF_NAME")
     for idx in "${!ALL_SLUGS[@]}"; do
       slug="${ALL_SLUGS[$idx]}"
       bundle="${ALL_BUNDLES[$idx]}"
       bname="$(basename "$bundle")"
       bsha="$(sha256sum "$bundle" | awk '{print $1}')"
       mirror_name="$(repo_git_name "$slug")"
-      VM_SCRIPT+="
-TMP_B='/tmp/vm-sync-${mirror_name}.bundle'
-REPO_DIR='/opt/codex-repositories/${mirror_name}'
-trap 'rm -f /tmp/vm-sync-*.bundle' EXIT
-curl -fsS --max-time 60 '${FETCH_ORIGIN}/${bname}' -o \"\$TMP_B\"
-echo '${bsha}  '\"\$TMP_B\" | sha256sum -c
-if [ ! -d \"\$REPO_DIR/objects\" ]; then
-  git init --bare --initial-branch='${REF_NAME}' \"\$REPO_DIR\"
-fi
-git -c gc.auto=0 -C \"\$REPO_DIR\" fetch --update-head-ok \"\$TMP_B\" 'refs/heads/${REF_NAME}:refs/heads/${REF_NAME}'
-git -C \"\$REPO_DIR\" fsck --no-dangling
-chown -R root:root \"\$REPO_DIR\"
-chmod 0755 \"\$REPO_DIR\"
-rm -f \"\$TMP_B\"
-echo 'Synced ${slug} (${REF_NAME}) -> VM ${K3S_VMID}:/opt/codex-repositories/${mirror_name}'"
+      VM_ARGS+=("$slug" "$bname" "$bsha" "$mirror_name")
     done
-    QM_RES="$(qm guest exec "$K3S_VMID" --timeout 180 -- bash -c "$VM_SCRIPT")"
+    QM_RES="$(qm guest exec "$K3S_VMID" --timeout 180 -- bash -c "$VM_SCRIPT" vm-sync "${VM_ARGS[@]}")"
     python3 - "$QM_RES" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
