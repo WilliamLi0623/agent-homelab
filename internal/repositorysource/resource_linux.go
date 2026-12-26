@@ -177,6 +177,15 @@ func (r *Resolver) reserveScratch(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", errResource
 	}
+	// Setup has started no process, so nothing can still use this directory if a
+	// later step fails: remove it while the root is locked. If removal fails, the
+	// directory stays and is charged; if only the sync fails, a crash may bring it
+	// back, and then it is charged as a crash remnant.
+	defer func() {
+		if !keep && os.RemoveAll(scratch) == nil {
+			_ = root.Sync()
+		}
+	}()
 	if root.Sync() != nil {
 		return "", errResource
 	}

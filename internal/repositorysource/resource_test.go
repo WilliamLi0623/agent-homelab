@@ -9,11 +9,14 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestCheckoutAttributesRespectMaterializedBudget(t *testing.T) {
@@ -393,6 +396,10 @@ func TestResourceQuotaSubprocess(t *testing.T) {
 		}
 		os.Exit(0)
 	}
+	if mode == "setup-failure" {
+		failScratchSetupOnce(t, resolver)
+		return
+	}
 	_, err = resolver.Resolve(context.Background(), "example/repository", "main")
 	if mode == "blocked" && err == nil {
 		t.Fatal("cross-process quota bypassed")
@@ -400,6 +407,34 @@ func TestResourceQuotaSubprocess(t *testing.T) {
 	if mode == "allowed" && err != nil {
 		t.Fatal(err)
 	}
+}
+
+// failScratchSetupOnce makes the first file write of a reservation fail with
+// EFBIG. The limit is process-wide, so this runs only in the helper process.
+func failScratchSetupOnce(t *testing.T, resolver *Resolver) {
+	t.Helper()
+	signal.Ignore(unix.SIGXFSZ)
+	var limit unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_FSIZE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Setrlimit(unix.RLIMIT_FSIZE, &unix.Rlimit{Cur: 0, Max: limit.Max}); err != nil {
+		t.Fatal(err)
+	}
+	_, failed := resolver.scratch(context.Background())
+	if err := unix.Setrlimit(unix.RLIMIT_FSIZE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(failed, errResource) {
+		t.Fatal("reservation succeeded without its record", failed)
+	}
+	// The same resolver succeeds once writes work again, so the write was what
+	// failed and the failed attempt no longer uses quota.
+	scratch, err := resolver.scratch(context.Background())
+	if err != nil {
+		t.Fatal("failed scratch setup kept its quota", err)
+	}
+	resolver.releaseScratch(scratch)
 }
 func quotaProcess(t *testing.T, policy SourcePolicy, mode string) {
 	t.Helper()
@@ -449,6 +484,32 @@ func TestResourceQuotaPersistsAcrossProcessesAndCrash(t *testing.T) {
 	if err != nil || len(entries) != 2 {
 		t.Fatal("crash evidence was deleted or another reservation created")
 	}
+}
+
+func TestResourceFailedScratchSetupReleasesOnlyItsOwnReservation(t *testing.T) {
+	t.Parallel()
+	_, policy, _, _ := setupSource(t)
+	policy.ScratchRoot = privateScratchRoot(t)
+	limits, _ := normalizeResources(ResourceLimits{})
+	limits.QuotaBytes = 2 * resourceReservation(limits)
+	policy.Limits = limits
+	// The helper needs an existing policy file: it cannot write one itself.
+	if _, err := New(policy); err != nil {
+		t.Fatal(err)
+	}
+	quotaProcess(t, policy, "crash-reservation")
+	remnant, err := filepath.Glob(filepath.Join(policy.ScratchRoot, "repository-source-*"))
+	if err != nil || len(remnant) != 1 {
+		t.Fatal("crash fixture did not leave one reservation", remnant, err)
+	}
+	// One slot is left. A failed setup must give it back and must not collect
+	// the crash remnant.
+	quotaProcess(t, policy, "setup-failure")
+	left, err := filepath.Glob(filepath.Join(policy.ScratchRoot, "repository-source-*"))
+	if err != nil || len(left) != 1 || left[0] != remnant[0] {
+		t.Fatal("scratch directories after a failed setup", left, err)
+	}
+	quotaProcess(t, policy, "allowed")
 }
 
 func TestResourceHardFileAddressSpaceAndCPULimits(t *testing.T) {
