@@ -73,6 +73,40 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# Accepts BRANCH or refs/heads/BRANCH. The name must follow the rules of
+# git check-ref-format and may use only letters, digits and "._/-". Checked
+# in bash because this script does not otherwise need git on the Proxmox host.
+# Keep in step with sync-homelab-repos.sh.
+validate_ref() {
+  local LC_ALL=C branch="${1#refs/heads/}"
+  if [[ ! "$branch" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] ||
+    [[ "$branch" == *..* || "$branch" == *//* || "$branch" == */.* || "$branch" == */ || "$branch" == *. ]] ||
+    [[ "$branch/" == *.lock/* ]]; then
+    printf 'invalid --ref: %q\n' "$1" >&2
+    exit 2
+  fi
+}
+
+validate_ref "$REF_NAME"
+
+# The primary repository always uses agent-homelab.git. An extra repository with
+# the same mirror directory as another one would be fetched into its history.
+declare -A MIRROR_OWNERS=([agent-homelab.git]="$REPO_NAME")
+for spec in "${EXTRA_BUNDLES[@]}"; do
+  E_SLUG="${spec%%=*}"
+  E_REST="${spec#*=}"
+  E_DIR="${E_REST%%=*}"
+  if [ -z "$E_SLUG" ] || [[ ! "$E_DIR" =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]*\.git$ ]]; then
+    printf 'invalid --extra-bundle: %q (expected SLUG=NAME.git=BUNDLE)\n' "$spec" >&2
+    exit 2
+  fi
+  if [ -n "${MIRROR_OWNERS[${E_DIR,,}]:-}" ]; then
+    printf 'repositories %q and %q use the same mirror: %s\n' "${MIRROR_OWNERS[${E_DIR,,}]}" "$E_SLUG" "$E_DIR" >&2
+    exit 2
+  fi
+  MIRROR_OWNERS[${E_DIR,,}]="$E_SLUG"
+done
+
 for req in base-image.tar git-layer.tar worker-repository-policy.json; do
   if [ ! -r "${BASE_DIR}/${req}" ]; then
     echo "missing base artifact: ${BASE_DIR}/${req}" >&2
@@ -290,7 +324,12 @@ IMAGE_REF="$(pct exec "$BUILD_CTID" -- cat "${WORK_DIR}/reference.txt")"
 TAR_SHA="$(sha256sum "${OUT_DIR}/worker-image.tar" | awk '{print $1}')"
 
 pct push "$CONTROLLER_CTID" "$BUNDLE_PATH" "/tmp/refresh-main-$$.bundle" --perms 0644
-pct exec "$CONTROLLER_CTID" -- bash -lc "git -C /opt/codex-repositories/agent-homelab.git fetch /tmp/refresh-main-$$.bundle ${REF_NAME}:${REF_NAME} && rm -f /tmp/refresh-main-$$.bundle"
+pct exec "$CONTROLLER_CTID" -- bash -s -- "/tmp/refresh-main-$$.bundle" "$REF_NAME" <<'EOF'
+set -euo pipefail
+BUNDLE="$1"; REF="$2"
+git -C /opt/codex-repositories/agent-homelab.git fetch "$BUNDLE" "${REF}:${REF}"
+rm -f "$BUNDLE"
+EOF
 pct exec "$CONTROLLER_CTID" -- mkdir -p "/usr/local/libexec/codex-controller-revival/${HEAD_SHA}/bin"
 pct push "$CONTROLLER_CTID" "${OUT_DIR}/codex-publish" "/usr/local/libexec/codex-controller-revival/${HEAD_SHA}/bin/codex-publish" --user 0 --group 0 --perms 0755
 pct push "$CONTROLLER_CTID" "${OUT_DIR}/codex-custody" "/usr/local/libexec/codex-controller-revival/${HEAD_SHA}/bin/codex-custody" --user 0 --group 0 --perms 0755
@@ -314,16 +353,22 @@ SRV_PID=$!
 sleep 1
 
 FETCH_ORIGIN="http:""//${PVE_BIND_IP}:${SERVE_PORT}"
-K3S_IMPORT_CMD="set -euo pipefail
-  curl -fsS --max-time 60 ${FETCH_ORIGIN}/worker-image.tar -o /tmp/worker-image-refresh.tar
-  echo '${TAR_SHA}  /tmp/worker-image-refresh.tar' | sha256sum -c
+# Values reach the worker VM as positional arguments, never as script text.
+K3S_IMPORT_SCRIPT=$(cat <<'EOF'
+set -euo pipefail
+  ORIGIN="$1"; TAR_SHA="$2"; IMAGE_REF="$3"; IMAGE_PIN="localhost/codex-worker@$4"
+  curl -fsS --max-time 60 "${ORIGIN}/worker-image.tar" -o /tmp/worker-image-refresh.tar
+  echo "${TAR_SHA}  /tmp/worker-image-refresh.tar" | sha256sum -c
   sudo k3s ctr -n k8s.io images import --all-platforms /tmp/worker-image-refresh.tar
   rm -f /tmp/worker-image-refresh.tar
-  sudo k3s ctr -n k8s.io images tag --force '${IMAGE_REF}' 'localhost/codex-worker@${MANIFEST_DIGEST}'
-  sudo k3s crictl inspecti 'localhost/codex-worker@${MANIFEST_DIGEST}' >/dev/null"
+  sudo k3s ctr -n k8s.io images tag --force "$IMAGE_REF" "$IMAGE_PIN"
+  sudo k3s crictl inspecti "$IMAGE_PIN" >/dev/null
+EOF
+)
+K3S_IMPORT_CMD=(bash -c "$K3S_IMPORT_SCRIPT" worker-image-import "$FETCH_ORIGIN" "$TAR_SHA" "$IMAGE_REF" "$MANIFEST_DIGEST")
 
 if [ -n "$K3S_VMID" ]; then
-  QM_RES="$(qm guest exec "$K3S_VMID" --timeout 180 -- bash -c "$K3S_IMPORT_CMD")"
+  QM_RES="$(qm guest exec "$K3S_VMID" --timeout 180 -- "${K3S_IMPORT_CMD[@]}")"
   python3 - "$QM_RES" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
@@ -336,7 +381,8 @@ else
   if [ -n "$K3S_IDENTITY" ]; then
     SSH_OPTS+=(-i "$K3S_IDENTITY")
   fi
-  ssh "${SSH_OPTS[@]}" "$K3S_HOST" "$K3S_IMPORT_CMD"
+  # ssh joins its arguments into one line for the remote shell, so quote each one.
+  ssh "${SSH_OPTS[@]}" "$K3S_HOST" "$(printf '%q ' "${K3S_IMPORT_CMD[@]}")"
 fi
 wait "$SRV_PID" || true
 
