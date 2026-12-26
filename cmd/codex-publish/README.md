@@ -7,6 +7,7 @@
 - **Dry-run by default (`--confirm=false`)**: reads Controller SQLite state, verifies task `SUCCEEDED` and attempt `COMPLETED`, validates the sealed execution input, checks `git_refs`, runs `controllercustody.Store.Read` + `ReadDiff`, verifies the result commit inside custody `repo.git`, and emits JSON without touching GitHub or remote git.
 - **Explicit publication (`--confirm`)**: pushes `<commit_sha>:refs/heads/<branch>` from verified custody `repo.git` over HTTPS (`http.followRedirects=false`, ephemeral `GIT_CONFIG_COUNT` header, never persisted to git config or CLI args) and opens (optionally `--draft`) or reuses a PR via `publication.Publisher`.
 - **Reconciliation (`--confirm --reconcile`)**: checks or creates the PR for an already-pushed branch without invoking `git push`.
+- **PR base branch**: defaults to the branch the task started from. When the task's `base_ref` is a commit ID there is no such branch, so every mode, including the dry-run, stops before any network access until `--base-branch <branch>` is given.
 
 ## Example
 
