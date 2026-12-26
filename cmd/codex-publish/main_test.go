@@ -232,6 +232,135 @@ func TestCodexPublishDryRunConfirmAndReconcile(t *testing.T) {
 	}
 }
 
+// A task pinned to a commit ID names no branch, so publication must stop before
+// the push unless the operator names the PR base branch.
+func TestCodexPublishCommitBaseRefNeedsExplicitBaseBranch(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	bareRemote := filepath.Join(tmp, "remote.git")
+	custodyBare := filepath.Join(tmp, "custody-bare.git")
+	work := filepath.Join(tmp, "work")
+	runGit(t, tmp, "init", "--bare", bareRemote)
+	runGit(t, tmp, "init", "--initial-branch=main", work)
+	runGit(t, work, "config", "user.name", "Test User")
+	runGit(t, work, "config", "user.email", "test@example.invalid")
+	runGit(t, work, "commit", "--allow-empty", "--no-gpg-sign", "-m", "base")
+	baseCommit := strings.TrimSpace(runGit(t, work, "rev-parse", "HEAD"))
+	runGit(t, work, "commit", "--allow-empty", "--no-gpg-sign", "-m", "change")
+	resultCommit := strings.TrimSpace(runGit(t, work, "rev-parse", "HEAD"))
+	runGit(t, work, "clone", "--bare", work, custodyBare)
+
+	dbPath := filepath.Join(tmp, "controller.sqlite")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	task := domain.NewTask("task-pub-sha", "octocat/demo", baseCommit, "Publish from a pinned commit", "idem-pub-sha")
+	attempt, binding, sealed, custodyRef := setupCompletedPublishFixture(t, st, task, baseCommit, resultCommit)
+	st.Close()
+
+	var apiCalls int
+	var postedBase any
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls++
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte("[]"))
+			return
+		}
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		postedBase = payload["base"]
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"number":   7,
+			"html_url": "https://example.invalid/octocat/demo/pull/7",
+			"head":     map[string]any{"ref": payload["head"]},
+			"base":     map[string]any{"ref": payload["base"]},
+		})
+	}))
+	defer api.Close()
+
+	var out bytes.Buffer
+	deps := dependencies{
+		openStore: store.Open,
+		openCustody: func(string, string, uint32, ...controllercustody.Limits) (custodyReader, error) {
+			return &fakeCustody{
+				receipt: controllercustody.Receipt{Version: 1, Reference: custodyRef, SpecSHA256: binding.SpecSHA256, Revision: 1, Sealed: sealed},
+				diff:    controllercustody.AttemptDiff{BaseCommit: baseCommit, CommitSHA: resultCommit},
+			}, nil
+		},
+		custodyRepoDir: func(string, string, int64) string { return custodyBare },
+		remoteURL:      func(string, string) (string, error) { return bareRemote, nil },
+		httpClient:     api.Client(),
+		getenv: func(name string) string {
+			if name == "GITHUB_TOKEN" {
+				return "test-token"
+			}
+			return ""
+		},
+		stdout: &out,
+	}
+	base := []string{"--db", dbPath, "--custody-root", tmp, "--task", task.ID, "--github-api-url", api.URL}
+	remoteBranch := "refs/heads/codex/" + task.ID + "/" + attempt.ID
+
+	for _, mode := range [][]string{nil, {"--confirm"}, {"--confirm", "--reconcile"}} {
+		out.Reset()
+		err := run(ctx, append(append([]string{}, base...), mode...), deps)
+		if err == nil || !strings.Contains(err.Error(), "--base-branch") {
+			t.Errorf("mode %v: error = %v, want a refusal naming --base-branch", mode, err)
+		}
+		if out.Len() != 0 {
+			t.Errorf("mode %v: refused run wrote a summary: %s", mode, out.String())
+		}
+	}
+	if refs := runGit(t, bareRemote, "for-each-ref"); refs != "" {
+		t.Errorf("refused publication pushed to the remote: %s", refs)
+	}
+	if apiCalls != 0 {
+		t.Errorf("refused publication made %d API calls (posted base %v)", apiCalls, postedBase)
+	}
+	if t.Failed() {
+		return
+	}
+
+	if err := run(ctx, append(append([]string{}, base...), "--confirm", "--base-branch", "main"), deps); err != nil {
+		t.Fatalf("publish with an explicit base branch: %v", err)
+	}
+	if postedBase != "main" {
+		t.Fatalf("PR base = %v, want main", postedBase)
+	}
+	if got := strings.TrimSpace(runGit(t, bareRemote, "rev-parse", remoteBranch)); got != resultCommit {
+		t.Fatalf("remote branch SHA = %s, want %s", got, resultCommit)
+	}
+}
+
+func TestDefaultBaseBranch(t *testing.T) {
+	t.Parallel()
+	shortID := strings.Repeat("ab", 20)
+	longID := strings.Repeat("cd", 32)
+	for _, tc := range []struct {
+		name, requested, canonical, want string
+		refused                          bool
+	}{
+		{name: "short branch", requested: "main", canonical: "refs/heads/main", want: "main"},
+		{name: "full branch ref", requested: "refs/heads/release/1", canonical: "refs/heads/release/1", want: "release/1"},
+		{name: "default branch", requested: "HEAD", canonical: "refs/heads/trunk", want: "trunk"},
+		{name: "commit-shaped branch", requested: "refs/heads/" + shortID, canonical: "refs/heads/" + shortID, want: shortID},
+		{name: "short hex branch", requested: "abcdef1", canonical: "refs/heads/abcdef1", want: "abcdef1"},
+		{name: "sha1 commit", requested: shortID, canonical: shortID, refused: true},
+		{name: "upper-case commit", requested: strings.ToUpper(shortID), canonical: shortID, refused: true},
+		{name: "sha256 commit", requested: longID, canonical: longID, refused: true},
+	} {
+		got, err := defaultBaseBranch(workerprotocol.Spec{RequestedRef: tc.requested, CanonicalRef: tc.canonical})
+		if (err != nil) != tc.refused || got != tc.want {
+			t.Errorf("%s: defaultBaseBranch = (%q, %v), want %q, refused %v", tc.name, got, err, tc.want, tc.refused)
+		}
+	}
+}
+
 func TestCodexPublishRefusals(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -332,6 +461,12 @@ func setupCompletedPublishFixture(t *testing.T, st *store.Store, task domain.Tas
 		t.Fatalf("AdvanceAttemptLifecycle(RUNNING): %v", err)
 	}
 
+	// Mirror the source resolver: a commit ID stays the canonical ref itself,
+	// everything else resolves to a branch.
+	canonicalRef := "refs/heads/" + task.BaseRef
+	if strings.EqualFold(task.BaseRef, baseCommit) {
+		canonicalRef = baseCommit
+	}
 	branch := workerprotocol.ExpectedBranch(task.ID, attempt.ID)
 	validationCmd := []string{"go", "test", "./..."}
 	if _, _, err := st.EnsureAttemptExecutionSpec(ctx, store.AttemptExecutionSpec{
@@ -351,7 +486,7 @@ func setupCompletedPublishFixture(t *testing.T, st *store.Store, task domain.Tas
 		Repository:          task.Repository,
 		RepositoryIdentity:  "sha256:" + strings.Repeat("a", 64),
 		RequestedRef:        task.BaseRef,
-		CanonicalRef:        "refs/heads/" + task.BaseRef,
+		CanonicalRef:        canonicalRef,
 		BaseCommit:          baseCommit,
 		ObjectFormat:        "sha1",
 		Branch:              branch,

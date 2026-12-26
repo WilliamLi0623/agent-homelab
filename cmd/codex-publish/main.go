@@ -229,7 +229,10 @@ func run(ctx context.Context, args []string, deps dependencies) error {
 	branch := strings.TrimPrefix(in.Spec.Branch, "refs/heads/")
 	baseBranch := cfg.baseBranch
 	if baseBranch == "" {
-		baseBranch = defaultBaseBranch(in.Spec)
+		baseBranch, err = defaultBaseBranch(in.Spec)
+		if err != nil {
+			return err
+		}
 	}
 	title := cfg.title
 	if strings.TrimSpace(title) == "" {
@@ -344,7 +347,7 @@ func parseFlags(args []string, getenv func(string) string) (config, error) {
 	fs.StringVar(&cfg.tokenFile, "github-token-file", "", "Path to file containing GitHub token (<= 0640)")
 	fs.StringVar(&cfg.gitBaseURL, "git-base-url", cfg.gitBaseURL, "Git remote base URL")
 	fs.StringVar(&cfg.githubAPIURL, "github-api-url", cfg.githubAPIURL, "GitHub REST API base URL")
-	fs.StringVar(&cfg.baseBranch, "base-branch", "", "Target PR base branch (defaults to task canonical ref)")
+	fs.StringVar(&cfg.baseBranch, "base-branch", "", "Target PR base branch (defaults to the branch the task started from; required when base_ref is a commit ID)")
 	fs.StringVar(&cfg.title, "title", "", "Pull request title")
 	fs.StringVar(&cfg.body, "body", "", "Pull request body")
 
@@ -452,11 +455,26 @@ func validateAPIBaseURL(raw string) error {
 	return fmt.Errorf("invalid --github-api-url %q: non-loopback endpoint must use https", raw)
 }
 
-func defaultBaseBranch(spec workerprotocol.Spec) string {
+// defaultBaseBranch returns the branch the task started from. A task pinned to
+// a commit ID names no branch, so the operator has to choose the PR base.
+func defaultBaseBranch(spec workerprotocol.Spec) (string, error) {
 	if strings.HasPrefix(spec.CanonicalRef, "refs/heads/") {
-		return strings.TrimPrefix(spec.CanonicalRef, "refs/heads/")
+		return strings.TrimPrefix(spec.CanonicalRef, "refs/heads/"), nil
 	}
-	return strings.TrimPrefix(spec.RequestedRef, "refs/heads/")
+	if isCommitID(spec.CanonicalRef) || isCommitID(spec.RequestedRef) {
+		return "", fmt.Errorf("task base_ref %s is a commit ID, not a branch; pass --base-branch <branch> to name the pull request base", spec.RequestedRef)
+	}
+	return strings.TrimPrefix(spec.RequestedRef, "refs/heads/"), nil
+}
+
+// isCommitID uses the source resolver's rule for a full commit ID: 40 or 64
+// hexadecimal characters in either case.
+func isCommitID(ref string) bool {
+	if len(ref) != 40 && len(ref) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(ref)
+	return err == nil
 }
 
 func defaultPRTitle(task domain.Task) string {
