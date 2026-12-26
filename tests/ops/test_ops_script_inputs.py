@@ -3,6 +3,7 @@
 Every external command that could reach a guest or the network is a stub on PATH.
 """
 
+import fnmatch
 import io
 import json
 import os
@@ -40,16 +41,24 @@ with open(sys.argv[1], "a", encoding="utf-8") as f:
     f.write(json.dumps(sys.argv[2:]) + "\\n")
 PY
 """
-PCT_STUB = RECORD + f"""
+# pct, qm and ssh run the script they are given, with only the guest stubs doing work.
+IN_GUEST = 'GUEST_PATH="$(cd "$STUB_GUEST_BIN" && pwd):$PATH"\n'
+MIRRORS = "/opt/codex-repositories"
+PCT_STUB = RECORD + IN_GUEST + f"MIRRORS={MIRRORS}" + f"""
 case "$*" in
   *head.txt) echo {HEAD} ;;
   *manifest.txt) echo {MANIFEST} ;;
   *reference.txt) echo {REFERENCE} ;;
 esac
 if [ "$1" = "pull" ]; then echo pulled > "$4"; fi
+""" + """
+# Controller scripts arrive on stdin. The build guest's script is not run.
+if [ "$1 $2 $4 $5" = "exec 210 bash -s" ]; then
+  shift 3
+  script="$(cat)"
+  PATH="$GUEST_PATH" "${@//"$MIRRORS"/"$STUB_MIRRORS"}" <<< "${script//"$MIRRORS"/"$STUB_MIRRORS"}"
+fi
 """
-# qm and ssh run the script they are given, with only the guest stubs doing work.
-IN_GUEST = 'GUEST_PATH="$(cd "$STUB_GUEST_BIN" && pwd):$PATH"\n'
 QM_STUB = RECORD + IN_GUEST + """
 while [ "$1" != "--" ]; do shift; done
 shift
@@ -69,7 +78,14 @@ exec "$STUB_PYTHON" "$@"
 """
 GUEST_STUB = """#!/usr/bin/env bash
 echo "${0##*/} $*" >> "$STUB_GUEST_LOG"
+if [ "${0##*/}" = "sha256sum" ]; then cat >/dev/null; fi
+case "${0##*/} $*" in
+  $STUB_GUEST_FAIL) exit 1 ;;
+esac
 """
+GUEST_COMMANDS = (
+    "git", "curl", "sha256sum", "sudo", "mkdir", "chmod", "chown", "rm", "cp", "sed", "systemctl",
+)
 
 BAD_REFS = [
     "x';id>injected;'",
@@ -96,6 +112,11 @@ BAD_REFS = [
     "x.lock",
     "x.lock/y",
     "refs/heads/",
+    "refs/heads/-x",
+    "x@y",
+    "x+y",
+    "x#y",
+    "x\u00e9",
 ]
 GOOD_REFS = ["main", "refs/heads/main", "claude/fix-1.2_x", "release/v1.0", "a.locked/b"]
 
@@ -108,13 +129,16 @@ class ScriptCase(unittest.TestCase):
         self.root = Path(tmp.name)
         for directory, stubs in (
             ("bin", {"git": GIT_STUB, "pct": PCT_STUB, "qm": QM_STUB, "ssh": SSH_STUB, "python3": PYTHON_STUB}),
-            ("guest", dict.fromkeys(("git", "curl", "sha256sum", "sudo", "mkdir", "chmod", "chown", "rm"), GUEST_STUB)),
+            ("guest", dict.fromkeys(GUEST_COMMANDS, GUEST_STUB)),
         ):
             (self.root / directory).mkdir()
             for name, body in stubs.items():
                 stub = self.root / directory / name
                 stub.write_text(body, encoding="utf-8", newline="\n")
                 stub.chmod(0o755)
+        self.mirrors = self.root / "mirrors"
+        self.mirrors.mkdir()
+        self.guest_fail = ""
         base = self.root / "base"
         base.mkdir()
         (base / "git-layer.tar").write_bytes(b"layer")
@@ -136,6 +160,8 @@ class ScriptCase(unittest.TestCase):
             STUB_CALLS=(self.root / "calls").as_posix(),
             STUB_GUEST_LOG=(self.root / "guest.log").as_posix(),
             STUB_GUEST_BIN=(self.root / "guest").as_posix(),
+            STUB_GUEST_FAIL=self.guest_fail.replace(MIRRORS, self.mirrors.as_posix()),
+            STUB_MIRRORS=self.mirrors.as_posix(),
             STUB_PYTHON=Path(sys.executable).as_posix(),
             # Git Bash must hand /tmp and /opt arguments to Windows programs unchanged.
             MSYS2_ARG_CONV_EXCL="*",
@@ -145,7 +171,7 @@ class ScriptCase(unittest.TestCase):
         command = self.root / "command.sh"
         command.write_text(shlex.join(["bash", script.as_posix(), *args]) + "\n", encoding="utf-8", newline="\n")
         return subprocess.run(
-            [BASH, command.as_posix()], env=env, capture_output=True, text=True, timeout=120
+            [BASH, command.as_posix()], cwd=self.root, env=env, capture_output=True, text=True, timeout=120
         )
 
     def sync(self, *args):
@@ -165,7 +191,18 @@ class ScriptCase(unittest.TestCase):
         return [call[1:] for call in map(json.loads, lines) if call[0] == program]
 
     def guest_log(self):
-        return (self.root / "guest.log").read_text(encoding="utf-8").splitlines()
+        log = (self.root / "guest.log").read_text(encoding="utf-8")
+        return log.replace(self.mirrors.as_posix(), MIRRORS).splitlines()
+
+    def assert_stops_at(self, run, pattern, cleanup=()):
+        """The first guest command matching pattern fails: nothing but cleanup may follow it."""
+        self.guest_fail = pattern
+        proc = run()
+        log = self.guest_log()
+        self.assertNotEqual(proc.returncode, 0, log)
+        failed = [i for i, line in enumerate(log) if fnmatch.fnmatchcase(line, pattern)]
+        self.assertTrue(failed, log)
+        self.assertEqual(log[failed[0] + 1:], list(cleanup))
 
     def assert_refused_untouched(self, proc, message):
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
@@ -259,10 +296,93 @@ class GuestArgumentTests(ScriptCase):
         self.assertEqual([line for line in self.guest_log() if line.startswith("sudo injected")], [])
 
 
+class GuestFailureTests(ScriptCase):
+    """A failed step inside a guest ends the run before any later step."""
+
+    def fetch(self, name, ref="refs/heads/main"):
+        return f"git -C {MIRRORS}/{name} fetch /tmp/refresh-*.bundle {ref}:{ref}"
+
+    def assert_not_activated(self):
+        self.assertEqual([c for c in self.calls("pct") if "ln" in c], [])
+        self.assertEqual(self.calls("qm") + self.calls("ssh"), [])
+
+    def test_refresh_updates_the_controller_in_order(self):
+        (self.mirrors / "app.git").mkdir()
+        proc = self.refresh("--k3s-vmid", "221", "--extra-bundle", f"owner/app=app.git={self.bundle.as_posix()}")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        expected = [
+            self.fetch("app.git"),
+            "rm -f /tmp/refresh-extra-1-*.bundle",
+            self.fetch("agent-homelab.git"),
+            "rm -f /tmp/refresh-main-*.bundle",
+            "curl *",
+            "sha256sum -c",
+            "sudo k3s ctr -n k8s.io images import *",
+            "rm -f /tmp/worker-image-refresh.tar",
+            "sudo k3s ctr -n k8s.io images tag *",
+            "sudo k3s crictl inspecti *",
+            "cp -a *",
+            "chmod 0600 *",
+            f"sed -i *@{MANIFEST}*",
+            "systemctl restart codex-controller-v3",
+            "systemctl is-active codex-controller-v3",
+        ]
+        log = self.guest_log()
+        self.assertEqual(len(log), len(expected), log)
+        for line, pattern in zip(log, expected):
+            self.assertTrue(fnmatch.fnmatchcase(line, pattern), (line, pattern))
+
+    def test_refresh_stops_when_the_controller_fetch_fails(self):
+        self.assert_stops_at(lambda: self.refresh("--k3s-vmid", "221"), self.fetch("agent-homelab.git"))
+        self.assert_not_activated()
+
+    def test_refresh_stops_when_an_extra_mirror_fails(self):
+        extra = ("--extra-bundle", f"owner/app=app.git={self.bundle.as_posix()}")
+        self.assert_stops_at(lambda: self.refresh(*extra), "git clone --bare *")
+        self.assert_not_activated()
+        (self.mirrors / "app.git").mkdir()
+        self.assert_stops_at(lambda: self.refresh(*extra), self.fetch("app.git"))
+        self.assert_not_activated()
+
+    def test_refresh_stops_when_the_worker_import_fails(self):
+        vm, host = ("--k3s-vmid", "221"), ("--k3s-host", "user@192.0.2.20")
+        steps = ("curl *", "sha256sum -c", "sudo k3s ctr * import *", "sudo k3s ctr * tag *", "sudo k3s crictl *")
+        # Both ways in run the same script, so one step shows that ssh reports a failure too.
+        for options, step in [(vm, step) for step in steps] + [(host, "sha256sum -c")]:
+            with self.subTest(options=options, step=step):
+                self.assert_stops_at(lambda: self.refresh(*options), step)
+
+    def test_refresh_stops_when_the_activation_fails(self):
+        for step in ("cp -a *", "sed -i *", "systemctl restart *", "systemctl is-active *"):
+            with self.subTest(step=step):
+                self.assert_stops_at(lambda: self.refresh("--k3s-vmid", "221"), step)
+
+    def test_sync_stops_when_a_controller_step_fails(self):
+        def run():
+            return self.sync("--mirrors-only", "--repo", "owner/app", "--extra-repo", "owner/two", "--k3s-vmid", "221")
+
+        for step in ("git init *", "git * fetch *", "git * fsck *"):
+            with self.subTest(step=step):
+                self.assert_stops_at(run, step, ["rm -f /tmp/sync-app.git.bundle"])
+                self.assertEqual(self.calls("qm"), [])
+
+    def test_sync_stops_when_a_vm_step_fails(self):
+        def run():
+            return self.sync("--mirrors-only", "--repo", "owner/app", "--extra-repo", "owner/two", "--k3s-vmid", "221")
+
+        # Only the VM steps use these copies, so the Controller steps before them pass.
+        copy = "/tmp/vm-sync-app.git.bundle"
+        for step in (f"curl * -o {copy}", "sha256sum -c", f"git * fetch * {copy} *", "chown *"):
+            with self.subTest(step=step):
+                self.assert_stops_at(run, step, ["rm -f /tmp/vm-sync-*.bundle"])
+                self.assertEqual(len(self.calls("qm")), 1)
+
+
 class MirrorNameTests(ScriptCase):
     def test_sync_refuses_two_repositories_with_one_mirror(self):
         for repos in (
             ("--repo", "owner-a/app", "--extra-repo", "owner-b/app"),
+            ("--repo", "owner-a/App", "--extra-repo", "owner-b/app"),
             ("--repo", "owner-a/other", "--extra-repo", "owner-a/app", "--extra-repo", "owner-b/App"),
         ):
             for mode in ("--dry-run", "--mirrors-only"):
