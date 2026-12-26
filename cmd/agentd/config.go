@@ -10,8 +10,10 @@ import (
 )
 
 // ensureCodexConfig creates only non-secret, attempt-scoped provider settings.
-// Credentials remain in the runtime environment/Secret and are never copied
-// into CODEX_HOME, the worker image, or the repository.
+// It writes no credential, and none is copied into the worker image or the
+// repository. The native route's later "codex login --with-api-key" does store
+// the provider key, in auth.json inside this attempt-scoped CODEX_HOME, where it
+// stays for the lifetime of the Pod.
 func ensureCodexConfig(environment []string) error {
 	values := environmentValues(environment)
 	model := strings.TrimSpace(values["CODEX_MODEL"])
