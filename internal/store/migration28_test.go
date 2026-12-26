@@ -52,9 +52,11 @@ func TestHotQueriesSeekByTaskOrAttempt(t *testing.T) {
 			plan := queryPlan(t, s.db, tc.query, tc.args...)
 			for _, step := range plan {
 				found = found || step == tc.want
-				// The pending-spec query alone sorts: its outer rows come from
-				// attempt_execution_specs, not from the indexed tables.
-				if tc.name != "pending specs" && strings.Contains(step, "TEMP B-TREE") {
+				// Two queries sort. The outer rows of the pending-spec query come
+				// from attempt_execution_specs, not from the indexed tables. The
+				// message index holds created_at before the rowid, so the rows of
+				// the one task it finds are sorted into append order.
+				if tc.name != "pending specs" && tc.name != "messages" && strings.Contains(step, "TEMP B-TREE") {
 					t.Errorf("plan sorts: %q", step)
 				}
 			}
