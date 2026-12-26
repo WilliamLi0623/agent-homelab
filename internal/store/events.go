@@ -94,7 +94,7 @@ func (s *Store) AppendUserMessage(ctx context.Context, taskID, body string) (Tas
 const (
 	taskEventsSQL      = "SELECT id, task_id, event_type, payload_json, created_at FROM task_events WHERE task_id = ? ORDER BY rowid"
 	taskEventsAfterSQL = "SELECT id, task_id, event_type, payload_json, created_at FROM task_events WHERE task_id = ? AND rowid > ? ORDER BY rowid"
-	taskMessagesSQL    = "SELECT id, task_id, role, body, created_at FROM task_messages WHERE task_id = ? ORDER BY created_at, id"
+	taskMessagesSQL    = "SELECT id, task_id, role, body, created_at FROM task_messages WHERE task_id = ? ORDER BY rowid"
 )
 
 func (s *Store) ListTaskEvents(ctx context.Context, taskID string) ([]TaskEvent, error) {
@@ -153,6 +153,9 @@ func (s *Store) ListTaskMessages(ctx context.Context, taskID string) ([]TaskMess
 	if _, err := s.GetTask(ctx, taskID); err != nil {
 		return nil, err
 	}
+	// Like events, messages are ordered by append order (rowid), never by
+	// timestamp text; no code deletes messages, so a later append always has a
+	// larger rowid. The index finds the task's rows and SQLite sorts only those.
 	rows, err := s.db.QueryContext(ctx, taskMessagesSQL, taskID)
 	if err != nil {
 		return nil, fmt.Errorf("list task messages: %w", err)
