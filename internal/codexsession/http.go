@@ -384,7 +384,16 @@ func (h *SessionHTTPHandler) respondApproval(w http.ResponseWriter, r *http.Requ
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	if err := h.sessions.RespondApprovalID(ctx, input.ThreadID, input.ID, input.Decision); err != nil {
-		writeHTTPError(w, http.StatusConflict, "approval is invalid, unsupported, or no longer pending")
+		// The page takes a conflict as the end of the request. After a server error
+		// it keeps the request and offers only the same answer again.
+		switch {
+		case errors.Is(err, errResponseNotWritten):
+			writeHTTPError(w, http.StatusServiceUnavailable, "approval response was not sent; the request is still pending")
+		case errors.Is(err, errWriteFailed):
+			writeHTTPError(w, http.StatusBadGateway, "approval response may not have reached the Codex App Server")
+		default:
+			writeHTTPError(w, http.StatusConflict, "approval is invalid, unsupported, or no longer pending")
+		}
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

@@ -19,6 +19,14 @@ const (
 
 var ErrProtocolClosed = errors.New("App Server protocol client closed")
 
+var (
+	// errResponseNotWritten proves that nothing of a response was sent, so the
+	// App Server still waits for it.
+	errResponseNotWritten = errors.New("App Server response was not written")
+	// errWriteFailed leaves open how much of a message the App Server received.
+	errWriteFailed = errors.New("write App Server JSON-RPC stream")
+)
+
 // Event is a server notification that does not require a JSON-RPC response.
 type Event struct {
 	Method string
@@ -212,12 +220,14 @@ func (c *ProtocolClient) Notify(ctx context.Context, method string, params any) 
 	}{Method: method, Params: params})
 }
 
+// Respond answers a server request. The context counts only before the write; its
+// error then comes with errResponseNotWritten.
 func (c *ProtocolClient) Respond(ctx context.Context, id json.RawMessage, result any) error {
 	if err := c.Start(); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errResponseNotWritten, err)
 	}
 	if len(id) == 0 || !json.Valid(id) || string(id) == "null" {
 		return errors.New("App Server server-request ID is invalid")
@@ -362,7 +372,7 @@ func (c *ProtocolClient) writeJSON(value any) error {
 		return ErrProtocolClosed
 	}
 	if _, err := c.writer.Write(append(encoded, '\n')); err != nil {
-		return fmt.Errorf("write App Server JSON-RPC stream: %w", err)
+		return fmt.Errorf("%w: %w", errWriteFailed, err)
 	}
 	return nil
 }

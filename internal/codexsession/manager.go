@@ -311,16 +311,33 @@ func (m *SessionManager) RespondApproval(ctx context.Context, approval ApprovalR
 	pending.responding = true
 	m.approvals[key] = pending
 	m.mu.Unlock()
-	if err := m.client.Respond(ctx, pending.request, result); err != nil {
-		m.mu.Lock()
-		delete(m.approvals, key)
-		m.mu.Unlock()
+	err = m.client.Respond(ctx, pending.request, result)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if errors.Is(err, errResponseNotWritten) {
+		m.releaseApproval(key)
 		return err
 	}
-	m.mu.Lock()
+	// After a failed write the App Server may have the answer, so it is not
+	// offered again: a second one could differ from the first.
 	delete(m.approvals, key)
-	m.mu.Unlock()
-	return nil
+	return err
+}
+
+// releaseApproval makes an approval answerable again after an answer that was
+// never written. The end of its turn may have removed it in the meantime. A stream
+// that was attached during the answer has left it out, so it is reported again; a
+// page that already shows it recognizes the identifier. The caller holds m.mu.
+func (m *SessionManager) releaseApproval(key string) {
+	pending, ok := m.approvals[key]
+	if !ok {
+		return
+	}
+	pending.responding = false
+	m.approvals[key] = pending
+	if session := m.sessions[pending.thread]; session != nil && !m.closed {
+		session.enqueue(SessionNotice{Approval: &pending.approval, Supported: true})
+	}
 }
 
 func (m *SessionManager) RespondApprovalID(ctx context.Context, threadID, publicID, decision string) error {

@@ -87,7 +87,10 @@ is entered into the page.
 - **Approvals.** One request at a time stands above the message box. Buttons
   ignore a press in the first 600 ms. Allowing a request that names no command,
   or any file change, takes two presses. An answer that got no reply can only be
-  repeated, not changed. After a 409 do not assume that the answer was applied.
+  repeated, not changed. After a 503 from the service the request still waits for
+  an answer. After a 502 the answer may have arrived; the service never sends a
+  second one, and a repeat gets a 409. After a 409 do not assume that the answer
+  was applied.
   Every command card offers Decline, which lets the turn go on, even when the App
   Server does not list that answer; the other answers appear only when it does. A
   command that asks for additional permissions or for access to a network host,
