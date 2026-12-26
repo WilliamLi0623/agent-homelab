@@ -2,7 +2,9 @@ package muse
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -104,5 +106,81 @@ func TestRunnerGivesEachRequestItsOwnTimeout(t *testing.T) {
 	}
 	if second := client.deadlines[1].Sub(client.deadlines[0]); second < 50*time.Millisecond {
 		t.Fatalf("second deadline is %v after the first; the requests share one limit", second)
+	}
+}
+
+type blockingClient struct {
+	started  chan struct{}
+	requests atomic.Int32
+}
+
+func (c *blockingClient) CreateResponse(ctx context.Context, _ Request) (Response, error) {
+	if c.requests.Add(1) == 1 {
+		close(c.started)
+	}
+	<-ctx.Done()
+	return Response{}, ctx.Err()
+}
+
+// Cancelling the run must end the request in flight at once, not when the
+// request limit runs out.
+func TestRunnerCancelEndsRequestInFlight(t *testing.T) {
+	client := &blockingClient{started: make(chan struct{})}
+	runner := NewRunner(client, NewTerminal(t.TempDir()), "muse-spark-1.3-contributor")
+	runner.RequestTimeout = time.Minute
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := runner.Run(ctx, "do it")
+		done <- err
+	}()
+	select {
+	case <-client.started:
+	case err := <-done:
+		t.Fatalf("run ended before its request started: %v", err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want context.Canceled", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the request is still in flight after the run was cancelled")
+	}
+	if got := client.requests.Load(); got != 1 {
+		t.Fatalf("provider requests = %d, want 1", got)
+	}
+}
+
+// A terminal command has its own limit and may run longer than one request.
+func TestRunnerRequestTimeoutDoesNotLimitTerminalCommands(t *testing.T) {
+	client := &scriptedClient{responses: []Response{
+		functionCallResponse("resp-1", "call-1", fmt.Sprintf(`{"command":%q}`, timeoutCommand())),
+		messageResponse("resp-2", "done"),
+	}}
+	runner := NewRunner(client, NewTerminal(t.TempDir()), "muse-spark-1.3-contributor")
+	runner.RequestTimeout = 100 * time.Millisecond // timeoutCommand takes a second.
+	if _, err := runner.Run(context.Background(), "do it"); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.requests) != 2 || len(client.requests[1].Input) != 1 {
+		t.Fatalf("requests = %+v, want a second one with the tool result", client.requests)
+	}
+	var result ToolResult
+	if err := json.Unmarshal([]byte(client.requests[1].Input[0].Output), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.ExitCode != 0 || result.Stderr != "" {
+		t.Fatalf("tool result = %+v, want a command that finished", result)
+	}
+}
+
+// Replies are not streamed, so a default of a few minutes would cut off a model
+// that is still reasoning at max or xhigh effort.
+func TestDefaultRequestTimeoutLeavesRoomForLongReasoning(t *testing.T) {
+	if defaultRequestTimeout < 10*time.Minute {
+		t.Fatalf("defaultRequestTimeout = %v, want at least 10m", defaultRequestTimeout)
 	}
 }
