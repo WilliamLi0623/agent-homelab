@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 type ResponsesClient interface {
@@ -31,12 +32,21 @@ type Runner struct {
 	ReasoningEffort    string
 	MaxTurns           int
 	ManualContinuation bool
+	// RequestTimeout bounds each provider request, from sending it to reading
+	// the whole reply. Zero or less means defaultRequestTimeout.
+	RequestTimeout time.Duration
 }
 
-const defaultMaxTurns = 32
+const (
+	defaultMaxTurns = 32
+	// Requests are not streamed, so a provider stays silent while a model reasons
+	// at max or xhigh effort, which can take several minutes. Fifteen minutes
+	// leaves room for that and still ends a request that is never answered.
+	defaultRequestTimeout = 15 * time.Minute
+)
 
 func NewRunner(client ResponsesClient, terminal *Terminal, model string) *Runner {
-	return &Runner{Client: client, Terminal: terminal, Model: model, MaxTurns: defaultMaxTurns}
+	return &Runner{Client: client, Terminal: terminal, Model: model, MaxTurns: defaultMaxTurns, RequestTimeout: defaultRequestTimeout}
 }
 
 func (r *Runner) Run(ctx context.Context, prompt string) (RunResult, error) {
@@ -67,7 +77,7 @@ func (r *Runner) Run(ctx context.Context, prompt string) (RunResult, error) {
 	history := append([]InputItem(nil), request.Input...)
 	result := RunResult{}
 	for turn := 0; turn < maxTurns; turn++ {
-		response, err := r.Client.CreateResponse(ctx, request)
+		response, err := r.createResponse(ctx, request)
 		if err != nil {
 			return RunResult{}, fmt.Errorf("Muse Responses request: %w", err)
 		}
@@ -119,6 +129,19 @@ func (r *Runner) Run(ctx context.Context, prompt string) (RunResult, error) {
 		request = Request{Model: r.Model, Input: outputs, PreviousResponseID: response.ID, Tools: []Tool{terminalTool()}, Store: false, Reasoning: reasoningConfig(r.ReasoningEffort), ReasoningEffort: r.ReasoningEffort}
 	}
 	return RunResult{}, fmt.Errorf("Muse Responses turn limit reached: %d", maxTurns)
+}
+
+// createResponse sends one provider request under its own time limit. A request
+// that runs into the limit may still have been processed, so its error ends the
+// run like any other failed request; it is never sent again.
+func (r *Runner) createResponse(ctx context.Context, request Request) (Response, error) {
+	timeout := r.RequestTimeout
+	if timeout <= 0 {
+		timeout = defaultRequestTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return r.Client.CreateResponse(ctx, request)
 }
 
 // failedToolResult keeps what a failed command printed. An ordinary non-zero
